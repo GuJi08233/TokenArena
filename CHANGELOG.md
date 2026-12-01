@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.27.0](https://github.com/GuJi08233/TokenArena/compare/v0.26.0...v0.27.0) (2026-12-01)
+
+
+### Features
+
+* **cli:** add StepCode usage parser ([2ace17b](https://github.com/GuJi08233/TokenArena/commit/2ace17be30081d1099c17aadde8cd63f74fb25e1))
+
 ## [0.26.0](https://github.com/GuJi08233/TokenArena/compare/v0.25.0...v0.26.0) (2026-11-24)
 
 
