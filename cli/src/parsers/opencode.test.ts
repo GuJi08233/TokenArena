@@ -332,7 +332,11 @@ describe("OpenCodeParser", () => {
   });
 
   it("isInstalled returns false when no dirs exist", () => {
-    const parser = new OpenCodeParser(() => ["/nonexistent/path"]);
+    const missing = join(
+      makeTempDir("tokenarena-opencode-missing-"),
+      "missing",
+    );
+    const parser = new OpenCodeParser(() => [missing]);
     expect(parser.isInstalled()).toBe(false);
   });
 });

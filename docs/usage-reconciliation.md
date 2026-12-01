@@ -72,7 +72,7 @@ CC Switch 的缓存命中率分母是普通输入、缓存创建、缓存读取�
 TokenArena 分享卡/部分成就中的缓存占比是缓存读取除以全部 token；
 两者也不是同一个百分比。
 
-## 已完成的七类本地采集对齐
+## 已完成的本地采集对齐
 
 - **Claude Code**：按请求身份合并流式 usage 快照，完整响应优先，避免重复累加；
   支持子代理和 workflow 嵌套日志、跨文件副本、多个配置根目录。
@@ -106,6 +106,12 @@ TokenArena 分享卡/部分成就中的缓存占比是缓存读取除以全部 t
   去重区分事件种类、稳定 ID 与时间；无 ID 旧格式使用语义指纹，避免分叉副本
   重复，也避免只用裸 ID 误丢真实调用。失败/中断不会抹去已报告的用量。
   见 [pi-coding-agent.ts](../cli/src/parsers/pi-coding-agent.ts)。
+- **StepCode**：读取 `~/.stepcode/agent/sessions` 下的原生会话 JSONL，支持
+  `STEP_CODING_AGENT_SESSION_DIR` 与 `STEP_CODING_AGENT_DIR` 覆盖。计入
+  assistant、toolResult、compaction 和 branch_summary 的明确 usage；`input`
+  已排除缓存，`cacheRead` / `cacheWrite` 分别作为缓存读取与创建，reasoning
+  保持 0。分叉副本按事件种类、稳定 ID 与时间去重；损坏行返回 `partial`，
+  不读取可重建缓存或遥测作为账本。见 [stepcode.ts](../cli/src/parsers/stepcode.ts)。
 - **MiniMax Code（MCode）**：新增原生 `local_runtime_token_usage` 采集，
   读取 `~/.minimax/v2/sqlite/runtime-state.sqlite`；支持原生
   `MINIMAX_DATA_DIR`、`MAVIS_DATA_DIR` 目录覆盖。

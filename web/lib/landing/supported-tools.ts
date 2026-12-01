@@ -29,6 +29,7 @@ export const SUPPORTED_TOOLS = [
   { id: "hermes", name: "Hermes Agent" },
   { id: "qwenpaw", name: "QwenPaw" },
   { id: "pi-coding-agent", name: "pi" },
+  { id: "stepcode", name: "StepCode" },
   { id: "oh-my-pi", name: "omp" },
   { id: "gsd", name: "GSD-2" },
   { id: "atomcode", name: "AtomCode" },
