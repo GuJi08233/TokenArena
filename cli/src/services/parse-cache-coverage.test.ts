@@ -158,4 +158,43 @@ describe("listSourceFiles covers everything parse reads", () => {
     }
     expect(listed).not.toContain(subagentRecord);
   });
+
+  it("stepcode", async () => {
+    const sessions = join(mocks.home, ".stepcode", "agent", "sessions");
+    const sessionFile = join(
+      sessions,
+      "workspace-step-demo",
+      "session-1.jsonl",
+    );
+    writeJsonl(sessionFile, [
+      {
+        type: "session",
+        id: "session-1",
+        cwd: "/work/step-demo",
+        timestamp: "2026-12-01T12:00:00Z",
+      },
+      {
+        type: "message",
+        id: "assistant-1",
+        timestamp: "2026-12-01T12:00:01Z",
+        message: {
+          role: "assistant",
+          model: "step-5",
+          usage: { input: 10, output: 2, cacheRead: 3, cacheWrite: 4 },
+        },
+      },
+    ]);
+
+    const { StepCodeParser } = await import("../parsers/stepcode");
+    const parser = new StepCodeParser(sessions);
+
+    readPaths.length = 0;
+    await parser.parse();
+    const listed = new Set(parser.listSourceFiles());
+
+    expect(readPaths.length).toBeGreaterThan(0);
+    for (const path of readPaths) {
+      expect(listed).toContain(path);
+    }
+  });
 });

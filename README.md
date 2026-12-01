@@ -197,6 +197,11 @@ MiniMax Code（`mcode`）与 MiMoCode 是不同工具。CLI 默认读取 `~/.min
 可在运行 CLI 的宿主机设置 `MINIMAX_DATA_DIR`，未设置时回退到 `MAVIS_DATA_DIR`，以覆盖数据根目录。
 这两个变量不需要配置到 Web 服务容器中。
 
+StepCode（`stepcode`）默认读取 `~/.stepcode/agent/sessions`。可在运行 CLI 的宿主机
+设置 `STEP_CODING_AGENT_SESSION_DIR` 直接覆盖会话目录，或设置
+`STEP_CODING_AGENT_DIR` 覆盖 agent 目录（读取其 `sessions` 子目录）。这两个变量
+同样不需要配置到 Web 服务容器中。
+
 Muse（`muse`）是托管服务，本机没有可扫描的日志：用量记录在 Muse 运行时
 数据库（PostgreSQL 的 `agent` 模式）中，由 CLI 自带的导出命令生成
 `~/.local/share/muse/token-usage.jsonl` 后再读取采集。`tokenarena muse query`

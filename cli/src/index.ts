@@ -30,6 +30,7 @@ import "./parsers/atomcode.js";
 import "./parsers/dsh.js";
 import "./parsers/cherry-studio.js";
 import "./parsers/muse.js";
+import "./parsers/stepcode.js";
 
 import { createCli } from "./cli.js";
 import { isMainModule } from "./infrastructure/runtime/main-module.js";
