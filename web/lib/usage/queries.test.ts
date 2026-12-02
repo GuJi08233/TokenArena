@@ -287,7 +287,79 @@ describe("getFilterOptions", () => {
     expect(options.projects).toEqual([
       { value: "project-a", label: "Project A" },
     ]);
+    expect(options.hasAnyApiKey).toBe(false);
     expect(mocks.usageBucketGroupBy).toHaveBeenCalledTimes(3);
+  });
+
+  it("scopes filter options to the given range and sorts by token volume", async () => {
+    mocks.usageApiKeyFindMany.mockResolvedValue([
+      { id: "key-1", name: "Laptop", status: "active" },
+      { id: "key-2", name: "Unused", status: "active" },
+    ]);
+    mocks.deviceFindMany.mockResolvedValue([
+      { deviceId: "dev-1", hostname: "Mac" },
+      { deviceId: "dev-2", hostname: "OldBox" },
+    ]);
+    mocks.usageBucketGroupBy.mockImplementation(({ by }: { by: string[] }) => {
+      if (by[0] === "source") {
+        return Promise.resolve([
+          { source: "codex", _sum: { totalTokens: 100 } },
+          { source: "claude-code", _sum: { totalTokens: 500 } },
+        ]);
+      }
+      if (by[0] === "model") {
+        return Promise.resolve([
+          { model: "gpt-5.4", _sum: { totalTokens: 50 } },
+          { model: "claude-sonnet-4", _sum: { totalTokens: 300 } },
+        ]);
+      }
+      if (by[0] === "projectKey") {
+        return Promise.resolve([
+          {
+            projectKey: "p1",
+            projectLabel: "Alpha",
+            _sum: { totalTokens: 20 },
+          },
+          {
+            projectKey: "p2",
+            projectLabel: "Beta",
+            _sum: { totalTokens: 200 },
+          },
+        ]);
+      }
+      if (by[0] === "deviceId") {
+        return Promise.resolve([
+          { deviceId: "dev-1", _sum: { totalTokens: 400 } },
+        ]);
+      }
+      return Promise.resolve([
+        { apiKeyId: "key-1", _sum: { totalTokens: 400 } },
+      ]);
+    });
+
+    const options = await getFilterOptions("user_123", {
+      range: { from: range.from, to: range.to },
+      selectedFilters: { deviceId: ["dev-2"] },
+    });
+
+    expect(mocks.usageBucketGroupBy).toHaveBeenCalledTimes(5);
+    expect(options.hasAnyApiKey).toBe(true);
+    expect(options.apiKeys).toEqual([
+      { id: "key-1", name: "Laptop", status: "active" },
+    ]);
+    expect(options.devices).toEqual([
+      { value: "dev-1", label: "Mac" },
+      { value: "dev-2", label: "OldBox" },
+    ]);
+    expect(options.sources.map((item) => item.value)).toEqual([
+      "claude-code",
+      "codex",
+    ]);
+    expect(options.models.map((item) => item.value)).toEqual([
+      "claude-sonnet-4",
+      "gpt-5.4",
+    ]);
+    expect(options.projects.map((item) => item.value)).toEqual(["p2", "p1"]);
   });
 });
 

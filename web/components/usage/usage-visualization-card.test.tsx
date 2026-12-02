@@ -24,6 +24,9 @@ vi.mock("next-intl", () => ({
 
       const heatmapMessages = {
         title: "Hourly Activity",
+        yearlyTitle: "Yearly Activity",
+        yearlyNotice: "365-day all-time activity (ignores filters)",
+        activeTimeLegend: "Colored by active time",
         less: "Less",
         more: "More",
         emptyCost: "No priced usage in this range.",
@@ -39,6 +42,10 @@ vi.mock("next-intl", () => ({
         "weekdays.sat": "Sat",
         sessions: `${values?.count ?? 0} sessions`,
       } as const;
+
+      if (namespace === "social.profile") {
+        return key;
+      }
 
       const messages =
         namespace === "usage.hourlyHeatmap" ? heatmapMessages : trendMessages;
@@ -74,7 +81,7 @@ describe("UsageVisualizationCard", () => {
     sessions: index === 0 ? 3 : 0,
   }));
 
-  it("renders the default trend view with the mode and metric controls", () => {
+  it("renders the default trend view with mode controls and bottom legend", () => {
     const markup = renderToStaticMarkup(
       <UsageVisualizationCard
         trendData={trendData}
@@ -82,8 +89,8 @@ describe("UsageVisualizationCard", () => {
       />,
     );
     const dailyTrendIndex = markup.indexOf("Daily Trend");
-    const cacheIndex = markup.indexOf("Cache");
     const costIndex = markup.indexOf("Cost");
+    const cacheIndex = markup.indexOf("Cache");
 
     expect(markup).toContain("Daily Trend");
     expect(markup).toContain("Hourly Activity");
@@ -95,14 +102,15 @@ describe("UsageVisualizationCard", () => {
     expect(markup).toContain("Output");
     expect(markup).toContain("Reasoning");
     expect(dailyTrendIndex).toBeGreaterThan(-1);
-    expect(cacheIndex).toBeGreaterThan(dailyTrendIndex);
-    expect(costIndex).toBeGreaterThan(cacheIndex);
+    expect(costIndex).toBeGreaterThan(dailyTrendIndex);
+    expect(cacheIndex).toBeGreaterThan(costIndex);
   });
 
-  it("renders the heatmap view and bottom legend", () => {
+  it("renders the heatmap view, active time legend, and bottom scale", () => {
     const markup = renderToStaticMarkup(
       <UsageVisualizationCard
         defaultMode="heatmap"
+        defaultMetricView="time"
         trendData={trendData}
         heatmapData={heatmapData}
       />,
@@ -111,8 +119,38 @@ describe("UsageVisualizationCard", () => {
     expect(markup).toContain("Less");
     expect(markup).toContain("More");
     expect(markup).toContain("Sun 00:00");
-    expect(markup).toContain("Tokens 2K");
+    expect(markup).toContain("Colored by active time");
     expect(markup).toContain("3 sessions");
+  });
+
+  it("renders the yearly heatmap tab when yearlyHeatmap is provided", () => {
+    const markup = renderToStaticMarkup(
+      <UsageVisualizationCard
+        defaultMode="yearly"
+        trendData={trendData}
+        heatmapData={heatmapData}
+        yearlyHeatmap={{
+          locale: "en",
+          days: [
+            {
+              date: "2026-03-24",
+              totalTokens: 1500,
+              activeSeconds: 300,
+              sessions: 1,
+              level: 2,
+            },
+          ],
+          lessLabel: "Less",
+          moreLabel: "More",
+          markdown: "![TokenArena Activity](https://example.com/activity.svg)",
+        }}
+      />,
+    );
+
+    expect(markup).toContain("Yearly Activity");
+    expect(markup).toContain("365-day all-time activity (ignores filters)");
+    expect(markup).toContain("copyHeatmapMarkdown");
+    expect(markup).toContain("2026-03-24");
   });
 
   it("shows the empty cost state in heatmap mode when no priced data exists", () => {

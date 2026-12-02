@@ -71,6 +71,32 @@ describe("BreakdownTooltipContent", () => {
       ),
     ).toBe("");
   });
+
+  it("renders filter action hints when interactive", () => {
+    const addMarkup = renderToStaticMarkup(
+      <BreakdownTooltipContent
+        active
+        payload={[{ payload: point }]}
+        metric="totalTokens"
+        locale="en"
+        interactive
+        isSelected={false}
+      />,
+    );
+    expect(addMarkup).toContain("usage.breakdowns.clickToFilter");
+
+    const removeMarkup = renderToStaticMarkup(
+      <BreakdownTooltipContent
+        active
+        payload={[{ payload: point }]}
+        metric="totalTokens"
+        locale="en"
+        interactive
+        isSelected
+      />,
+    );
+    expect(removeMarkup).toContain("usage.breakdowns.clickToRemoveFilter");
+  });
 });
 
 describe("getValueLabelMargin", () => {

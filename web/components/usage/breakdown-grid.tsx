@@ -1,14 +1,24 @@
 "use client";
 
 import dynamic from "next/dynamic";
+import { useSearchParams } from "next/navigation";
 import { useLocale, useTranslations } from "next-intl";
-import { useState } from "react";
+import { Suspense, useState } from "react";
 
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { useRouter } from "@/i18n/navigation";
 import { formatTokenCount, formatUsdAmount } from "@/lib/usage/format";
-import type { BreakdownRow, UsageBreakdowns } from "@/lib/usage/types";
+import type {
+  BreakdownRow,
+  UsageBreakdowns,
+  UsageFilterKey,
+  UsageFilters,
+} from "@/lib/usage/types";
+import { cn } from "@/lib/utils";
 import { CollapsibleSection } from "./collapsible-section";
+import { buildUsageHref, toggleFilterValue } from "./filter-query";
 
 const BreakdownChartInner = dynamic(
   () =>
@@ -23,6 +33,7 @@ const BreakdownChartInner = dynamic(
 
 type BreakdownGridProps = {
   breakdowns: UsageBreakdowns;
+  activeFilters?: UsageFilters;
   defaultOpen?: boolean;
   defaultMetricView?: BreakdownMetricView;
 };
@@ -44,7 +55,12 @@ type BreakdownChartDatum = {
   messages: number;
 };
 
-type BreakdownMetricViews = Record<BreakdownKey, BreakdownMetricView>;
+const FILTER_KEY_BY_BREAKDOWN: Record<BreakdownKey, UsageFilterKey> = {
+  devices: "deviceId",
+  tools: "source",
+  models: "model",
+  projects: "projectKey",
+};
 
 const cards = [
   {
@@ -219,45 +235,64 @@ function toChartData(
   });
 }
 
-function createInitialMetricViews(
-  defaultMetricView: BreakdownMetricView,
-): BreakdownMetricViews {
-  return cards.reduce<BreakdownMetricViews>(
-    (result, card) => {
-      result[card.key] = defaultMetricView;
-      return result;
-    },
-    {
-      devices: defaultMetricView,
-      tools: defaultMetricView,
-      models: defaultMetricView,
-      projects: defaultMetricView,
-    },
-  );
-}
-
-export function BreakdownGrid({
+function BreakdownGridInner({
   breakdowns,
+  activeFilters,
   defaultOpen = true,
   defaultMetricView = "tokens",
 }: BreakdownGridProps) {
   const locale = useLocale();
   const t = useTranslations("usage.breakdowns");
-  const [metricViews, setMetricViews] = useState<BreakdownMetricViews>(() =>
-    createInitialMetricViews(defaultMetricView),
-  );
+  const { replace } = useRouter();
+  const searchParams = useSearchParams();
+  // react-doctor-disable-next-line react-doctor/no-derived-useState -- view toggle button, initial value from prop
+  const [metricView, setMetricView] =
+    useState<BreakdownMetricView>(defaultMetricView);
+
+  const metric: BreakdownMetric =
+    metricView === "cost" ? "estimatedCostUsd" : "totalTokens";
+
+  const handleSelectRow = (breakdownKey: BreakdownKey, rowKey: string) => {
+    const filterKey = FILTER_KEY_BY_BREAKDOWN[breakdownKey];
+    const nextValue = toggleFilterValue(activeFilters?.[filterKey], rowKey);
+    replace(
+      buildUsageHref(searchParams.toString(), { [filterKey]: nextValue }),
+    );
+  };
 
   return (
     <CollapsibleSection
       title={t("title")}
       description={t("description")}
       defaultOpen={defaultOpen}
+      headerAction={
+        <div className="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-border/70 bg-muted/40 p-0.5">
+          {BREAKDOWN_VIEW_OPTIONS.map((view) => {
+            const isActive = metricView === view.value;
+
+            return (
+              <Button
+                key={view.value}
+                type="button"
+                size="xs"
+                variant={isActive ? "secondary" : "ghost"}
+                className={cn(
+                  "h-6 rounded-md px-2 text-xs font-medium",
+                  isActive
+                    ? "bg-background text-foreground shadow-xs hover:bg-background"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+                onClick={() => setMetricView(view.value)}
+              >
+                {t(view.labelKey)}
+              </Button>
+            );
+          })}
+        </div>
+      }
     >
       <div className="grid gap-3 md:grid-cols-2">
         {cards.map((card) => {
-          const metricView = metricViews[card.key];
-          const metric: BreakdownMetric =
-            metricView === "cost" ? "estimatedCostUsd" : "totalTokens";
           const rows = getDisplayRows(
             sortRowsByMetric(breakdowns[card.key], metric),
             t("others"),
@@ -265,6 +300,8 @@ export function BreakdownGrid({
           const chartData = toChartData(rows, metric, locale);
           const chartHeight = Math.max(chartData.length * 40 + 20, 196);
           const hasMetricData = chartData.some((row) => row.value > 0);
+          const filterKey = FILTER_KEY_BY_BREAKDOWN[card.key];
+          const selectedKeys = activeFilters?.[filterKey] ?? [];
 
           return (
             <Card key={card.key} size="sm" className="min-h-[280px]">
@@ -272,26 +309,14 @@ export function BreakdownGrid({
                 <CardTitle className="min-w-0 shrink truncate">
                   {t(`tabs.${card.labelKey}`)}
                 </CardTitle>
-                <div className="inline-flex shrink-0 items-center gap-1">
-                  {BREAKDOWN_VIEW_OPTIONS.map((view) => (
-                    <Button
-                      key={view.value}
-                      type="button"
-                      size="xs"
-                      variant={
-                        metricView === view.value ? "secondary" : "ghost"
-                      }
-                      onClick={() =>
-                        setMetricViews((current) => ({
-                          ...current,
-                          [card.key]: view.value,
-                        }))
-                      }
-                    >
-                      {t(view.labelKey)}
-                    </Button>
-                  ))}
-                </div>
+                {selectedKeys.length > 0 ? (
+                  <Badge
+                    variant="secondary"
+                    className="h-5 shrink-0 px-1.5 text-[11px] font-normal tabular-nums"
+                  >
+                    {t("filteredBadge", { count: selectedKeys.length })}
+                  </Badge>
+                ) : null}
               </CardHeader>
               <CardContent className="flex flex-1 flex-col">
                 {chartData.length === 0 ? (
@@ -309,6 +334,10 @@ export function BreakdownGrid({
                       chartHeight={chartHeight}
                       metric={metric}
                       locale={locale}
+                      selectedKeys={selectedKeys}
+                      onSelectRow={(rowKey) =>
+                        handleSelectRow(card.key, rowKey)
+                      }
                     />
                   </div>
                 )}
@@ -318,5 +347,13 @@ export function BreakdownGrid({
         })}
       </div>
     </CollapsibleSection>
+  );
+}
+
+export function BreakdownGrid(props: BreakdownGridProps) {
+  return (
+    <Suspense fallback={null}>
+      <BreakdownGridInner {...props} />
+    </Suspense>
   );
 }

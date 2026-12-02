@@ -46,4 +46,45 @@ describe("usage dashboard route", () => {
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ truncated: true });
   });
+
+  it("parses repeated multi-select filter parameters into arrays", async () => {
+    mocks.getOptionalSession.mockResolvedValue({ user: { id: "user-1" } });
+    mocks.getUsageDashboardData.mockResolvedValue({
+      dashboard: {
+        truncated: false,
+        range: {
+          from: new Date("2026-09-01T00:00:00.000Z"),
+          to: new Date("2026-09-23T00:00:00.000Z"),
+          granularity: "day",
+          preset: "30d",
+          timezone: "UTC",
+        },
+        overview: {},
+        tokenTrend: [],
+        activityTrend: [],
+        hourlyActivityHeatmap: [],
+        breakdowns: {},
+        pricingSummary: {},
+        modelPricingRows: [],
+        sessions: [],
+        lastSyncedAt: null,
+      },
+    });
+
+    const response = await GET(
+      new Request(
+        "http://localhost:3000/api/usage/dashboard?preset=30d&model=gpt-5&model=claude-sonnet-4&source=snow-app&source=codex",
+      ),
+    );
+
+    expect(response.status).toBe(200);
+    expect(mocks.getUsageDashboardData).toHaveBeenLastCalledWith({
+      userId: "user-1",
+      query: expect.objectContaining({
+        preset: "30d",
+        model: ["gpt-5", "claude-sonnet-4"],
+        source: ["snow", "codex"],
+      }),
+    });
+  });
 });

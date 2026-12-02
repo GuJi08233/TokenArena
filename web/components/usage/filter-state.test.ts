@@ -3,7 +3,9 @@ import { describe, expect, it } from "vitest";
 import type { UsageFilterOptions, UsageFilters } from "@/lib/usage/types";
 
 import {
+  formatCustomRangeButtonLabel,
   getActiveFilterChips,
+  getFilterDimensionOptions,
   getFilterMeta,
   hasActiveDashboardState,
 } from "./filter-state";
@@ -41,45 +43,96 @@ describe("usage filter state helpers", () => {
   });
 
   it("treats selected filters as resettable", () => {
-    expect(hasActiveDashboardState("7d", { source: "claude-code" })).toBe(true);
+    expect(hasActiveDashboardState("7d", { source: ["claude-code"] })).toBe(
+      true,
+    );
   });
 
-  it("returns only active chips with human labels", () => {
+  it("returns active chips across multi-select dimensions with human labels", () => {
     const filters: UsageFilters = {
-      apiKeyId: "key_1",
-      source: "claude-code",
-      model: "gpt-5.4",
+      apiKeyId: ["key_1"],
+      source: ["claude-code"],
+      model: ["gpt-5.4", "claude-sonnet-4"],
     };
 
     expect(getActiveFilterChips(filters, options)).toEqual({
       visible: [
-        { key: "apiKeyId", label: "Personal Mac", value: "key_1" },
-        { key: "source", label: "Claude Code", value: "claude-code" },
         { key: "model", label: "GPT-5.4", value: "gpt-5.4" },
+        { key: "model", label: "Claude Sonnet 4", value: "claude-sonnet-4" },
+        { key: "source", label: "Claude Code", value: "claude-code" },
+        { key: "apiKeyId", label: "Personal Mac", value: "key_1" },
       ],
       hiddenCount: 0,
-      totalCount: 3,
+      totalCount: 4,
     });
   });
 
-  it("collapses chips beyond the visible limit", () => {
+  it("marks selected values outside the current range options", () => {
+    const chips = getActiveFilterChips(
+      { model: ["legacy-model"], source: ["snow"] },
+      options,
+    );
+
+    expect(chips.visible).toEqual([
+      {
+        key: "model",
+        label: "legacy-model",
+        value: "legacy-model",
+        outOfRange: true,
+      },
+      {
+        key: "source",
+        label: "Snow",
+        value: "snow",
+        outOfRange: true,
+      },
+    ]);
+
+    expect(
+      getFilterDimensionOptions("model", options, ["legacy-model"]),
+    ).toEqual([
+      { value: "legacy-model", label: "legacy-model", outOfRange: true },
+      { value: "gpt-5.4", label: "GPT-5.4" },
+      { value: "claude-sonnet-4", label: "Claude Sonnet 4" },
+    ]);
+  });
+
+  it("collapses chips beyond a finite visible limit", () => {
     const filters: UsageFilters = {
-      apiKeyId: "key_1",
-      deviceId: "device_1",
-      source: "claude-code",
-      model: "gpt-5.4",
-      projectKey: "project_1",
+      apiKeyId: ["key_1"],
+      deviceId: ["device_1"],
+      source: ["claude-code"],
+      model: ["gpt-5.4"],
+      projectKey: ["project_1"],
     };
 
     expect(getActiveFilterChips(filters, options, 3)).toEqual({
       visible: [
-        { key: "apiKeyId", label: "Personal Mac", value: "key_1" },
-        { key: "deviceId", label: "MacBook Pro", value: "device_1" },
+        { key: "model", label: "GPT-5.4", value: "gpt-5.4" },
+        { key: "projectKey", label: "Project A", value: "project_1" },
         { key: "source", label: "Claude Code", value: "claude-code" },
       ],
       hiddenCount: 2,
       totalCount: 5,
     });
+  });
+
+  it("formats compact custom range button labels", () => {
+    expect(
+      formatCustomRangeButtonLabel(
+        "2026-03-25T16:00:00.000Z",
+        "2026-03-27T15:59:59.999Z",
+        "Asia/Shanghai",
+      ),
+    ).toBe("03/26 – 03/27");
+
+    expect(
+      formatCustomRangeButtonLabel(
+        "2026-03-26T02:00:00.000Z",
+        "2026-03-26T09:59:59.999Z",
+        "Asia/Shanghai",
+      ),
+    ).toBe("03/26 10:00–18:00");
   });
 
   it("returns semantic metadata for each filter type", () => {

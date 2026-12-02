@@ -4,8 +4,10 @@ import { useTranslations } from "next-intl";
 import {
   Bar,
   BarChart,
+  type BarShapeProps,
   CartesianGrid,
   LabelList,
+  Rectangle,
   ResponsiveContainer,
   Tooltip,
   XAxis,
@@ -85,6 +87,8 @@ type BreakdownTooltipContentProps = {
   }>;
   metric: BreakdownMetric;
   locale: string;
+  isSelected?: boolean;
+  interactive?: boolean;
 };
 
 function getMetricLabelKey(metric: BreakdownMetric) {
@@ -101,8 +105,11 @@ export function BreakdownTooltipContent({
   payload,
   metric,
   locale,
+  isSelected = false,
+  interactive = false,
 }: BreakdownTooltipContentProps) {
   const t = useTranslations("usage.breakdowns.table");
+  const tBreakdowns = useTranslations("usage.breakdowns");
   const point = payload?.[0]?.payload;
 
   if (!active || !point) {
@@ -166,6 +173,13 @@ export function BreakdownTooltipContent({
           </span>
         </div>
       </div>
+      {interactive && point.key !== "__others__" ? (
+        <div className="mt-2.5 border-t border-border/60 pt-2 text-[11px] text-muted-foreground">
+          {isSelected
+            ? tBreakdowns("clickToRemoveFilter")
+            : tBreakdowns("clickToFilter")}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -175,6 +189,8 @@ type BreakdownChartInnerProps = {
   chartHeight: number;
   metric: BreakdownMetric;
   locale: string;
+  selectedKeys?: readonly string[];
+  onSelectRow?: (key: string) => void;
 };
 
 export function BreakdownChartInner({
@@ -182,7 +198,15 @@ export function BreakdownChartInner({
   chartHeight,
   metric,
   locale,
+  selectedKeys = [],
+  onSelectRow,
 }: BreakdownChartInnerProps) {
+  const baseFill =
+    metric === "estimatedCostUsd" ? "var(--chart-2)" : "var(--chart-1)";
+  const selectedSet = new Set(selectedKeys);
+  const hasSelection = selectedSet.size > 0;
+  const interactive = Boolean(onSelectRow);
+
   return (
     <div
       className="w-full min-w-0 flex-1"
@@ -233,23 +257,58 @@ export function BreakdownChartInner({
           />
           <Tooltip
             cursor={{ fill: "var(--muted)", opacity: 0.45 }}
-            content={(props) => (
-              <BreakdownTooltipContent
-                {...props}
-                metric={metric}
-                locale={locale}
-              />
-            )}
+            content={(props) => {
+              const datum = props.payload?.[0]?.payload as
+                | BreakdownChartDatum
+                | undefined;
+
+              return (
+                <BreakdownTooltipContent
+                  {...props}
+                  metric={metric}
+                  locale={locale}
+                  interactive={interactive}
+                  isSelected={Boolean(datum && selectedSet.has(datum.key))}
+                />
+              );
+            }}
           />
           <Bar
             dataKey="value"
-            fill={
-              metric === "estimatedCostUsd"
-                ? "var(--chart-2)"
-                : "var(--chart-1)"
-            }
+            fill={baseFill}
             radius={[0, 6, 6, 0]}
             background={{ fill: "var(--card)" }}
+            onClick={(barItem) => {
+              const payload = barItem.payload as
+                | BreakdownChartDatum
+                | undefined;
+              const rowKey = payload?.key;
+              if (rowKey && rowKey !== "__others__") {
+                onSelectRow?.(rowKey);
+              }
+            }}
+            shape={(barProps: BarShapeProps) => {
+              const payload = barProps.payload as
+                | BreakdownChartDatum
+                | undefined;
+              const rowKey = payload?.key;
+              const dimmed =
+                hasSelection && (!rowKey || !selectedSet.has(rowKey));
+              const clickable = interactive && rowKey !== "__others__";
+
+              return (
+                <Rectangle
+                  x={barProps.x}
+                  y={barProps.y}
+                  width={barProps.width}
+                  height={barProps.height}
+                  radius={barProps.radius}
+                  fill={baseFill}
+                  fillOpacity={dimmed ? 0.35 : 1}
+                  className={clickable ? "cursor-pointer" : undefined}
+                />
+              );
+            }}
           >
             <LabelList
               dataKey="valueLabel"

@@ -4,19 +4,19 @@ import { getTranslations } from "next-intl/server";
 import { Suspense } from "react";
 
 import { AppShell } from "@/components/app/app-shell";
-import { ProfileHeatmap } from "@/components/social/profile-heatmap";
-import { ProfileHeatmapMarkdownButton } from "@/components/social/profile-heatmap-markdown-button";
-import { ShareBadgesDialog } from "@/components/social/share-badges-dialog";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { BreakdownGrid } from "@/components/usage/breakdown-grid";
-import { CliSetupSection } from "@/components/usage/cli-setup-section";
+import { CliSetupSteps } from "@/components/usage/cli-setup-steps";
 import { EmptyState } from "@/components/usage/empty-state";
+import { buildUsageHref } from "@/components/usage/filter-query";
+import { hasActiveFilters } from "@/components/usage/filter-state";
 import { FiltersBar } from "@/components/usage/filters-bar";
 import { KpiGrid } from "@/components/usage/kpi-grid";
 import { UsagePageShell } from "@/components/usage/page-shell";
 import { SessionsSection } from "@/components/usage/sessions-section";
+import { UsageShareMenu } from "@/components/usage/usage-share-menu";
 import { UsageVisualizationCard } from "@/components/usage/usage-visualization-card";
 import { Link } from "@/i18n/navigation";
 import { redirectIfUsernameSetupNeeded } from "@/lib/account-setup";
@@ -64,11 +64,11 @@ function resolveQueryParams(
     preset: firstValue(params.preset),
     from: firstValue(params.from),
     to: firstValue(params.to),
-    apiKeyId: firstValue(params.apiKeyId),
-    deviceId: firstValue(params.deviceId),
-    source: firstValue(params.source),
-    model: firstValue(params.model),
-    projectKey: firstValue(params.projectKey),
+    apiKeyId: params.apiKeyId,
+    deviceId: params.deviceId,
+    source: params.source,
+    model: params.model,
+    projectKey: params.projectKey,
   });
 
   if (!parsed.success) {
@@ -76,6 +76,21 @@ function resolveQueryParams(
   }
 
   return parsed.data;
+}
+
+function buildClearFiltersHref(
+  query: ReturnType<typeof resolveQueryParams>,
+): string {
+  const baseSearch = new URLSearchParams();
+  if (query.preset && query.preset !== "7d") {
+    baseSearch.set("preset", query.preset);
+  }
+  if (query.preset === "custom" && query.from && query.to) {
+    baseSearch.set("from", query.from);
+    baseSearch.set("to", query.to);
+  }
+
+  return buildUsageHref(baseSearch.toString(), {});
 }
 
 export default async function UsagePage({
@@ -98,11 +113,14 @@ export default async function UsagePage({
     userId: session.user.id,
     query,
   });
-  // Run the secondary all-history queries after the dashboard snapshot has
-  // been reduced. Keeping these phases separate avoids retaining several
-  // large Prisma result sets at the same time.
+  // Run the secondary queries after the dashboard snapshot has been reduced.
+  // Keeping these phases separate avoids retaining several large Prisma result
+  // sets in memory at the same time.
   const [filterOptions, activityHeatmap] = await Promise.all([
-    getFilterOptions(session.user.id),
+    getFilterOptions(session.user.id, {
+      range: dashboard.range,
+      selectedFilters: dashboard.filters,
+    }),
     getActivityHeatmap365({
       userId: session.user.id,
       timezone: preference.timezone,
@@ -112,6 +130,7 @@ export default async function UsagePage({
   const hasData =
     dashboard.overview.totalTokens.current > 0 ||
     dashboard.overview.sessions.current > 0;
+  const hasFilters = hasActiveFilters(dashboard.filters);
   const usageReportShareData =
     hasData && !dashboard.truncated
       ? buildUsageShareCardData({
@@ -133,7 +152,8 @@ export default async function UsagePage({
         ),
       })
     : t("noSyncYet");
-  const hasKeys = filterOptions.apiKeys.length > 0;
+  const hasKeys =
+    filterOptions.hasAnyApiKey ?? filterOptions.apiKeys.length > 0;
   const cliKeysHref = hasKeys
     ? SETTINGS_CLI_KEYS_HREF
     : settingsCliKeysHrefWithCreateDialog();
@@ -149,6 +169,15 @@ export default async function UsagePage({
   const heatmapMarkdown = compactSvgUrl
     ? `![TokenArena Activity](${compactSvgUrl})`
     : null;
+  const clearFiltersHref = buildClearFiltersHref(query);
+  const cliActionButton = (
+    <Button asChild size="default" type="button">
+      <Link href={cliKeysHref}>
+        {hasKeys ? t("cliSetup.manageKeys") : t("emptyState.createFirstKey")}
+      </Link>
+    </Button>
+  );
+
   return (
     <AppShell
       locale={locale}
@@ -164,27 +193,6 @@ export default async function UsagePage({
     >
       <UsagePageShell>
         <div className="space-y-4">
-          <Card className="bg-card shadow-sm ring-1 ring-border/60">
-            <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-border/50 pb-3 sm:px-6">
-              <div className="min-w-0">
-                <CardTitle>{tProfile("activityTitle")}</CardTitle>
-              </div>
-              {heatmapMarkdown ? (
-                <div className="shrink-0">
-                  <ProfileHeatmapMarkdownButton markdown={heatmapMarkdown} />
-                </div>
-              ) : null}
-            </CardHeader>
-            <CardContent className="flex flex-1 flex-col justify-center gap-4 pt-4 sm:px-6">
-              <ProfileHeatmap
-                locale={locale}
-                days={activityHeatmap}
-                lessLabel={tProfile("less")}
-                moreLabel={tProfile("more")}
-              />
-            </CardContent>
-          </Card>
-
           <Suspense fallback={null}>
             <FiltersBar
               preset={dashboard.range.preset}
@@ -195,12 +203,16 @@ export default async function UsagePage({
               }}
               filters={dashboard.filters}
               options={filterOptions}
+              lastSyncedAt={dashboard.lastSyncedAt?.toISOString() ?? null}
               lastSyncedText={lastSyncedText}
-              badgesSlot={
-                <ShareBadgesDialog
-                  username={session.user.username}
+              cliSetupSlot={<CliSetupSteps step1Action={cliActionButton} />}
+              shareSlot={
+                <UsageShareMenu
+                  username={session.user.username ?? ""}
                   publicProfileEnabled={preference.publicProfileEnabled}
                   appUrl={appUrl}
+                  usageReportShareData={usageReportShareData}
+                  heatmapMarkdown={heatmapMarkdown}
                 />
               }
             />
@@ -214,42 +226,47 @@ export default async function UsagePage({
 
           {hasData || dashboard.truncated ? (
             <>
-              <UsageVisualizationCard
-                trendData={dashboard.tokenTrend}
-                heatmapData={dashboard.hourlyActivityHeatmap}
-              />
               <KpiGrid
                 overview={dashboard.overview}
                 pricingSummary={dashboard.pricingSummary}
                 modelPricingRows={dashboard.modelPricingRows}
               />
-              <BreakdownGrid breakdowns={dashboard.breakdowns} />
+              <UsageVisualizationCard
+                trendData={dashboard.tokenTrend}
+                heatmapData={dashboard.hourlyActivityHeatmap}
+                yearlyHeatmap={{
+                  locale,
+                  days: activityHeatmap,
+                  lessLabel: tProfile("less"),
+                  moreLabel: tProfile("more"),
+                  markdown: heatmapMarkdown,
+                }}
+              />
+              <BreakdownGrid
+                breakdowns={dashboard.breakdowns}
+                activeFilters={dashboard.filters}
+              />
               <SessionsSection
                 sessions={dashboard.sessions}
                 timezone={preference.timezone}
               />
-              <CliSetupSection
-                step1Action={
-                  <Button asChild size="default" type="button">
-                    <Link href={cliKeysHref}>
-                      {hasKeys
-                        ? t("cliSetup.manageKeys")
-                        : t("emptyState.createFirstKey")}
-                    </Link>
-                  </Button>
-                }
-              />
             </>
-          ) : (
-            <EmptyState
-              step1Action={
-                <Button asChild size="default" type="button">
-                  <Link href={cliKeysHref}>
-                    {t("emptyState.createFirstKey")}
-                  </Link>
+          ) : hasFilters ? (
+            <Card>
+              <CardHeader>
+                <CardTitle>{t("filteredEmptyTitle")}</CardTitle>
+              </CardHeader>
+              <CardContent className="flex flex-col items-start gap-3">
+                <p className="text-sm text-muted-foreground">
+                  {t("filteredEmptyDescription")}
+                </p>
+                <Button asChild size="sm" variant="outline">
+                  <Link href={clearFiltersHref}>{t("filters.clearAll")}</Link>
                 </Button>
-              }
-            />
+              </CardContent>
+            </Card>
+          ) : (
+            <EmptyState step1Action={cliActionButton} />
           )}
         </div>
       </UsagePageShell>

@@ -263,16 +263,47 @@ export const ingestRequestSchema = z.object({
   syncAchievements: z.boolean().default(true),
 });
 
+export const DASHBOARD_MAX_FILTER_VALUES = 100;
+
+function multiFilterParamSchema(transform?: (value: string) => string) {
+  const baseItem = z.string().trim().min(1);
+  const itemSchema = transform ? baseItem.transform(transform) : baseItem;
+
+  return z
+    .union([
+      itemSchema,
+      z.array(itemSchema).min(1).max(DASHBOARD_MAX_FILTER_VALUES),
+    ])
+    .transform((value) =>
+      Array.from(new Set(Array.isArray(value) ? value : [value])),
+    )
+    .optional();
+}
+
+export const filterOptionsQuerySchema = z
+  .object({
+    preset: dashboardPresetSchema.optional(),
+    from: dashboardDateParamSchema.optional(),
+    to: dashboardDateParamSchema.optional(),
+  })
+  .refine(
+    (input) => input.preset !== "custom" || Boolean(input.from && input.to),
+    {
+      message: "Custom ranges require both from and to.",
+      path: ["from"],
+    },
+  );
+
 export const dashboardQuerySchema = z
   .object({
     preset: dashboardPresetSchema.optional(),
     from: dashboardDateParamSchema.optional(),
     to: dashboardDateParamSchema.optional(),
-    apiKeyId: z.string().trim().min(1).optional(),
-    deviceId: z.string().trim().min(1).optional(),
-    source: z.string().trim().min(1).transform(normalizeUsageSource).optional(),
-    model: z.string().trim().min(1).optional(),
-    projectKey: z.string().trim().min(1).optional(),
+    apiKeyId: multiFilterParamSchema(),
+    deviceId: multiFilterParamSchema(),
+    source: multiFilterParamSchema(normalizeUsageSource),
+    model: multiFilterParamSchema(),
+    projectKey: multiFilterParamSchema(),
   })
   .refine(
     (input) => input.preset !== "custom" || Boolean(input.from && input.to),

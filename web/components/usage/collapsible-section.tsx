@@ -10,6 +10,7 @@ type CollapsibleSectionProps = {
   title: string;
   description?: string;
   countLabel?: string;
+  headerAction?: ReactNode;
   defaultOpen?: boolean;
   className?: string;
   contentClassName?: string;
@@ -20,6 +21,7 @@ export function CollapsibleSection({
   title,
   description,
   countLabel,
+  headerAction,
   defaultOpen = false,
   className,
   contentClassName,
@@ -35,14 +37,14 @@ export function CollapsibleSection({
         className,
       )}
     >
-      <button
-        type="button"
-        className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left sm:px-6"
-        onClick={() => setIsOpen((current) => !current)}
-        aria-expanded={isOpen}
-      >
-        <div className="min-w-0">
-          <div className="flex flex-wrap items-center gap-2">
+      <div className="flex w-full items-center justify-between gap-3 px-4 py-3 sm:px-6">
+        <button
+          type="button"
+          className="flex min-w-0 flex-1 items-center gap-2 text-left"
+          onClick={() => setIsOpen((current) => !current)}
+          aria-expanded={isOpen}
+        >
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
             <h2 className="text-base leading-none font-medium">{title}</h2>
             {description ? (
               <span className="text-xs text-muted-foreground">
@@ -50,22 +52,31 @@ export function CollapsibleSection({
               </span>
             ) : null}
             {countLabel ? (
-              <span className="text-xs text-muted-foreground">
+              <span className="inline-flex items-center rounded-full bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground tabular-nums">
                 {countLabel}
               </span>
             ) : null}
           </div>
-        </div>
+        </button>
 
-        <span className="inline-flex size-7 shrink-0 items-center justify-center rounded-full border border-border/60 text-muted-foreground">
-          <ChevronDown
-            className={cn(
-              "size-3.5 transition-transform",
-              isOpen && "rotate-180",
-            )}
-          />
-        </span>
-      </button>
+        <div className="flex shrink-0 items-center gap-2">
+          {headerAction}
+          <button
+            type="button"
+            tabIndex={-1}
+            aria-hidden="true"
+            className="inline-flex size-7 shrink-0 items-center justify-center rounded-full border border-border/60 text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
+            onClick={() => setIsOpen((current) => !current)}
+          >
+            <ChevronDown
+              className={cn(
+                "size-3.5 transition-transform",
+                isOpen && "rotate-180",
+              )}
+            />
+          </button>
+        </div>
+      </div>
 
       {isOpen ? (
         <div

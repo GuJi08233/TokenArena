@@ -1,14 +1,22 @@
 import { describe, expect, it } from "vitest";
 
-import { buildUsageHref } from "./filter-query";
+import { buildUsageHref, toggleFilterValue } from "./filter-query";
 
 describe("buildUsageHref", () => {
   it("adds a selected filter while preserving existing params", () => {
     expect(
       buildUsageHref("preset=30d&model=gpt-5.4", {
-        source: "claude-code",
+        source: ["claude-code"],
       }),
     ).toBe("/usage?preset=30d&model=gpt-5.4&source=claude-code");
+  });
+
+  it("writes repeated params for multi-select filter arrays", () => {
+    expect(
+      buildUsageHref("preset=30d&model=old", {
+        model: ["gpt-5.4", "claude-sonnet-4", "gpt-5.4"],
+      }),
+    ).toBe("/usage?preset=30d&model=gpt-5.4&model=claude-sonnet-4");
   });
 
   it("removes a filter when the selection resets to all", () => {
@@ -25,5 +33,19 @@ describe("buildUsageHref", () => {
         source: null,
       }),
     ).toBe("/usage");
+  });
+});
+
+describe("toggleFilterValue", () => {
+  it("adds a value when absent and removes it when present", () => {
+    expect(toggleFilterValue(undefined, "gpt-5.4")).toEqual(["gpt-5.4"]);
+    expect(toggleFilterValue(["gpt-5.4"], "claude-sonnet-4")).toEqual([
+      "gpt-5.4",
+      "claude-sonnet-4",
+    ]);
+    expect(
+      toggleFilterValue(["gpt-5.4", "claude-sonnet-4"], "gpt-5.4"),
+    ).toEqual(["claude-sonnet-4"]);
+    expect(toggleFilterValue(["gpt-5.4"], "gpt-5.4")).toBeNull();
   });
 });

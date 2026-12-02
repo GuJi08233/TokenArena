@@ -19,12 +19,19 @@ export type DashboardRange = {
   timezone: string;
 };
 
+export type UsageFilterKey =
+  | "apiKeyId"
+  | "deviceId"
+  | "source"
+  | "model"
+  | "projectKey";
+
 export type UsageFilters = {
-  apiKeyId?: string;
-  deviceId?: string;
-  source?: string;
-  model?: string;
-  projectKey?: string;
+  apiKeyId?: string[];
+  deviceId?: string[];
+  source?: string[];
+  model?: string[];
+  projectKey?: string[];
 };
 
 export type UsageMetricTotals = {
@@ -198,6 +205,7 @@ export type UsageFilterOptions = {
     name: string;
     status: UsageApiKeyStatus;
   }>;
+  hasAnyApiKey?: boolean;
   devices: FilterOption[];
   sources: FilterOption[];
   models: FilterOption[];

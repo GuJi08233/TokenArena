@@ -15,21 +15,34 @@ vi.mock("@/components/ui/count-up", () => ({
 
 vi.mock("next-intl/server", () => ({
   getTranslations:
-    async () => (key: string, values?: Record<string, string>) => {
+    async () => (key: string, values?: Record<string, string | number>) => {
       if (key === "deltaVsPrevious") {
         return `${values?.delta ?? ""} vs previous ${values?.previous ?? ""}`;
+      }
+      if (key === "pricedModelsSummary") {
+        return `${values?.priced}/${values?.total} models priced`;
+      }
+      if (key === "tokenCompositionInline") {
+        return `In ${values?.input} · Out ${values?.output} · Cache ${values?.cache}`;
+      }
+      if (key === "totalTimeInline") {
+        return `Total span ${values?.value}`;
+      }
+      if (key === "messagesInline") {
+        return `${values?.total} msgs (${values?.user} user)`;
       }
 
       return (
         {
           estimatedCost: "Est. Cost",
           totalTokens: "Total Tokens",
+          tokenCompositionOpen: "View token breakdown",
+          tokenCompositionTitle: "Token Breakdown",
           inputTokens: "Input Tokens",
           outputTokens: "Output Tokens",
           reasoningTokens: "Reasoning Tokens",
-          reasoningIncluded: `${values?.value ?? ""} reasoning`,
-          reasoningSuffix: " reasoning",
           cachedTokens: "Cached Tokens",
+          cacheCreationTokens: "Cache Write Tokens",
           activeTime: "Active Time",
           totalTime: "Total Time",
           "definitions.activeTime.open": "What is active time?",
@@ -45,8 +58,6 @@ vi.mock("next-intl/server", () => ({
           "definitions.totalTime.details":
             "Idle time inside a session is included, but gaps between sessions are not.",
           sessions: "Sessions",
-          messages: "Messages",
-          userMessages: "User Messages",
         }[key] ?? key
       );
     },
@@ -59,7 +70,7 @@ vi.mock("./pricing-match-dialog", () => ({
 import { KpiGrid } from "./kpi-grid";
 
 describe("KpiGrid", () => {
-  it("renders output as a combined completion total with smaller reasoning text", async () => {
+  it("renders 4 hero cards with always-visible deltas and compact sub-metrics", async () => {
     const markup = renderToStaticMarkup(
       await KpiGrid({
         overview: {
@@ -100,39 +111,32 @@ describe("KpiGrid", () => {
       }),
     );
 
-    const titleIndex = markup.indexOf("Est. Cost");
-    const costDeltaIndex = markup.indexOf("+$23.36");
-    const costCurrentIndex = markup.indexOf("$123.46");
-    const tokenTitleIndex = markup.indexOf("Total Tokens");
-    const outputTitleIndex = markup.indexOf("Output Tokens");
-    const deltaIndex = markup.indexOf("+197.9M");
-    const currentIndex = markup.indexOf("330.8M");
-
-    expect(titleIndex).toBeGreaterThan(-1);
-    expect(costDeltaIndex).toBeGreaterThan(titleIndex);
-    expect(costCurrentIndex).toBeGreaterThan(costDeltaIndex);
-    expect(tokenTitleIndex).toBeGreaterThan(costCurrentIndex);
-    expect(outputTitleIndex).toBeGreaterThan(tokenTitleIndex);
-    expect(deltaIndex).toBeGreaterThan(titleIndex);
-    expect(currentIndex).toBeGreaterThan(deltaIndex);
+    expect(markup).toContain("Est. Cost");
     expect(markup).toContain("$123.46");
     expect(markup).toContain('title="+$23.36 vs previous $100.10"');
+    expect(markup).toContain("4/4 models priced");
     expect(markup).toContain('data-slot="pricing-match-dialog"');
+
+    expect(markup).toContain("Total Tokens");
     expect(markup).toContain("330.8M");
     expect(markup).toContain(">+197.9M</span>");
-    expect(markup).toContain("2.6M");
-    expect(markup).toContain("825.5K");
-    expect(markup).toContain(" reasoning");
-    expect(markup).toContain('title="-550.6K vs previous 3.2M"');
-    expect(markup).toContain(">+6h45m</span>");
-    expect(markup).toContain('title="+197.9M vs previous 132.9M"');
-    expect(markup).toContain('title="-377 vs previous 784"');
+    expect(markup).toContain("In 18.7M · Out 2.6M · Cache 310.3M");
+    expect(markup).toContain('aria-label="View token breakdown"');
+
+    expect(markup).toContain("Active Time");
+    expect(markup).toContain("11h 30m");
+    expect(markup).toContain(">+5h40m</span>");
+    expect(markup).toContain("Total span 17h 16m");
     expect(markup).toContain('aria-label="What is active time?"');
     expect(markup).toContain('aria-label="What is total time?"');
-    expect(markup).toContain("flex items-center justify-between gap-2");
+
+    expect(markup).toContain("Sessions");
+    expect(markup).toContain("53");
+    expect(markup).toContain("4.6K msgs (407 user)");
+
     expect(markup).toContain('data-delta-tone="positive"');
-    expect(markup).toContain('data-delta-tone="negative"');
-    expect(markup).not.toContain(">Reasoning Tokens</h3>");
-    expect(markup).not.toContain("<sup");
+    expect(markup).not.toContain("opacity-0");
+    expect(markup).not.toContain(">Input Tokens</div>");
+    expect(markup).not.toContain(">Reasoning Tokens</div>");
   });
 });

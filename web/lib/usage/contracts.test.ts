@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  DASHBOARD_MAX_FILTER_VALUES,
   dashboardQuerySchema,
+  filterOptionsQuerySchema,
   INGEST_FUTURE_TOLERANCE_MS,
   INGEST_MAX_BUCKETS,
   INGEST_MAX_SESSIONS,
@@ -537,5 +539,53 @@ describe("dashboardQuerySchema wall-clock custom edges", () => {
     });
 
     expect(result.success).toBe(false);
+  });
+});
+
+describe("dashboardQuerySchema multi-select filters", () => {
+  it("normalizes single and array filter values into deduplicated arrays", () => {
+    const result = dashboardQuerySchema.safeParse({
+      model: "gpt-5.4",
+      source: ["snow-app", "codex", "snow"],
+      projectKey: ["proj-a", "proj-a"],
+    });
+
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect(result.data.model).toEqual(["gpt-5.4"]);
+      expect(result.data.source).toEqual(["snow", "codex"]);
+      expect(result.data.projectKey).toEqual(["proj-a"]);
+    }
+  });
+
+  it("rejects empty filter strings and oversized arrays", () => {
+    expect(dashboardQuerySchema.safeParse({ model: "" }).success).toBe(false);
+    expect(dashboardQuerySchema.safeParse({ model: [] }).success).toBe(false);
+    expect(
+      dashboardQuerySchema.safeParse({
+        model: Array.from(
+          { length: DASHBOARD_MAX_FILTER_VALUES + 1 },
+          (_, index) => `m-${index}`,
+        ),
+      }).success,
+    ).toBe(false);
+  });
+});
+
+describe("filterOptionsQuerySchema", () => {
+  it("validates presets and custom ranges", () => {
+    expect(filterOptionsQuerySchema.safeParse({ preset: "7d" }).success).toBe(
+      true,
+    );
+    expect(
+      filterOptionsQuerySchema.safeParse({ preset: "custom" }).success,
+    ).toBe(false);
+    expect(
+      filterOptionsQuerySchema.safeParse({
+        preset: "custom",
+        from: "2026-03-01",
+        to: "2026-03-07",
+      }).success,
+    ).toBe(true);
   });
 });

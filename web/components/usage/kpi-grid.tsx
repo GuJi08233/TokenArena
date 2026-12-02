@@ -21,96 +21,13 @@ type KpiGridProps = {
   modelPricingRows?: ModelPricingRow[];
 };
 
-type SingleKpiConfig = {
-  type: "single";
-  key: keyof UsageOverviewMetrics | "estimatedCostUsd";
-  labelKey: string;
-  kind: KpiMetricKind;
-};
-
-type CombinedKpiConfig = {
-  type: "combined";
-  labelKey: string;
-  primary: {
-    key: keyof UsageOverviewMetrics;
-    labelKey: string;
-    kind: KpiMetricKind;
-  };
-  secondary: {
-    key: keyof UsageOverviewMetrics;
-    labelKey: string;
-    kind: KpiMetricKind;
-  };
-};
-
-type KpiConfig = SingleKpiConfig | CombinedKpiConfig;
-
-const kpis: KpiConfig[] = [
-  {
-    type: "single",
-    key: "estimatedCostUsd",
-    labelKey: "estimatedCost",
-    kind: "currency",
-  },
-  {
-    type: "single",
-    key: "totalTokens",
-    labelKey: "totalTokens",
-    kind: "tokens",
-  },
-  {
-    type: "single",
-    key: "inputTokens",
-    labelKey: "inputTokens",
-    kind: "tokens",
-  },
-  {
-    type: "combined",
-    labelKey: "outputTokens",
-    primary: {
-      key: "outputTokens",
-      labelKey: "outputTokens",
-      kind: "tokens",
-    },
-    secondary: {
-      key: "reasoningTokens",
-      labelKey: "reasoningTokens",
-      kind: "tokens",
-    },
-  },
-  {
-    type: "combined",
-    labelKey: "cacheTokens",
-    primary: { key: "cachedTokens", labelKey: "cachedTokens", kind: "tokens" },
-    secondary: {
-      key: "cacheCreationTokens",
-      labelKey: "cacheCreationTokens",
-      kind: "tokens",
-    },
-  },
-  {
-    type: "single",
-    key: "activeSeconds",
-    labelKey: "activeTime",
-    kind: "duration",
-  },
-  {
-    type: "single",
-    key: "totalSeconds",
-    labelKey: "totalTime",
-    kind: "duration",
-  },
-  { type: "single", key: "sessions", labelKey: "sessions", kind: "count" },
-  { type: "single", key: "messages", labelKey: "messages", kind: "count" },
-  {
-    type: "single",
-    key: "userMessages",
-    labelKey: "userMessages",
-    kind: "count",
-  },
-];
-
 type DeltaTone = "positive" | "negative" | "neutral";
+
+type MetricSnapshot = {
+  current: number;
+  previous: number;
+  delta: number;
+};
 
 function getDeltaTone(value: number): DeltaTone {
   if (value > 0) {
@@ -135,49 +52,14 @@ function getDeltaToneClasses(tone: DeltaTone) {
   }
 }
 
-type MetricSnapshot = {
-  current: number;
-  previous: number;
-  delta: number;
-};
-
-function getMetricSnapshot(
-  key: SingleKpiConfig["key"] | keyof UsageOverviewMetrics,
-  overview: UsageOverviewMetrics,
-  pricingSummary?: UsagePricingSummary,
-): MetricSnapshot {
-  if (key === "estimatedCostUsd") {
-    return {
-      current: pricingSummary?.currentUsd ?? 0,
-      previous: pricingSummary?.previousUsd ?? 0,
-      delta: pricingSummary?.deltaUsd ?? 0,
-    };
-  }
-
-  return overview[key];
-}
-
-function sumMetricSnapshots(
-  left: MetricSnapshot,
-  right: MetricSnapshot,
-): MetricSnapshot {
-  return {
-    current: left.current + right.current,
-    previous: left.previous + right.previous,
-    delta: left.delta + right.delta,
-  };
-}
-
 function DeltaBadge({
   metric,
   kind,
   title,
-  compact = false,
 }: {
   metric: MetricSnapshot;
   kind: KpiMetricKind;
   title: string;
-  compact?: boolean;
 }) {
   const deltaTone = getDeltaTone(metric.delta);
 
@@ -188,9 +70,7 @@ function DeltaBadge({
         data-delta-tone={deltaTone}
         title={title}
         className={cn(
-          "inline-flex shrink-0 items-center rounded-md px-1.5 py-0.5 leading-none font-medium",
-          "opacity-0 transition-opacity duration-150 group-hover/card:opacity-100",
-          compact ? "text-[0.6rem]" : "text-[0.65rem]",
+          "inline-flex shrink-0 items-center rounded-md px-1.5 py-0.5 text-[0.65rem] leading-none font-medium tabular-nums",
           getDeltaToneClasses(deltaTone),
         )}
       >
@@ -209,120 +89,213 @@ export async function KpiGrid({
 }: KpiGridProps) {
   const t = await getTranslations("usage.kpis");
 
-  return (
-    <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-5">
-      {kpis.map((kpi) => {
-        if (kpi.type === "combined") {
-          const primaryMetric = getMetricSnapshot(
-            kpi.primary.key,
-            overview,
-            pricingSummary,
-          );
-          const secondaryMetric = getMetricSnapshot(
-            kpi.secondary.key,
-            overview,
-            pricingSummary,
-          );
-          const combinedMetric = sumMetricSnapshots(
-            primaryMetric,
-            secondaryMetric,
-          );
-          const primaryDeltaDescription = t("deltaVsPrevious", {
-            delta: formatKpiDelta(combinedMetric.delta, kpi.primary.kind),
-            previous: formatKpiMetricValue(
-              combinedMetric.previous,
-              kpi.primary.kind,
+  const costMetric: MetricSnapshot = {
+    current: pricingSummary?.currentUsd ?? 0,
+    previous: pricingSummary?.previousUsd ?? 0,
+    delta: pricingSummary?.deltaUsd ?? 0,
+  };
+  const costDeltaTitle = t("deltaVsPrevious", {
+    delta: formatKpiDelta(costMetric.delta, "currency"),
+    previous: formatKpiMetricValue(costMetric.previous, "currency"),
+  });
+
+  const tokensMetric = overview.totalTokens;
+  const tokensDeltaTitle = t("deltaVsPrevious", {
+    delta: formatKpiDelta(tokensMetric.delta, "tokens"),
+    previous: formatKpiMetricValue(tokensMetric.previous, "tokens"),
+  });
+  const outputCombined =
+    overview.outputTokens.current + overview.reasoningTokens.current;
+  const cacheCombined =
+    overview.cachedTokens.current + overview.cacheCreationTokens.current;
+  const tokenRows = [
+    {
+      label: t("inputTokens"),
+      value: formatKpiMetricValue(overview.inputTokens.current, "tokens"),
+    },
+    {
+      label: t("outputTokens"),
+      value: formatKpiMetricValue(overview.outputTokens.current, "tokens"),
+    },
+    ...(overview.reasoningTokens.current > 0
+      ? [
+          {
+            label: t("reasoningTokens"),
+            value: formatKpiMetricValue(
+              overview.reasoningTokens.current,
+              "tokens",
             ),
-          });
+          },
+        ]
+      : []),
+    {
+      label: t("cachedTokens"),
+      value: formatKpiMetricValue(overview.cachedTokens.current, "tokens"),
+    },
+    ...(overview.cacheCreationTokens.current > 0
+      ? [
+          {
+            label: t("cacheCreationTokens"),
+            value: formatKpiMetricValue(
+              overview.cacheCreationTokens.current,
+              "tokens",
+            ),
+          },
+        ]
+      : []),
+  ];
 
-          return (
-            <Card key={kpi.labelKey} size="sm">
-              <CardHeader>
-                <div className="flex items-center justify-between gap-2">
-                  <CardTitle>{t(kpi.labelKey)}</CardTitle>
-                  <DeltaBadge
-                    metric={combinedMetric}
-                    kind={kpi.primary.kind}
-                    title={primaryDeltaDescription}
-                  />
-                </div>
-              </CardHeader>
-              <CardContent>
-                <div className="flex flex-wrap items-end gap-x-3 gap-y-1">
-                  <div className="text-2xl font-semibold tracking-tight">
-                    <AnimatedKpiValue
-                      kind={kpi.primary.kind}
-                      to={combinedMetric.current}
-                    />
-                  </div>
-                  <div className="inline-flex flex-wrap items-baseline gap-x-1 pb-1 text-xs text-muted-foreground">
-                    <AnimatedKpiValue
-                      kind={kpi.secondary.kind}
-                      to={secondaryMetric.current}
-                    />
-                    <span>
-                      {t(
-                        kpi.secondary.key === "reasoningTokens"
-                          ? "reasoningSuffix"
-                          : "cacheCreationSuffix",
-                      )}
-                    </span>
-                  </div>
-                </div>
-              </CardContent>
-            </Card>
-          );
-        }
+  const activeTimeMetric = overview.activeSeconds;
+  const activeTimeDeltaTitle = t("deltaVsPrevious", {
+    delta: formatKpiDelta(activeTimeMetric.delta, "duration"),
+    previous: formatKpiMetricValue(activeTimeMetric.previous, "duration"),
+  });
 
-        const metric = getMetricSnapshot(kpi.key, overview, pricingSummary);
-        const previousValue = formatKpiMetricValue(metric.previous, kpi.kind);
-        const deltaDescription = t("deltaVsPrevious", {
-          delta: formatKpiDelta(metric.delta, kpi.kind),
-          previous: previousValue,
-        });
-        const isEstimatedCostCard = kpi.key === "estimatedCostUsd";
-        const definitionKey =
-          kpi.key === "activeSeconds"
-            ? "activeTime"
-            : kpi.key === "totalSeconds"
-              ? "totalTime"
-              : null;
+  const sessionsMetric = overview.sessions;
+  const sessionsDeltaTitle = t("deltaVsPrevious", {
+    delta: formatKpiDelta(sessionsMetric.delta, "count"),
+    previous: formatKpiMetricValue(sessionsMetric.previous, "count"),
+  });
 
-        return (
-          <Card key={kpi.key} size="sm">
-            <CardHeader>
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5">
-                  <CardTitle>{t(kpi.labelKey)}</CardTitle>
-                  {definitionKey ? (
-                    <MetricDefinitionPopover
-                      ariaLabel={t(`definitions.${definitionKey}.open`)}
-                      title={t(`definitions.${definitionKey}.title`)}
-                      paragraphs={[
-                        t(`definitions.${definitionKey}.summary`),
-                        t(`definitions.${definitionKey}.details`),
-                      ]}
-                    />
-                  ) : null}
-                  {isEstimatedCostCard ? (
-                    <PricingMatchDialog rows={modelPricingRows} />
-                  ) : null}
-                </div>
-                <DeltaBadge
-                  metric={metric}
-                  kind={kpi.kind}
-                  title={deltaDescription}
-                />
-              </div>
-            </CardHeader>
-            <CardContent>
-              <div className="text-2xl font-semibold tracking-tight">
-                <AnimatedKpiValue kind={kpi.kind} to={metric.current} />
-              </div>
-            </CardContent>
-          </Card>
-        );
-      })}
+  return (
+    <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+      <Card size="sm">
+        <CardHeader>
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <CardTitle>{t("estimatedCost")}</CardTitle>
+              <PricingMatchDialog rows={modelPricingRows} />
+            </div>
+            <DeltaBadge
+              metric={costMetric}
+              kind="currency"
+              title={costDeltaTitle}
+            />
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-1">
+          <div className="text-2xl font-semibold tracking-tight tabular-nums">
+            <AnimatedKpiValue kind="currency" to={costMetric.current} />
+          </div>
+          {pricingSummary && pricingSummary.totalModels > 0 ? (
+            <p className="text-xs text-muted-foreground tabular-nums">
+              {t("pricedModelsSummary", {
+                priced: pricingSummary.pricedModels,
+                total: pricingSummary.totalModels,
+              })}
+            </p>
+          ) : null}
+        </CardContent>
+      </Card>
+
+      <Card size="sm">
+        <CardHeader>
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <CardTitle>{t("totalTokens")}</CardTitle>
+              <MetricDefinitionPopover
+                ariaLabel={t("tokenCompositionOpen")}
+                title={t("tokenCompositionTitle")}
+                rows={tokenRows}
+                icon="info"
+              />
+            </div>
+            <DeltaBadge
+              metric={tokensMetric}
+              kind="tokens"
+              title={tokensDeltaTitle}
+            />
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-1">
+          <div className="text-2xl font-semibold tracking-tight tabular-nums">
+            <AnimatedKpiValue kind="tokens" to={tokensMetric.current} />
+          </div>
+          <p className="truncate text-xs text-muted-foreground tabular-nums">
+            {t("tokenCompositionInline", {
+              input: formatKpiMetricValue(
+                overview.inputTokens.current,
+                "tokens",
+              ),
+              output: formatKpiMetricValue(outputCombined, "tokens"),
+              cache: formatKpiMetricValue(cacheCombined, "tokens"),
+            })}
+          </p>
+        </CardContent>
+      </Card>
+
+      <Card size="sm">
+        <CardHeader>
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <CardTitle>{t("activeTime")}</CardTitle>
+              <MetricDefinitionPopover
+                ariaLabel={t("definitions.activeTime.open")}
+                title={t("definitions.activeTime.title")}
+                paragraphs={[
+                  t("definitions.activeTime.summary"),
+                  t("definitions.activeTime.details"),
+                ]}
+              />
+            </div>
+            <DeltaBadge
+              metric={activeTimeMetric}
+              kind="duration"
+              title={activeTimeDeltaTitle}
+            />
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-1">
+          <div className="text-2xl font-semibold tracking-tight tabular-nums">
+            <AnimatedKpiValue kind="duration" to={activeTimeMetric.current} />
+          </div>
+          <div className="flex items-center gap-1 text-xs text-muted-foreground tabular-nums">
+            <span className="truncate">
+              {t("totalTimeInline", {
+                value: formatKpiMetricValue(
+                  overview.totalSeconds.current,
+                  "duration",
+                ),
+              })}
+            </span>
+            <MetricDefinitionPopover
+              ariaLabel={t("definitions.totalTime.open")}
+              title={t("definitions.totalTime.title")}
+              paragraphs={[
+                t("definitions.totalTime.summary"),
+                t("definitions.totalTime.details"),
+              ]}
+            />
+          </div>
+        </CardContent>
+      </Card>
+
+      <Card size="sm">
+        <CardHeader>
+          <div className="flex items-center justify-between gap-2">
+            <CardTitle>{t("sessions")}</CardTitle>
+            <DeltaBadge
+              metric={sessionsMetric}
+              kind="count"
+              title={sessionsDeltaTitle}
+            />
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-1">
+          <div className="text-2xl font-semibold tracking-tight tabular-nums">
+            <AnimatedKpiValue kind="count" to={sessionsMetric.current} />
+          </div>
+          <p className="truncate text-xs text-muted-foreground tabular-nums">
+            {t("messagesInline", {
+              total: formatKpiMetricValue(overview.messages.current, "count"),
+              user: formatKpiMetricValue(
+                overview.userMessages.current,
+                "count",
+              ),
+            })}
+          </p>
+        </CardContent>
+      </Card>
     </div>
   );
 }

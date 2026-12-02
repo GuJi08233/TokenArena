@@ -4,6 +4,11 @@ import { getOptionalSession } from "@/lib/session";
 import { dashboardQuerySchema } from "@/lib/usage/contracts";
 import { getUsageDashboardData } from "@/lib/usage/dashboard.server";
 
+function allValues(searchParams: URLSearchParams, key: string) {
+  const values = searchParams.getAll(key);
+  return values.length > 0 ? values : undefined;
+}
+
 function parseDashboardParams(request: Request) {
   const { searchParams } = new URL(request.url);
 
@@ -11,11 +16,11 @@ function parseDashboardParams(request: Request) {
     preset: searchParams.get("preset") ?? undefined,
     from: searchParams.get("from") ?? undefined,
     to: searchParams.get("to") ?? undefined,
-    apiKeyId: searchParams.get("apiKeyId") ?? undefined,
-    deviceId: searchParams.get("deviceId") ?? undefined,
-    source: searchParams.get("source") ?? undefined,
-    model: searchParams.get("model") ?? undefined,
-    projectKey: searchParams.get("projectKey") ?? undefined,
+    apiKeyId: allValues(searchParams, "apiKeyId"),
+    deviceId: allValues(searchParams, "deviceId"),
+    source: allValues(searchParams, "source"),
+    model: allValues(searchParams, "model"),
+    projectKey: allValues(searchParams, "projectKey"),
   });
 }
 

@@ -81,17 +81,34 @@ type UsageQueryInput = {
   filters: UsageFilters;
 };
 
+function toPrismaStringFilter(
+  values?: readonly string[],
+): string | { in: string[] } | undefined {
+  if (!values || values.length === 0) {
+    return undefined;
+  }
+
+  return values.length === 1 ? values[0] : { in: [...values] };
+}
+
 function applyBucketFilters<T extends Record<string, unknown>>(
   input: T,
   filters: UsageFilters,
 ) {
+  const apiKeyFilter = toPrismaStringFilter(filters.apiKeyId);
+  const deviceFilter = toPrismaStringFilter(filters.deviceId);
+  const modelFilter = toPrismaStringFilter(filters.model);
+  const projectFilter = toPrismaStringFilter(filters.projectKey);
+
   return {
     ...input,
-    ...(filters.apiKeyId ? { apiKeyId: filters.apiKeyId } : {}),
-    ...(filters.deviceId ? { deviceId: filters.deviceId } : {}),
-    ...(filters.source ? { source: getUsageSourceFilter(filters.source) } : {}),
-    ...(filters.model ? { model: filters.model } : {}),
-    ...(filters.projectKey ? { projectKey: filters.projectKey } : {}),
+    ...(apiKeyFilter ? { apiKeyId: apiKeyFilter } : {}),
+    ...(deviceFilter ? { deviceId: deviceFilter } : {}),
+    ...(filters.source?.length
+      ? { source: getUsageSourceFilter(filters.source) }
+      : {}),
+    ...(modelFilter ? { model: modelFilter } : {}),
+    ...(projectFilter ? { projectKey: projectFilter } : {}),
   };
 }
 
@@ -99,13 +116,19 @@ function applySessionFilters<T extends Record<string, unknown>>(
   input: T,
   filters: UsageFilters,
 ) {
+  const apiKeyFilter = toPrismaStringFilter(filters.apiKeyId);
+  const deviceFilter = toPrismaStringFilter(filters.deviceId);
+  const projectFilter = toPrismaStringFilter(filters.projectKey);
+
   // Note: UsageSession doesn't have a `model` field, so we exclude it here
   return {
     ...input,
-    ...(filters.apiKeyId ? { apiKeyId: filters.apiKeyId } : {}),
-    ...(filters.deviceId ? { deviceId: filters.deviceId } : {}),
-    ...(filters.source ? { source: getUsageSourceFilter(filters.source) } : {}),
-    ...(filters.projectKey ? { projectKey: filters.projectKey } : {}),
+    ...(apiKeyFilter ? { apiKeyId: apiKeyFilter } : {}),
+    ...(deviceFilter ? { deviceId: deviceFilter } : {}),
+    ...(filters.source?.length
+      ? { source: getUsageSourceFilter(filters.source) }
+      : {}),
+    ...(projectFilter ? { projectKey: projectFilter } : {}),
   };
 }
 
@@ -1084,59 +1107,205 @@ export async function getUsageDashboardSnapshot(input: UsageQueryInput) {
 
 export async function getFilterOptions(
   userId: string,
+  options?: {
+    range?: Pick<DashboardRange, "from" | "to">;
+    selectedFilters?: UsageFilters;
+  },
 ): Promise<UsageFilterOptions> {
-  const [apiKeys, devices, sourceRows, modelRows, projectRows] =
-    await Promise.all([
-      prisma.usageApiKey.findMany({
-        where: { userId },
-        orderBy: { createdAt: "desc" },
-        select: { id: true, name: true, status: true },
-      }),
-      prisma.device.findMany({
-        where: { userId },
-        orderBy: { lastSeenAt: "desc" },
-        select: { deviceId: true, hostname: true },
-      }),
-      prisma.usageBucket.groupBy({
-        by: ["source"],
-        where: { userId },
-      }),
-      prisma.usageBucket.groupBy({
-        by: ["model"],
-        where: { userId },
-      }),
-      prisma.usageBucket.groupBy({
-        by: ["projectKey", "projectLabel"],
-        where: { userId },
-      }),
-    ]);
-  const deviceLabels = buildDeviceDisplayLabels(devices);
-  const projects = new Map<string, FilterOption>();
+  const bucketWhere = options?.range
+    ? {
+        userId,
+        bucketStart: {
+          gte: options.range.from,
+          lte: options.range.to,
+        },
+      }
+    : { userId };
 
+  const [
+    apiKeys,
+    devices,
+    sourceRows,
+    modelRows,
+    projectRows,
+    deviceGroupRows,
+    apiKeyGroupRows,
+  ] = await Promise.all([
+    prisma.usageApiKey.findMany({
+      where: { userId },
+      orderBy: { createdAt: "desc" },
+      select: { id: true, name: true, status: true },
+    }),
+    prisma.device.findMany({
+      where: { userId },
+      orderBy: { lastSeenAt: "desc" },
+      select: { deviceId: true, hostname: true },
+    }),
+    prisma.usageBucket.groupBy({
+      by: ["source"],
+      where: bucketWhere,
+      _sum: { totalTokens: true },
+    }),
+    prisma.usageBucket.groupBy({
+      by: ["model"],
+      where: bucketWhere,
+      _sum: { totalTokens: true },
+    }),
+    prisma.usageBucket.groupBy({
+      by: ["projectKey", "projectLabel"],
+      where: bucketWhere,
+      _sum: { totalTokens: true },
+    }),
+    options?.range
+      ? prisma.usageBucket.groupBy({
+          by: ["deviceId"],
+          where: bucketWhere,
+          _sum: { totalTokens: true },
+        })
+      : Promise.resolve(null),
+    options?.range
+      ? prisma.usageBucket.groupBy({
+          by: ["apiKeyId"],
+          where: {
+            ...bucketWhere,
+            apiKeyId: { not: null },
+          },
+          _sum: { totalTokens: true },
+        })
+      : Promise.resolve(null),
+  ]);
+
+  const deviceLabels = buildDeviceDisplayLabels(devices);
+  const selectedDeviceSet = new Set(options?.selectedFilters?.deviceId ?? []);
+  const selectedApiKeySet = new Set(options?.selectedFilters?.apiKeyId ?? []);
+
+  let scopedApiKeys = apiKeys;
+  if (apiKeyGroupRows) {
+    const apiKeyTokens = new Map<string, number>();
+    for (const row of apiKeyGroupRows) {
+      if (!row.apiKeyId) continue;
+      apiKeyTokens.set(
+        row.apiKeyId,
+        (apiKeyTokens.get(row.apiKeyId) ?? 0) +
+          tokenCountToNumber(row._sum?.totalTokens),
+      );
+    }
+    const orderIndex = new Map(apiKeys.map((key, index) => [key.id, index]));
+    scopedApiKeys = apiKeys
+      .filter(
+        (key) => apiKeyTokens.has(key.id) || selectedApiKeySet.has(key.id),
+      )
+      .sort((left, right) => {
+        const rightTokens = apiKeyTokens.get(right.id) ?? -1;
+        const leftTokens = apiKeyTokens.get(left.id) ?? -1;
+        if (rightTokens !== leftTokens) {
+          return rightTokens - leftTokens;
+        }
+        return (orderIndex.get(left.id) ?? 0) - (orderIndex.get(right.id) ?? 0);
+      });
+  }
+
+  let scopedDevices: FilterOption[];
+  if (deviceGroupRows) {
+    const deviceTokens = new Map<string, number>();
+    for (const row of deviceGroupRows) {
+      deviceTokens.set(
+        row.deviceId,
+        (deviceTokens.get(row.deviceId) ?? 0) +
+          tokenCountToNumber(row._sum?.totalTokens),
+      );
+    }
+    scopedDevices = devices
+      .filter(
+        (device) =>
+          deviceTokens.has(device.deviceId) ||
+          selectedDeviceSet.has(device.deviceId),
+      )
+      .map((device) => ({
+        value: device.deviceId,
+        label: deviceLabels.get(device.deviceId) ?? device.hostname,
+        tokens: deviceTokens.get(device.deviceId) ?? -1,
+      }))
+      .sort((left, right) =>
+        right.tokens !== left.tokens
+          ? right.tokens - left.tokens
+          : left.label.localeCompare(right.label),
+      )
+      .map(({ value, label }) => ({ value, label }));
+  } else {
+    scopedDevices = devices.map((device) => ({
+      value: device.deviceId,
+      label: deviceLabels.get(device.deviceId) ?? device.hostname,
+    }));
+  }
+
+  const sourceTokens = new Map<string, number>();
+  for (const row of sourceRows) {
+    const normalized = normalizeUsageSource(row.source);
+    sourceTokens.set(
+      normalized,
+      (sourceTokens.get(normalized) ?? 0) +
+        tokenCountToNumber(row._sum?.totalTokens),
+    );
+  }
+  const sources = Array.from(sourceTokens.entries())
+    .map(([source, tokens]) => ({
+      value: source,
+      label: getUsageSourceLabel(source),
+      tokens,
+    }))
+    .sort((left, right) =>
+      right.tokens !== left.tokens
+        ? right.tokens - left.tokens
+        : left.label.localeCompare(right.label),
+    )
+    .map(({ value, label }) => ({ value, label }));
+
+  const models = modelRows
+    .map((row) => ({
+      value: row.model,
+      label: row.model,
+      tokens: tokenCountToNumber(row._sum?.totalTokens),
+    }))
+    .sort((left, right) =>
+      right.tokens !== left.tokens
+        ? right.tokens - left.tokens
+        : left.label.localeCompare(right.label),
+    )
+    .map(({ value, label }) => ({ value, label }));
+
+  const projects = new Map<
+    string,
+    { value: string; label: string; tokens: number }
+  >();
   for (const project of projectRows) {
-    projects.set(project.projectKey, {
-      value: project.projectKey,
-      label: project.projectLabel,
-    });
+    const tokens = tokenCountToNumber(project._sum?.totalTokens);
+    const existing = projects.get(project.projectKey);
+    if (existing) {
+      existing.tokens += tokens;
+      existing.label = project.projectLabel;
+    } else {
+      projects.set(project.projectKey, {
+        value: project.projectKey,
+        label: project.projectLabel,
+        tokens,
+      });
+    }
   }
 
   return {
-    apiKeys,
-    devices: devices.map((device) => ({
-      value: device.deviceId,
-      label: deviceLabels.get(device.deviceId) ?? device.hostname,
-    })),
-    sources: Array.from(
-      new Set(sourceRows.map((row) => normalizeUsageSource(row.source))),
-    )
-      .map((source) => ({ value: source, label: getUsageSourceLabel(source) }))
-      .sort((left, right) => left.label.localeCompare(right.label)),
-    models: modelRows
-      .map((row) => ({ value: row.model, label: row.model }))
-      .sort((left, right) => left.label.localeCompare(right.label)),
-    projects: Array.from(projects.values()).sort((left, right) =>
-      left.label.localeCompare(right.label),
-    ),
+    apiKeys: scopedApiKeys,
+    hasAnyApiKey: apiKeys.length > 0,
+    devices: scopedDevices,
+    sources,
+    models,
+    projects: Array.from(projects.values())
+      .sort((left, right) =>
+        right.tokens !== left.tokens
+          ? right.tokens - left.tokens
+          : left.label.localeCompare(right.label),
+      )
+      .map(({ value, label }) => ({ value, label })),
   };
 }
 

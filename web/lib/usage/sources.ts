@@ -10,9 +10,16 @@ export function getUsageSourceLabel(source: string): string {
 
 /** Match both ledgers without rewriting or replaying either snapshot. */
 export function getUsageSourceFilter(
-  source: string,
+  source: string | readonly string[],
 ): string | { in: string[] } {
-  return normalizeUsageSource(source) === "snow"
-    ? { in: ["snow", "snow-app"] }
-    : source;
+  const inputs = typeof source === "string" ? [source] : source;
+  const expanded = Array.from(
+    new Set(
+      inputs.flatMap((value) =>
+        normalizeUsageSource(value) === "snow" ? ["snow", "snow-app"] : [value],
+      ),
+    ),
+  );
+
+  return expanded.length === 1 ? expanded[0] : { in: expanded };
 }

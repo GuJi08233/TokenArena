@@ -4,6 +4,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { UsageFilterOptions, UsageFilters } from "@/lib/usage/types";
 import { FiltersBar } from "./filters-bar";
 
 const mocks = vi.hoisted(() => ({
@@ -33,12 +34,23 @@ vi.mock("@/i18n/navigation", () => ({
 
 type ActGlobal = typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean };
 
-const options = {
+const emptyOptions: UsageFilterOptions = {
   apiKeys: [],
   devices: [],
   sources: [],
   models: [],
   projects: [],
+};
+
+const populatedOptions: UsageFilterOptions = {
+  apiKeys: [],
+  devices: [],
+  sources: [{ value: "codex", label: "codex" }],
+  models: [
+    { value: "gpt-5.4", label: "GPT-5.4" },
+    { value: "claude-sonnet-4", label: "Claude Sonnet 4" },
+  ],
+  projects: [{ value: "proj-1", label: "TokenArena" }],
 };
 
 function setInputValue(input: HTMLInputElement, value: string) {
@@ -52,7 +64,13 @@ function setInputValue(input: HTMLInputElement, value: string) {
 
 function buttonByText(text: string) {
   return Array.from(document.querySelectorAll("button")).find(
-    (button) => button.textContent === text,
+    (button) => button.textContent?.trim() === text,
+  ) as HTMLButtonElement;
+}
+
+function buttonContaining(text: string) {
+  return Array.from(document.querySelectorAll("button")).find((button) =>
+    button.textContent?.includes(text),
   ) as HTMLButtonElement;
 }
 
@@ -66,6 +84,9 @@ describe("FiltersBar", () => {
 
   beforeEach(() => {
     (globalThis as ActGlobal).IS_REACT_ACT_ENVIRONMENT = true;
+    mocks.searchParams = new URLSearchParams(
+      "preset=custom&from=2026-03-26&to=2026-03-27",
+    );
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
@@ -80,19 +101,25 @@ describe("FiltersBar", () => {
     delete (globalThis as ActGlobal).IS_REACT_ACT_ENVIRONMENT;
   });
 
-  function render() {
+  function render(overrides?: {
+    preset?: "1d" | "7d" | "30d" | "custom";
+    filters?: UsageFilters;
+    options?: UsageFilterOptions;
+    lastSyncedAt?: string | null;
+  }) {
     act(() => {
       root.render(
         <FiltersBar
-          preset="custom"
+          preset={overrides?.preset ?? "custom"}
           range={{
             // 2026-03-26 00:00 up to 2026-03-28 00:00 in Asia/Shanghai.
             from: "2026-03-25T16:00:00.000Z",
             to: "2026-03-27T15:59:59.999Z",
             timezone: "Asia/Shanghai",
           }}
-          filters={{}}
-          options={options}
+          filters={overrides?.filters ?? {}}
+          options={overrides?.options ?? emptyOptions}
+          lastSyncedAt={overrides?.lastSyncedAt}
           lastSyncedText="synced"
         />,
       );
@@ -101,7 +128,7 @@ describe("FiltersBar", () => {
 
   function openCustomRange() {
     act(() => {
-      buttonByText("custom").click();
+      buttonByText("03/26 – 03/27").click();
     });
 
     return {
@@ -111,15 +138,17 @@ describe("FiltersBar", () => {
     };
   }
 
-  it("renders the presets, the sync text and the refresh controls", () => {
+  it("renders segmented presets, custom date label, and compact refresh controls", () => {
     render();
 
     expect(buttonByText("today")).toBeDefined();
-    expect(buttonByText("7D")).toBeDefined();
-    expect(buttonByText("30D")).toBeDefined();
+    expect(buttonByText("preset7d")).toBeDefined();
+    expect(buttonByText("preset30d")).toBeDefined();
+    expect(buttonByText("03/26 – 03/27")).toBeDefined();
     expect(container.textContent).toContain("synced");
-    expect(container.querySelector('[role="switch"]')).not.toBeNull();
-    expect(buttonByText("refresh")).toBeDefined();
+    expect(
+      container.querySelector('button[aria-label="refresh"]'),
+    ).not.toBeNull();
   });
 
   it("opens the custom range with the resolved edges to the minute", () => {
@@ -198,5 +227,81 @@ describe("FiltersBar", () => {
     expect(params.get("preset")).toBe("1d");
     expect(params.get("from")).toBeNull();
     expect(params.get("to")).toBeNull();
+  });
+
+  it("supports searching and multi-selecting options inside the faceted filter popover", () => {
+    mocks.searchParams = new URLSearchParams("preset=30d");
+    render({ preset: "30d", options: populatedOptions });
+
+    act(() => {
+      buttonContaining("filters").click();
+    });
+
+    // Empty dimensions (devices, keys) are hidden from the rail.
+    expect(document.body.textContent).not.toContain("devices");
+    expect(document.body.textContent).not.toContain("keys");
+    expect(document.body.textContent).toContain("models");
+    expect(document.body.textContent).toContain("projects");
+
+    const searchInput = document.querySelector(
+      'input[placeholder="searchPlaceholder"]',
+    ) as HTMLInputElement;
+    act(() => {
+      setInputValue(searchInput, "sonnet");
+    });
+    expect(document.body.textContent).toContain("Claude Sonnet 4");
+    expect(document.body.textContent).not.toContain("GPT-5.4");
+
+    act(() => {
+      setInputValue(searchInput, "");
+    });
+
+    const optionsList = Array.from(
+      document.querySelectorAll('[role="option"]'),
+    ) as HTMLButtonElement[];
+    expect(optionsList).toHaveLength(2);
+
+    act(() => {
+      optionsList[0].click();
+      optionsList[1].click();
+    });
+
+    act(() => {
+      buttonByText("apply").click();
+    });
+
+    expect(mocks.replace).toHaveBeenCalledTimes(1);
+    const params = hrefParams(mocks.replace.mock.calls[0][0] as string);
+    expect(params.get("preset")).toBe("30d");
+    expect(params.getAll("model")).toEqual(["gpt-5.4", "claude-sonnet-4"]);
+  });
+
+  it("removes a single multi-select chip or clears all active filters", () => {
+    mocks.searchParams = new URLSearchParams(
+      "model=gpt-5.4&model=claude-sonnet-4&source=codex",
+    );
+    render({
+      preset: "7d",
+      options: populatedOptions,
+      filters: {
+        model: ["gpt-5.4", "claude-sonnet-4"],
+        source: ["codex"],
+      },
+    });
+
+    act(() => {
+      buttonContaining("GPT-5.4").click();
+    });
+
+    const firstParams = hrefParams(mocks.replace.mock.calls[0][0] as string);
+    expect(firstParams.getAll("model")).toEqual(["claude-sonnet-4"]);
+    expect(firstParams.getAll("source")).toEqual(["codex"]);
+
+    act(() => {
+      buttonByText("clearAll").click();
+    });
+
+    const clearedHref = mocks.replace.mock.calls[1][0] as string;
+    expect(clearedHref).toBe("/usage");
   });
 });

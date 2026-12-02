@@ -76,7 +76,7 @@ type SessionsSectionProps = {
 export function SessionsSection({
   sessions,
   timezone,
-  defaultOpen = true,
+  defaultOpen = false,
 }: SessionsSectionProps) {
   const locale = useLocale();
   const t = useTranslations("usage.sessions");
@@ -100,6 +100,7 @@ export function SessionsSection({
     <CollapsibleSection
       title={t("title")}
       description={t("description")}
+      countLabel={t("count", { count: sessions.length })}
       defaultOpen={defaultOpen}
       contentClassName="pt-5"
     >
@@ -113,25 +114,15 @@ export function SessionsSection({
             <Table className="min-w-[760px]">
               <TableHeader>
                 <TableRow>
-                  <TableHead className="text-center">
-                    {t("table.startedAt")}
-                  </TableHead>
-                  <TableHead className="text-center">
-                    {t("table.tool")}
-                  </TableHead>
-                  <TableHead className="text-center">
-                    {t("table.model")}
-                  </TableHead>
-                  <TableHead className="text-center">
-                    {t("table.project")}
-                  </TableHead>
-                  <TableHead className="text-center">
-                    {t("table.device")}
-                  </TableHead>
-                  <TableHead className="text-center">
+                  <TableHead>{t("table.startedAt")}</TableHead>
+                  <TableHead>{t("table.tool")}</TableHead>
+                  <TableHead>{t("table.model")}</TableHead>
+                  <TableHead>{t("table.project")}</TableHead>
+                  <TableHead>{t("table.device")}</TableHead>
+                  <TableHead className="text-right">
                     {t("table.tokens")}
                   </TableHead>
-                  <TableHead className="text-center">
+                  <TableHead className="text-right">
                     {t("table.cost")}
                   </TableHead>
                 </TableRow>
@@ -139,7 +130,7 @@ export function SessionsSection({
               <TableBody>
                 {pagedSessions.map((session) => (
                   <TableRow key={session.id}>
-                    <TableCell className="align-top">
+                    <TableCell className="align-top tabular-nums">
                       <div className="font-medium">
                         {formatDateTime(
                           session.firstMessageAt,
@@ -173,7 +164,7 @@ export function SessionsSection({
                     >
                       <div className="truncate">{session.deviceLabel}</div>
                     </TableCell>
-                    <TableCell className="align-top text-right">
+                    <TableCell className="align-top text-right tabular-nums">
                       <Tooltip>
                         <TooltipTrigger asChild>
                           <div className="cursor-help font-medium">
@@ -237,7 +228,7 @@ export function SessionsSection({
                         </TooltipContent>
                       </Tooltip>
                     </TableCell>
-                    <TableCell className="align-top text-right">
+                    <TableCell className="align-top text-right tabular-nums">
                       {session.estimatedCostUsd != null
                         ? formatUsdAmount(session.estimatedCostUsd, locale)
                         : "—"}

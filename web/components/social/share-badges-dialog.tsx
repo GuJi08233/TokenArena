@@ -4,7 +4,7 @@ import { AlertCircle, Check, Copy, Lock, Share2, XIcon } from "lucide-react";
 import { domAnimation, LazyMotion, m } from "motion/react";
 import Image from "next/image";
 import { useTranslations } from "next-intl";
-import { useMemo, useState } from "react";
+import { type ReactNode, useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -21,6 +21,9 @@ type ShareBadgesDialogProps = {
   username: string;
   publicProfileEnabled: boolean;
   appUrl: string;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  trigger?: ReactNode | null;
 };
 
 type BadgeMetric = "streak" | "tokens" | "active_time" | "cost";
@@ -79,6 +82,9 @@ export function ShareBadgesDialog({
   username,
   publicProfileEnabled,
   appUrl,
+  open,
+  onOpenChange,
+  trigger,
 }: ShareBadgesDialogProps) {
   const t = useTranslations("usage.badges");
   const [copyFeedback, setCopyFeedback] = useState<CopyFeedback>(null);
@@ -115,13 +121,17 @@ export function ShareBadgesDialog({
 
   return (
     <LazyMotion features={domAnimation}>
-      <Dialog>
-        <DialogTrigger asChild>
-          <Button type="button" variant="outline" size="sm">
-            <Share2 />
-            {t("button")}
-          </Button>
-        </DialogTrigger>
+      <Dialog open={open} onOpenChange={onOpenChange}>
+        {trigger === undefined ? (
+          <DialogTrigger asChild>
+            <Button type="button" variant="outline" size="sm">
+              <Share2 />
+              {t("button")}
+            </Button>
+          </DialogTrigger>
+        ) : trigger ? (
+          <DialogTrigger asChild>{trigger}</DialogTrigger>
+        ) : null}
         <DialogContent
           showCloseButton={false}
           className="flex max-h-[92vh] w-[min(96vw,52rem)] max-w-[52rem] flex-col border border-border/70 bg-card p-0 shadow-2xl"

@@ -207,11 +207,11 @@ describe("Snow dashboard read integration", () => {
     "codex",
   ])("preserves every constraint for %s across current, previous and recent reads", async (source) => {
     const filters = {
-      source,
-      apiKeyId: "key",
-      deviceId: "device",
-      model: "gpt-test",
-      projectKey: "project",
+      source: [source],
+      apiKeyId: ["key"],
+      deviceId: ["device"],
+      model: ["gpt-test"],
+      projectKey: ["project"],
     };
     await getUsageDashboardSnapshot({ userId: "user", range, filters });
     const common = {
@@ -240,7 +240,33 @@ describe("Snow dashboard read integration", () => {
       ...common,
       firstMessageAt: { gte: range.from, lte: range.to },
     });
-    expect(filters.source).toBe(source);
+    expect(filters.source).toEqual([source]);
+  });
+
+  it("applies multi-value `in` filters across buckets and sessions", async () => {
+    await getUsageDashboardSnapshot({
+      userId: "user",
+      range,
+      filters: {
+        source: ["snow", "codex"],
+        model: ["gpt-test", "claude-sonnet-4"],
+        projectKey: ["proj-1", "proj-2"],
+      },
+    });
+
+    expect(mocks.buckets.mock.calls[0][0].where).toEqual({
+      userId: "user",
+      source: { in: ["snow", "snow-app", "codex"] },
+      model: { in: ["gpt-test", "claude-sonnet-4"] },
+      projectKey: { in: ["proj-1", "proj-2"] },
+      bucketStart: { gte: range.from, lte: range.to },
+    });
+    expect(mocks.sessions.mock.calls[0][0].where).toEqual({
+      userId: "user",
+      source: { in: ["snow", "snow-app", "codex"] },
+      projectKey: { in: ["proj-1", "proj-2"] },
+      firstMessageAt: { gte: range.from, lte: range.to },
+    });
   });
 
   it.each([

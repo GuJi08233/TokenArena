@@ -21,24 +21,29 @@ const mocks = vi.hoisted(() => ({
   AppShell: vi.fn(({ children }: { children: React.ReactNode }) =>
     React.createElement("div", { "data-slot": "app-shell" }, children),
   ),
-  AccountMenu: vi.fn(() =>
-    React.createElement("div", { "data-slot": "account-menu" }),
-  ),
   BreakdownGrid: vi.fn(() =>
     React.createElement("div", { "data-slot": "breakdown-grid" }),
   ),
-  CliSetupSection: vi.fn(() =>
-    React.createElement("div", { "data-slot": "cli-setup-section" }),
+  CliSetupSteps: vi.fn(() =>
+    React.createElement("div", { "data-slot": "cli-setup-steps" }),
   ),
   EmptyState: vi.fn(() =>
     React.createElement("div", { "data-slot": "empty-state" }),
   ),
-  FiltersBar: vi.fn(({ badgesSlot }: { badgesSlot?: React.ReactNode }) =>
-    React.createElement(
-      "div",
-      { "data-slot": "filters-bar" },
-      badgesSlot ?? null,
-    ),
+  FiltersBar: vi.fn(
+    ({
+      shareSlot,
+      cliSetupSlot,
+    }: {
+      shareSlot?: React.ReactNode;
+      cliSetupSlot?: React.ReactNode;
+    }) =>
+      React.createElement(
+        "div",
+        { "data-slot": "filters-bar" },
+        cliSetupSlot ?? null,
+        shareSlot ?? null,
+      ),
   ),
   KpiGrid: vi.fn(() => React.createElement("div", { "data-slot": "kpi-grid" })),
   UsagePageShell: vi.fn(({ children }: { children: React.ReactNode }) =>
@@ -47,30 +52,11 @@ const mocks = vi.hoisted(() => ({
   SessionsSection: vi.fn(() =>
     React.createElement("div", { "data-slot": "sessions-section" }),
   ),
-  LanguageSwitcher: vi.fn(() =>
-    React.createElement("div", { "data-slot": "language-switcher" }),
-  ),
-  ThemeSwitcher: vi.fn(() =>
-    React.createElement("div", { "data-slot": "theme-switcher" }),
+  UsageShareMenu: vi.fn(() =>
+    React.createElement("div", { "data-slot": "usage-share-menu" }),
   ),
   UsageVisualizationCard: vi.fn(() =>
     React.createElement("div", { "data-slot": "usage-visualization-card" }),
-  ),
-  ProfileHeatmap: vi.fn(() =>
-    React.createElement("div", { "data-slot": "profile-heatmap" }),
-  ),
-  ShareBadgesDialog: vi.fn(() =>
-    React.createElement("div", { "data-slot": "share-badges-dialog" }),
-  ),
-  UsageShareDialog: vi.fn(() =>
-    React.createElement("div", { "data-slot": "usage-share-dialog" }),
-  ),
-  ProfileHeatmapMarkdownButton: vi.fn(({ markdown }: { markdown: string }) =>
-    React.createElement("button", {
-      type: "button",
-      "data-slot": "profile-heatmap-markdown-button",
-      "data-markdown": markdown,
-    }),
   ),
 }));
 
@@ -91,22 +77,6 @@ vi.mock("@/components/app/app-shell", () => ({
   AppShell: mocks.AppShell,
 }));
 
-vi.mock("@/components/usage/account-menu", () => ({
-  AccountMenu: mocks.AccountMenu,
-}));
-
-vi.mock("@/components/social/profile-heatmap", () => ({
-  ProfileHeatmap: mocks.ProfileHeatmap,
-}));
-
-vi.mock("@/components/social/share-badges-dialog", () => ({
-  ShareBadgesDialog: mocks.ShareBadgesDialog,
-}));
-
-vi.mock("@/components/social/profile-heatmap-markdown-button", () => ({
-  ProfileHeatmapMarkdownButton: mocks.ProfileHeatmapMarkdownButton,
-}));
-
 vi.mock("@/lib/social/queries", () => ({
   getActivityHeatmap365: mocks.getActivityHeatmap365,
 }));
@@ -115,8 +85,8 @@ vi.mock("@/components/usage/breakdown-grid", () => ({
   BreakdownGrid: mocks.BreakdownGrid,
 }));
 
-vi.mock("@/components/usage/cli-setup-section", () => ({
-  CliSetupSection: mocks.CliSetupSection,
+vi.mock("@/components/usage/cli-setup-steps", () => ({
+  CliSetupSteps: mocks.CliSetupSteps,
 }));
 
 vi.mock("@/components/usage/empty-state", () => ({
@@ -139,20 +109,12 @@ vi.mock("@/components/usage/sessions-section", () => ({
   SessionsSection: mocks.SessionsSection,
 }));
 
-vi.mock("@/components/shared/language-switcher", () => ({
-  LanguageSwitcher: mocks.LanguageSwitcher,
-}));
-
-vi.mock("@/components/shared/theme-switcher", () => ({
-  ThemeSwitcher: mocks.ThemeSwitcher,
+vi.mock("@/components/usage/usage-share-menu", () => ({
+  UsageShareMenu: mocks.UsageShareMenu,
 }));
 
 vi.mock("@/components/usage/usage-visualization-card", () => ({
   UsageVisualizationCard: mocks.UsageVisualizationCard,
-}));
-
-vi.mock("@/components/usage/share-dialog", () => ({
-  UsageShareDialog: mocks.UsageShareDialog,
 }));
 
 vi.mock("@/lib/session", () => ({
@@ -280,6 +242,7 @@ describe("UsagePage", () => {
     });
     mocks.getFilterOptions.mockResolvedValue({
       apiKeys: [],
+      hasAnyApiKey: false,
       devices: [],
       sources: [],
       models: [],
@@ -288,13 +251,16 @@ describe("UsagePage", () => {
     mocks.formatDateTime.mockReturnValue("2026-03-26 00:00");
   });
 
-  it("renders the profile heatmap and usage visualization", async () => {
+  it("renders the toolbar first, KPIs, visualization with yearly heatmap, breakdowns, and sessions", async () => {
     const { default: UsagePage } = await import("@/app/[locale]/usage/page");
 
     const markup = renderToStaticMarkup(
       await UsagePage({
         params: Promise.resolve({ locale: "en" }),
-        searchParams: Promise.resolve({ preset: "7d" }),
+        searchParams: Promise.resolve({
+          preset: "7d",
+          model: ["gpt-5.4", "claude-sonnet-4"],
+        }),
       }),
     );
 
@@ -302,19 +268,39 @@ describe("UsagePage", () => {
       userId: "user_123",
       timezone: "Asia/Shanghai",
     });
-    expect(mocks.ProfileHeatmap).toHaveBeenCalledOnce();
+    expect(mocks.getFilterOptions).toHaveBeenCalledWith("user_123", {
+      range: expect.objectContaining({
+        from: expect.any(Date),
+        to: expect.any(Date),
+      }),
+      selectedFilters: {},
+    });
     expect(mocks.UsageVisualizationCard).toHaveBeenCalledWith(
       expect.objectContaining({
         trendData: expect.any(Array),
         heatmapData: expect.any(Array),
+        yearlyHeatmap: expect.objectContaining({
+          locale: "en",
+          days: [],
+          markdown:
+            "![TokenArena Activity](https://token.yishiguji.com/en/u/test_user/activity.svg)",
+        }),
       }),
       undefined,
     );
-    expect(mocks.ShareBadgesDialog).toHaveBeenCalledWith(
+    expect(mocks.UsageShareMenu).toHaveBeenCalledWith(
       expect.objectContaining({
         username: "test_user",
         publicProfileEnabled: true,
         appUrl: "https://token.yishiguji.com",
+        heatmapMarkdown:
+          "![TokenArena Activity](https://token.yishiguji.com/en/u/test_user/activity.svg)",
+      }),
+      undefined,
+    );
+    expect(mocks.FiltersBar).toHaveBeenCalledWith(
+      expect.objectContaining({
+        lastSyncedAt: "2026-03-25T16:00:00.000Z",
       }),
       undefined,
     );
@@ -328,26 +314,29 @@ describe("UsagePage", () => {
       undefined,
     );
     expect(mocks.SessionsSection).toHaveBeenCalledOnce();
-    expect(mocks.getUsageDashboardData).toHaveBeenCalledOnce();
+    expect(mocks.getUsageDashboardData).toHaveBeenCalledWith({
+      userId: "user_123",
+      query: expect.objectContaining({
+        preset: "7d",
+        model: ["gpt-5.4", "claude-sonnet-4"],
+      }),
+    });
     expect(mocks.KpiGrid).toHaveBeenCalledWith(
       expect.objectContaining({
         modelPricingRows: [],
       }),
       undefined,
     );
-    expect(markup).toContain('data-slot="profile-heatmap"');
-    expect(mocks.ProfileHeatmapMarkdownButton).toHaveBeenCalledWith(
-      expect.objectContaining({
-        markdown:
-          "![TokenArena Activity](https://token.yishiguji.com/en/u/test_user/activity.svg)",
-      }),
-      undefined,
-    );
-    expect(markup).toContain('data-slot="profile-heatmap-markdown-button"');
-    expect(markup).toContain('data-slot="share-badges-dialog"');
-    expect(markup).toContain('data-slot="usage-visualization-card"');
+
+    const filtersIndex = markup.indexOf('data-slot="filters-bar"');
+    const kpiIndex = markup.indexOf('data-slot="kpi-grid"');
+    const chartIndex = markup.indexOf('data-slot="usage-visualization-card"');
+    expect(filtersIndex).toBeGreaterThan(-1);
+    expect(kpiIndex).toBeGreaterThan(filtersIndex);
+    expect(chartIndex).toBeGreaterThan(kpiIndex);
+    expect(markup).toContain('data-slot="usage-share-menu"');
+    expect(markup).toContain('data-slot="cli-setup-steps"');
     expect(markup).toContain('data-slot="sessions-section"');
-    expect(markup).toContain('data-slot="cli-setup-section"');
     expect(mocks.EmptyState).not.toHaveBeenCalled();
   });
 
@@ -371,5 +360,33 @@ describe("UsagePage", () => {
       expect.objectContaining({ usageReportShareData: null }),
       undefined,
     );
+  });
+
+  it("renders a filtered empty state with clear-all link instead of onboarding when filters match no usage", async () => {
+    const data = await mocks.getUsageDashboardData();
+    mocks.getUsageDashboardData.mockResolvedValueOnce({
+      ...data,
+      dashboard: {
+        ...data.dashboard,
+        filters: { model: ["gpt-5.4"] },
+        overview: {
+          ...data.dashboard.overview,
+          totalTokens: { current: 0, previous: 0, delta: 0 },
+          sessions: { current: 0, previous: 0, delta: 0 },
+        },
+      },
+    });
+    const { default: UsagePage } = await import("@/app/[locale]/usage/page");
+
+    const markup = renderToStaticMarkup(
+      await UsagePage({
+        params: Promise.resolve({ locale: "en" }),
+        searchParams: Promise.resolve({ preset: "30d", model: "gpt-5.4" }),
+      }),
+    );
+
+    expect(markup).toContain("filteredEmptyTitle");
+    expect(markup).toContain('href="/usage?preset=30d"');
+    expect(mocks.EmptyState).not.toHaveBeenCalled();
   });
 });

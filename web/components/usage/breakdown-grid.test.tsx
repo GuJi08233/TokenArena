@@ -4,17 +4,35 @@ import { describe, expect, it, vi } from "vitest";
 import type { UsageBreakdowns } from "@/lib/usage/types";
 import { BreakdownGrid } from "./breakdown-grid";
 
+const mocks = vi.hoisted(() => ({
+  replace: vi.fn(),
+  searchParams: new URLSearchParams("preset=7d"),
+}));
+
+vi.mock("next/navigation", () => ({
+  useSearchParams: () => mocks.searchParams,
+}));
+
+vi.mock("@/i18n/navigation", () => ({
+  useRouter: () => ({
+    replace: mocks.replace,
+  }),
+}));
+
 vi.mock("next-intl", () => ({
   useLocale: () => "en",
   useTranslations:
     (namespace: string) =>
-    (key: string): string => {
+    (key: string, values?: Record<string, number>): string => {
       if (namespace === "usage.breakdowns") {
         return (
           {
             title: "Breakdowns",
             description:
               "Break down usage by device, tool, model, and project.",
+            filteredBadge: `${values?.count ?? 0} selected`,
+            clickToFilter: "Click bar to filter",
+            clickToRemoveFilter: "Click bar to remove filter",
             "views.tokens": "Total Tokens",
             "views.cost": "Est. Cost",
             "summary.tokens": "Tokens",
@@ -92,74 +110,6 @@ describe("BreakdownGrid", () => {
         userMessages: 6,
         share: 40 / 155,
       },
-      {
-        key: "openai",
-        name: "OpenAI",
-        totalTokens: 30,
-        inputTokens: 15,
-        outputTokens: 10,
-        reasoningTokens: 3,
-        cachedTokens: 2,
-        cacheCreationTokens: 0,
-        estimatedCostUsd: 6.75,
-        activeSeconds: 0,
-        totalSeconds: 900,
-        sessions: 2,
-        messages: 8,
-        userMessages: 4,
-        share: 30 / 155,
-      },
-      {
-        key: "warp",
-        name: "Warp",
-        totalTokens: 20,
-        inputTokens: 9,
-        outputTokens: 8,
-        reasoningTokens: 2,
-        cachedTokens: 1,
-        cacheCreationTokens: 0,
-        estimatedCostUsd: 5.1,
-        activeSeconds: 0,
-        totalSeconds: 600,
-        sessions: 1,
-        messages: 6,
-        userMessages: 3,
-        share: 20 / 155,
-      },
-      {
-        key: "zed",
-        name: "Zed",
-        totalTokens: 10,
-        inputTokens: 5,
-        outputTokens: 4,
-        reasoningTokens: 1,
-        cachedTokens: 0,
-        cacheCreationTokens: 0,
-        estimatedCostUsd: 2.6,
-        activeSeconds: 0,
-        totalSeconds: 300,
-        sessions: 1,
-        messages: 3,
-        userMessages: 2,
-        share: 10 / 155,
-      },
-      {
-        key: "copilot",
-        name: "Copilot",
-        totalTokens: 5,
-        inputTokens: 2,
-        outputTokens: 2,
-        reasoningTokens: 1,
-        cachedTokens: 0,
-        cacheCreationTokens: 0,
-        estimatedCostUsd: 1.1,
-        activeSeconds: 0,
-        totalSeconds: 120,
-        sessions: 1,
-        messages: 2,
-        userMessages: 1,
-        share: 5 / 155,
-      },
     ],
     models: [
       {
@@ -178,23 +128,6 @@ describe("BreakdownGrid", () => {
         messages: 0,
         userMessages: 0,
         share: 0.8,
-      },
-      {
-        key: "gpt-4.1",
-        name: "gpt-4.1",
-        totalTokens: 20,
-        inputTokens: 10,
-        outputTokens: 8,
-        reasoningTokens: 1,
-        cachedTokens: 1,
-        cacheCreationTokens: 0,
-        estimatedCostUsd: 3.75,
-        activeSeconds: 0,
-        totalSeconds: 0,
-        sessions: 0,
-        messages: 0,
-        userMessages: 0,
-        share: 0.2,
       },
     ],
     projects: [
@@ -229,23 +162,26 @@ describe("BreakdownGrid", () => {
     expect(markup).not.toContain("md:grid-cols-2");
   });
 
-  it("renders a 2x2 chart layout with per-card controls", () => {
+  it("renders a 2x2 chart layout with a single section-level toggle and filter badges", () => {
     const markup = renderToStaticMarkup(
-      <BreakdownGrid breakdowns={breakdowns} />,
+      <BreakdownGrid
+        breakdowns={breakdowns}
+        activeFilters={{ model: ["gpt-5"], source: ["claude-code", "cursor"] }}
+      />,
     );
 
     expect(markup).toContain("Breakdowns");
     expect(markup).toContain('aria-expanded="true"');
     expect(markup).toContain("md:grid-cols-2");
-    expect(markup.match(/>Total Tokens<\/button>/g) ?? []).toHaveLength(4);
-    expect(markup.match(/>Est\. Cost<\/button>/g) ?? []).toHaveLength(4);
+    expect(markup.match(/>Total Tokens<\/button>/g) ?? []).toHaveLength(1);
+    expect(markup.match(/>Est\. Cost<\/button>/g) ?? []).toHaveLength(1);
+    expect(markup).toContain("1 selected");
+    expect(markup).toContain("2 selected");
     expect(markup).toContain("Devices");
     expect(markup).toContain("Tools");
     expect(markup).toContain("Models");
     expect(markup).toContain("Projects");
     expect(markup).toContain("No device data in this range.");
-    expect(markup).not.toContain("$34.30");
-    expect(markup).not.toContain("1h 22m");
     expect(markup).not.toContain("<table");
   });
 
@@ -260,10 +196,10 @@ describe("BreakdownGrid", () => {
 
     expect(
       markup.match(/data-variant="ghost"[^>]*>Total Tokens<\/button>/g) ?? [],
-    ).toHaveLength(4);
+    ).toHaveLength(1);
     expect(
       markup.match(/data-variant="secondary"[^>]*>Est\. Cost<\/button>/g) ?? [],
-    ).toHaveLength(4);
+    ).toHaveLength(1);
     expect(markup).not.toContain("No priced usage in this range.");
   });
 });

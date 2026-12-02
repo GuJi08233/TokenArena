@@ -16,7 +16,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("next-intl", () => ({
   useTranslations: () => (key: string, values?: Record<string, number>) =>
-    values ? `${key}:${values.seconds}` : key,
+    values ? `${key}:${Object.values(values).join(",")}` : key,
 }));
 
 vi.mock("@/i18n/navigation", () => ({
@@ -58,23 +58,43 @@ describe("RefreshControls", () => {
     delete (globalThis as ActGlobal).IS_REACT_ACT_ENVIRONMENT;
   });
 
-  function render() {
+  function render(props?: {
+    lastSyncedAt?: string | null;
+    lastSyncedText?: string;
+    cliSetupSlot?: React.ReactNode;
+  }) {
     act(() => {
-      root.render(<RefreshControls />);
+      root.render(
+        <RefreshControls
+          lastSyncedAt={props?.lastSyncedAt}
+          lastSyncedText={props?.lastSyncedText ?? "Last synced today"}
+          cliSetupSlot={props?.cliSetupSlot}
+        />,
+      );
     });
   }
 
   function refreshButton() {
-    return Array.from(container.querySelectorAll("button")).find(
-      (button) => button.textContent === "refresh",
+    return container.querySelector(
+      'button[aria-label="refresh"]',
     ) as HTMLButtonElement;
   }
 
-  function autoSwitch() {
-    return container.querySelector('[role="switch"]') as HTMLButtonElement;
+  function syncTriggerButton() {
+    return container.querySelector("button[title]") as HTMLButtonElement;
   }
 
-  it("refreshes the route when the button is clicked", () => {
+  function openSyncPopover() {
+    act(() => {
+      syncTriggerButton().click();
+    });
+  }
+
+  function autoSwitch() {
+    return document.querySelector('[role="switch"]') as HTMLButtonElement;
+  }
+
+  it("refreshes the route when the refresh icon button is clicked", () => {
     render();
 
     act(() => {
@@ -84,8 +104,9 @@ describe("RefreshControls", () => {
     expect(mocks.refresh).toHaveBeenCalledTimes(1);
   });
 
-  it("starts, remembers and stops the interval from the switch", () => {
+  it("starts, remembers and stops the interval from the popover switch", () => {
     render();
+    openSyncPopover();
 
     expect(autoSwitch().getAttribute("aria-checked")).toBe("false");
 
@@ -118,8 +139,6 @@ describe("RefreshControls", () => {
 
     render();
 
-    expect(autoSwitch().getAttribute("aria-checked")).toBe("true");
-
     act(() => {
       vi.advanceTimersByTime(AUTO_REFRESH_INTERVAL_MS);
     });
@@ -147,11 +166,26 @@ describe("RefreshControls", () => {
     expect(mocks.refresh).toHaveBeenCalledTimes(1);
   });
 
-  it("names the interval in the switch hint", () => {
-    render();
+  it("shows the interval hint and opens the CLI setup dialog from the sync popover", () => {
+    render({
+      lastSyncedAt: new Date().toISOString(),
+      cliSetupSlot: <div data-slot="cli-steps">install command</div>,
+    });
+    openSyncPopover();
 
-    expect(container.querySelector("[title]")?.getAttribute("title")).toBe(
+    expect(document.body.textContent).toContain(
       `autoRefreshHint:${AUTO_REFRESH_INTERVAL_MS / 1000}`,
     );
+
+    const cliButton = Array.from(document.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.includes("cliSetupAction"),
+    ) as HTMLButtonElement;
+    expect(cliButton).toBeDefined();
+
+    act(() => {
+      cliButton.click();
+    });
+
+    expect(document.querySelector('[data-slot="cli-steps"]')).not.toBeNull();
   });
 });

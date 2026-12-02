@@ -74,34 +74,35 @@ describe("SessionsSection", () => {
     const row = Object.freeze({ ...sessions[0], source });
     const markup = renderToStaticMarkup(
       <TooltipProvider>
-        <SessionsSection sessions={[row]} timezone="UTC" />
+        <SessionsSection sessions={[row]} timezone="UTC" defaultOpen />
       </TooltipProvider>,
     );
     expect(markup).toContain(">Snow</td>");
     expect(row.source).toBe(source);
   });
 
-  it("can be collapsed with defaultOpen={false}", () => {
+  it("collapses by default with a session count badge", () => {
     const markup = renderToStaticMarkup(
       <TooltipProvider>
-        <SessionsSection
-          sessions={sessions}
-          timezone="Asia/Shanghai"
-          defaultOpen={false}
-        />
+        <SessionsSection sessions={sessions} timezone="Asia/Shanghai" />
       </TooltipProvider>,
     );
 
     expect(markup).toContain("Sessions");
+    expect(markup).toContain("1 sessions");
     expect(markup).toContain('aria-expanded="false"');
     expect(markup).not.toContain("Claude Code");
     expect(markup).not.toContain("<table");
   });
 
-  it("renders the session table by default", () => {
+  it("renders the session table when expanded", () => {
     const markup = renderToStaticMarkup(
       <TooltipProvider>
-        <SessionsSection sessions={sessions} timezone="Asia/Shanghai" />
+        <SessionsSection
+          sessions={sessions}
+          timezone="Asia/Shanghai"
+          defaultOpen
+        />
       </TooltipProvider>,
     );
 

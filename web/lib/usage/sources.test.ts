@@ -17,7 +17,10 @@ describe("Snow read-side grouping", () => {
     expect(getUsageSourceFilter(source)).toEqual({
       in: ["snow", "snow-app"],
     });
-    expect(dashboardQuerySchema.parse({ source }).source).toBe("snow");
+    expect(dashboardQuerySchema.parse({ source }).source).toEqual(["snow"]);
+    expect(getUsageSourceFilter([source, "codex"])).toEqual({
+      in: ["snow", "snow-app", "codex"],
+    });
     const parsed = ingestRequestSchema.parse({
       schemaVersion,
       device: { deviceId: "device-123", hostname: "test" },

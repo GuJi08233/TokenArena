@@ -1,12 +1,15 @@
 "use client";
 
-import { Activity, Calendar } from "lucide-react";
+import { Activity, Calendar, CalendarRange } from "lucide-react";
 import dynamic from "next/dynamic";
 import { useLocale, useTranslations } from "next-intl";
 import { Fragment, useState } from "react";
 
+import { ProfileHeatmap } from "@/components/social/profile-heatmap";
+import { ProfileHeatmapMarkdownButton } from "@/components/social/profile-heatmap-markdown-button";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
+import type { ProfileHeatmapDay } from "@/lib/social/queries";
 import {
   formatDuration,
   formatTokenCount,
@@ -20,21 +23,25 @@ import type {
 import { cn } from "@/lib/utils";
 import { TOKEN_TREND_SERIES } from "./token-trend-series";
 
-type VisualizationMode = "trend" | "heatmap";
+type VisualizationMode = "trend" | "heatmap" | "yearly";
 type VisualizationMetricView = "tokens" | "cost" | "time";
 type TrendMetricView = "tokens" | "cost" | "totalTime";
+
+type YearlyHeatmapProps = {
+  locale: string;
+  days: ProfileHeatmapDay[];
+  lessLabel: string;
+  moreLabel: string;
+  markdown?: string | null;
+};
 
 type UsageVisualizationCardProps = {
   trendData: TokenTrendPoint[];
   heatmapData: HourlyActivityHeatmapCell[];
+  yearlyHeatmap?: YearlyHeatmapProps;
   defaultMode?: VisualizationMode;
   defaultMetricView?: VisualizationMetricView;
 };
-
-const MODE_OPTIONS = [
-  { value: "trend", labelKey: "title", icon: Activity },
-  { value: "heatmap", labelKey: "title", icon: Calendar },
-] as const;
 
 const METRIC_OPTIONS = [
   { value: "tokens", labelKey: "views.tokens" },
@@ -45,7 +52,7 @@ const METRIC_OPTIONS = [
   labelKey: "views.tokens" | "views.cost" | "views.totalTime";
 }>;
 
-const VISUALIZATION_PANEL_HEIGHT_CLASS = "h-[22rem]";
+const VISUALIZATION_PANEL_HEIGHT_CLASS = "h-[21rem]";
 
 const UsageVisualizationChart = dynamic(
   () =>
@@ -55,7 +62,7 @@ const UsageVisualizationChart = dynamic(
   {
     ssr: false,
     loading: () => (
-      <div className="h-[22rem] w-full animate-pulse rounded-xl bg-muted/50" />
+      <div className="h-[21rem] w-full animate-pulse rounded-xl bg-muted/50" />
     ),
   },
 );
@@ -238,14 +245,14 @@ function TrendLegend({
     return (
       <div
         className={cn(
-          "flex min-h-6 flex-wrap items-center gap-x-4 gap-y-2 text-sm text-muted-foreground",
+          "flex min-h-6 flex-wrap items-center gap-x-4 gap-y-2 text-xs text-muted-foreground",
           className,
         )}
       >
         {TOKEN_TREND_SERIES.map((series) => (
-          <div key={series.dataKey} className="flex items-center gap-2">
+          <div key={series.dataKey} className="flex items-center gap-1.5">
             <span
-              className="size-3 rounded-sm"
+              className="size-2.5 rounded-xs"
               style={{ backgroundColor: series.color }}
             />
             <span>{tTrend(series.labelKey)}</span>
@@ -258,12 +265,12 @@ function TrendLegend({
   return (
     <div
       className={cn(
-        "flex min-h-6 items-center gap-2 text-sm text-muted-foreground",
+        "flex min-h-6 items-center gap-1.5 text-xs text-muted-foreground",
         className,
       )}
     >
       <span
-        className="size-3 rounded-sm"
+        className="size-2.5 rounded-xs"
         style={{
           backgroundColor:
             metricView === "cost" ? "var(--chart-2)" : "var(--chart-3)",
@@ -279,6 +286,7 @@ function TrendLegend({
 export function UsageVisualizationCard({
   trendData,
   heatmapData,
+  yearlyHeatmap,
   defaultMode = "trend",
   defaultMetricView = "tokens",
 }: UsageVisualizationCardProps) {
@@ -291,6 +299,7 @@ export function UsageVisualizationCard({
   const [metricView, setMetricView] =
     useState<VisualizationMetricView>(defaultMetricView);
 
+  const effectiveMode = mode === "yearly" && !yearlyHeatmap ? "trend" : mode;
   const trendMetricView = getTrendMetricView(metricView);
   const heatmapMetric = getHeatmapMetric(metricView);
   const showTrendEmptyCostState =
@@ -300,78 +309,125 @@ export function UsageVisualizationCard({
     metricView === "cost" &&
     heatmapData.every((cell) => cell.estimatedCostUsd <= 0);
 
+  const modeOptions = [
+    { value: "trend" as const, label: tTrend("title"), icon: Activity },
+    { value: "heatmap" as const, label: tHeatmap("title"), icon: Calendar },
+    ...(yearlyHeatmap
+      ? [
+          {
+            value: "yearly" as const,
+            label: tHeatmap("yearlyTitle"),
+            icon: CalendarRange,
+          },
+        ]
+      : []),
+  ];
+
   return (
     <Card>
-      <CardHeader className="flex flex-col gap-4">
-        <div className="flex w-full min-w-0 flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-          <div className="inline-flex min-w-0 flex-wrap items-center gap-2 lg:shrink-0">
-            {MODE_OPTIONS.map((option) => {
+      <CardHeader className="pb-2">
+        <div className="flex w-full min-w-0 flex-wrap items-center justify-between gap-2">
+          <div className="inline-flex min-w-0 flex-wrap items-center gap-0.5 rounded-lg border border-border/70 bg-muted/40 p-0.5">
+            {modeOptions.map((option) => {
               const Icon = option.icon;
-              const label =
-                option.value === "trend"
-                  ? tTrend(option.labelKey)
-                  : tHeatmap(option.labelKey);
+              const isActive = effectiveMode === option.value;
 
               return (
                 <Button
                   key={option.value}
                   type="button"
                   size="sm"
-                  variant={mode === option.value ? "secondary" : "ghost"}
-                  className="max-w-full"
+                  variant={isActive ? "secondary" : "ghost"}
+                  className={cn(
+                    "h-7 max-w-full rounded-md px-2.5 text-xs font-medium",
+                    isActive
+                      ? "bg-background text-foreground shadow-xs hover:bg-background"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
                   onClick={() => setMode(option.value)}
                 >
-                  <Icon className="size-4" />
-                  <span className="truncate">{label}</span>
+                  <Icon className="size-3.5" />
+                  <span className="truncate">{option.label}</span>
                 </Button>
               );
             })}
           </div>
 
-          <div className="flex min-w-0 flex-wrap items-center justify-start gap-x-4 gap-y-2 lg:justify-end">
-            {mode === "trend" ? (
-              <TrendLegend metricView={metricView} className="min-w-0" />
-            ) : null}
-
-            <div className="inline-flex shrink-0 items-center gap-2">
-              {METRIC_OPTIONS.map((option) => (
-                <Button
-                  key={option.value}
-                  type="button"
-                  size="sm"
-                  variant={metricView === option.value ? "secondary" : "ghost"}
-                  onClick={() => setMetricView(option.value)}
-                >
-                  {tTrend(option.labelKey)}
-                </Button>
-              ))}
+          {effectiveMode === "yearly" && yearlyHeatmap ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs text-muted-foreground">
+                {tHeatmap("yearlyNotice")}
+              </span>
+              {yearlyHeatmap.markdown ? (
+                <ProfileHeatmapMarkdownButton
+                  markdown={yearlyHeatmap.markdown}
+                />
+              ) : null}
             </div>
-          </div>
+          ) : (
+            <div className="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-border/70 bg-muted/40 p-0.5">
+              {METRIC_OPTIONS.map((option) => {
+                const isActive = metricView === option.value;
+                return (
+                  <Button
+                    key={option.value}
+                    type="button"
+                    size="sm"
+                    variant={isActive ? "secondary" : "ghost"}
+                    className={cn(
+                      "h-7 rounded-md px-2.5 text-xs font-medium",
+                      isActive
+                        ? "bg-background text-foreground shadow-xs hover:bg-background"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                    onClick={() => setMetricView(option.value)}
+                  >
+                    {tTrend(option.labelKey)}
+                  </Button>
+                );
+              })}
+            </div>
+          )}
         </div>
       </CardHeader>
 
-      <CardContent className="flex flex-col gap-5 pt-1">
-        {mode === "trend" ? (
-          showTrendEmptyCostState ? (
-            <div
-              className={cn(
-                "flex items-center rounded-xl border border-dashed px-4 text-sm text-muted-foreground",
-                VISUALIZATION_PANEL_HEIGHT_CLASS,
-              )}
-            >
-              {tTrend("emptyCost")}
-            </div>
-          ) : (
-            <div
-              className={cn("w-full min-w-0", VISUALIZATION_PANEL_HEIGHT_CLASS)}
-            >
-              <UsageVisualizationChart
-                data={trendData}
-                locale={locale}
-                view={trendMetricView}
-              />
-            </div>
-          )
+      <CardContent className="flex flex-col gap-3 pt-1">
+        {effectiveMode === "trend" ? (
+          <>
+            {showTrendEmptyCostState ? (
+              <div
+                className={cn(
+                  "flex items-center rounded-xl border border-dashed px-4 text-sm text-muted-foreground",
+                  VISUALIZATION_PANEL_HEIGHT_CLASS,
+                )}
+              >
+                {tTrend("emptyCost")}
+              </div>
+            ) : (
+              <div
+                className={cn(
+                  "w-full min-w-0",
+                  VISUALIZATION_PANEL_HEIGHT_CLASS,
+                )}
+              >
+                <UsageVisualizationChart
+                  data={trendData}
+                  locale={locale}
+                  view={trendMetricView}
+                />
+              </div>
+            )}
+            <TrendLegend metricView={metricView} className="justify-end" />
+          </>
+        ) : effectiveMode === "yearly" && yearlyHeatmap ? (
+          <div className="flex min-h-[14rem] flex-col justify-center py-2">
+            <ProfileHeatmap
+              locale={yearlyHeatmap.locale}
+              days={yearlyHeatmap.days}
+              lessLabel={yearlyHeatmap.lessLabel}
+              moreLabel={yearlyHeatmap.moreLabel}
+            />
+          </div>
         ) : (
           <div
             className={cn(
@@ -449,8 +505,12 @@ export function UsageVisualizationCard({
               </div>
             </div>
 
-            <div className="flex justify-end pt-4">
-              <div className="flex min-w-0 flex-wrap items-center justify-end gap-x-2 gap-y-2 text-sm text-muted-foreground">
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-3">
+              <div className="text-xs text-muted-foreground">
+                {metricView === "time" ? tHeatmap("activeTimeLegend") : null}
+              </div>
+
+              <div className="flex min-w-0 flex-wrap items-center justify-end gap-x-2 gap-y-2 text-xs text-muted-foreground">
                 <span>{tHeatmap("less")}</span>
                 {HEATMAP_LEVEL_MIXES.map((_, level) => (
                   <span
