@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.29.1](https://github.com/GuJi08233/TokenArena/compare/v0.29.0...v0.29.1) (2026-12-02)
+
+
+### Bug Fixes
+
+* **cli:** default omitted proto3 generator index to 0 in Antigravity parser ([24d8021](https://github.com/GuJi08233/TokenArena/commit/24d8021b4bed5875cdd4e59b69bbcc97a5ce0e1c))
+* **web:** resolve official pricing for models with reasoning effort suffixes ([0e942c2](https://github.com/GuJi08233/TokenArena/commit/0e942c21742aadcabe869eaad588edc69da79878))
+
 ## [0.29.0](https://github.com/GuJi08233/TokenArena/compare/v0.28.2...v0.29.0) (2026-12-02)
 
 
