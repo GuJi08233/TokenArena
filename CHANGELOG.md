@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.29.0](https://github.com/GuJi08233/TokenArena/compare/v0.28.2...v0.29.0) (2026-12-02)
+
+
+### Features
+
+* **web:** streamline dashboard UI and add multi-select range-scoped filters ([4de9a73](https://github.com/GuJi08233/TokenArena/commit/4de9a73ec9f2ea674cbb2a280af4f8b91382f532))
+
 ## [0.28.2](https://github.com/GuJi08233/TokenArena/compare/v0.28.1...v0.28.2) (2026-12-02)
 
 
