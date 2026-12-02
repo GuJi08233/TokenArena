@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, isAbsolute, join, relative } from "node:path";
+import { basename, isAbsolute, join, relative, win32 } from "node:path";
 import { aggregateToBuckets } from "../domain/aggregator";
 import { extractSessions } from "../domain/session-extractor";
 import { hasInvalidTokenCounts } from "../domain/token-usage";
@@ -49,7 +49,7 @@ export function getQoderCnConfigDir(
   const configured = env.QODERCN_CONFIG_DIR?.trim();
   if (configured) {
     const expanded = expandHome(configured, home);
-    if (isAbsolute(expanded)) return expanded;
+    if (isAbsolute(expanded) || win32.isAbsolute(expanded)) return expanded;
   }
   return join(home, ".qoder-cn");
 }
