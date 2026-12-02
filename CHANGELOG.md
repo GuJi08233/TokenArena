@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.1](https://github.com/GuJi08233/TokenArena/compare/v0.28.0...v0.28.1) (2026-12-02)
+
+
+### Bug Fixes
+
+* **cli:** harden new usage parsers and deduplicate Antigravity sources ([90f96d2](https://github.com/GuJi08233/TokenArena/commit/90f96d258d5257528db5c3945fb1010a83537507))
+
 ## [0.28.0](https://github.com/GuJi08233/TokenArena/compare/v0.27.0...v0.28.0) (2026-12-02)
 
 
