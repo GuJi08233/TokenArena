@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.28.0](https://github.com/GuJi08233/TokenArena/compare/v0.27.0...v0.28.0) (2026-12-02)
+
+
+### Features
+
+* **cli:** add 14 usage sources and MiniMax JSONL fallback ([d573eb8](https://github.com/GuJi08233/TokenArena/commit/d573eb8e725896ed9141f77a8db76b699341d73c))
+* **cli:** expand usage adapters to 46 sources ([d915147](https://github.com/GuJi08233/TokenArena/commit/d9151478ff7627bad70e3b186058fa1c4cbce706))
+
+
+### Bug Fixes
+
+* **cli:** accept Windows Qoder CN paths on all hosts ([91a9124](https://github.com/GuJi08233/TokenArena/commit/91a91248e0c260818aff5021d668def261abacb4))
+
 ## [0.27.0](https://github.com/GuJi08233/TokenArena/compare/v0.26.0...v0.27.0) (2026-12-01)
 
 
