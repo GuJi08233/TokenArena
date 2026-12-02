@@ -156,8 +156,9 @@ function parseUsage(fields: readonly ProtobufField[]): Usage {
 function generatorIndex(fields: readonly ProtobufField[]): number | undefined {
   const generator = getProtobufMessage(fields, 20);
   if (!generator) return undefined;
-  const value = getProtobufVarint(generator, 3);
-  if (value === undefined) return undefined;
+  // Proto3 omits scalar fields equal to default 0, so a present generator
+  // reference (field 20) without field 3 targets gen_metadata.idx = 0.
+  const value = getProtobufVarint(generator, 3) ?? 0n;
   if (value < 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) {
     throw new ProtobufDecodeError("generator index is out of range");
   }

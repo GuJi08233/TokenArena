@@ -734,6 +734,107 @@ describe("AntigravityParser", () => {
       totalTokens: 55,
     });
   });
+
+  it("treats omitted field 20.3 as proto3 default 0 while falling back to unknown when field 20 or idx 0 is absent", async () => {
+    const homeDir = temp();
+    const generators = [
+      { idx: 0, data: generatorData({ 19: "gemini-4-neon-a" }) },
+    ];
+    const stepsWithGenZero = [
+      {
+        idx: 1,
+        metadata: message(
+          bytesField(1, timestampBytes(at)),
+          bytesField(
+            9,
+            usageBytes({
+              input: 100,
+              output: 20,
+              responseId: "r-default-zero",
+            }),
+          ),
+          bytesField(
+            20,
+            message(
+              bytesField(1, utf8("traj-1")),
+              varintField(2, 1),
+              bytesField(4, utf8("exec-1")),
+            ),
+          ),
+        ),
+      },
+      {
+        idx: 2,
+        metadata: message(
+          bytesField(1, timestampBytes(at + 1000)),
+          bytesField(
+            9,
+            usageBytes({ input: 15, output: 5, responseId: "r-no-f20" }),
+          ),
+        ),
+      },
+    ];
+    const stepsWithoutGenZero = [
+      {
+        idx: 1,
+        metadata: message(
+          bytesField(1, timestampBytes(at + 2000)),
+          bytesField(
+            9,
+            usageBytes({ input: 30, output: 10, responseId: "r-missing-gen0" }),
+          ),
+          bytesField(
+            20,
+            message(
+              bytesField(1, utf8("traj-2")),
+              varintField(2, 1),
+              bytesField(4, utf8("exec-2")),
+            ),
+          ),
+        ),
+      },
+    ];
+
+    const withGenZeroPath = addDatabase(
+      homeDir,
+      "antigravity",
+      "session-gen0",
+      generators,
+      stepsWithGenZero,
+    );
+    const withoutGenZeroPath = addDatabase(
+      homeDir,
+      "antigravity",
+      "session-no-gen0",
+      [],
+      stepsWithoutGenZero,
+    );
+    const { parser } = parserFor(
+      homeDir,
+      new Map<string, DatabaseFixture>([
+        [withGenZeroPath, { generators, steps: stepsWithGenZero }],
+        [withoutGenZeroPath, { generators: [], steps: stepsWithoutGenZero }],
+      ]),
+    );
+
+    const result = await parser.parse();
+    expect(result.partial).toBeUndefined();
+    expect(result.incomplete).toBeUndefined();
+    expect(
+      result.buckets.find((bucket) => bucket.model === "gemini-4-neon"),
+    ).toMatchObject({
+      inputTokens: 100,
+      outputTokens: 20,
+      totalTokens: 120,
+    });
+    expect(
+      result.buckets.find((bucket) => bucket.model === "unknown"),
+    ).toMatchObject({
+      inputTokens: 45,
+      outputTokens: 15,
+      totalTokens: 60,
+    });
+  });
 });
 
 describe.skipIf(!sqlite)("Antigravity SQLite integration", () => {
