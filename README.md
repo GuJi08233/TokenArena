@@ -212,6 +212,21 @@ ID 哈希、模型名规范化与原子写入。若宿主机能直达数据库 s
 环境变量 `PGHOST`、`PGPORT`、`PGUSER`、`PGDATABASE`）。可在运行 CLI 的
 宿主机设置 `MUSE_USAGE_DIR` 覆盖导出目录。该变量同样不需要配置到 Web 服务容器中。
 
+新增的本地用量来源支持以下宿主机目录覆盖；这些变量不需要注入 Web 服务容器：
+
+| 变量 | 来源 | 默认行为 |
+|------|------|----------|
+| `QODERCN_CONFIG_DIR` | Qoder CN CLI | `~/.qoder-cn/projects` |
+| `SLOCK_HOME` | Raft | `~/.slock/agents/*/{.pi-sessions,.builtin-sessions}` |
+| `WORKBUDDY_CONFIG_DIR` | WorkBuddy | `~/.workbuddy/projects` |
+| `CODEBUDDY_CONFIG_DIR` | CodeBuddy | `~/.codebuddy/projects` |
+| `DEVIN_SESSIONS_DIR` | Devin CLI | 系统数据目录下的 `devin/cli` |
+| `OMB_DATA_DIR` | OpenMausBot | `~/.openmausbot` |
+| `LIVEAGENT_HOME` / `K_BRAIN_HOME` | LiveAgent | `~/.liveagent/data-dir.json`，再回退 `~/.liveagent` |
+| `T3CODE_HOME` | Antigravity CLI | `~/.t3` |
+
+WorkBuddy AI 固定读取 `~/.workbuddy-ai/projects`；Alma 与 CatPaw 使用各应用的标准用户数据目录。
+
 本次缓存写入字段需要先部署 Web 数据库迁移，再升级 CLI。普通同步会重新上传变化的计数。
 若需修正旧版会话身份、去重规则留下的历史记录，在确认本机历史日志完整后显式运行
 `tokenarena sync --rebuild`；它会用本机现有日志替换当前设备的云端历史，其它设备不受影响。

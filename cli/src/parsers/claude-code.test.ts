@@ -155,6 +155,51 @@ describe("ClaudeCodeParser", () => {
     expect(result.buckets[0].outputTokens).toBe(100);
   });
 
+  it("excludes Desktop entrypoint records line by line", async () => {
+    const filePath = join(PROJECTS_DIR, "project", "mixed-entrypoints.jsonl");
+    const withEntrypoint = (line: string, entrypoint: string) => {
+      const record = JSON.parse(line);
+      record.entrypoint = entrypoint;
+      return JSON.stringify(record);
+    };
+    setupMocks([
+      {
+        path: filePath,
+        content: [
+          userLine("user-1", "2026-01-01T00:00:00Z"),
+          withEntrypoint(
+            requestLine({
+              uuid: "desktop-1",
+              messageId: "desktop-msg-1",
+              requestId: "desktop-request-1",
+            }),
+            "claude-desktop",
+          ),
+          withEntrypoint(
+            requestLine({
+              uuid: "desktop-2",
+              messageId: "desktop-msg-2",
+              requestId: "desktop-request-2",
+            }),
+            "claude-desktop-3p",
+          ),
+          requestLine({
+            uuid: "cli-1",
+            messageId: "cli-msg-1",
+            requestId: "cli-request-1",
+          }),
+        ].join("\n"),
+      },
+    ]);
+
+    const result = await parser.parse();
+
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0].totalTokens).toBe(380);
+    expect(result.sessions).toHaveLength(1);
+    expect(result.sessions[0].messageCount).toBe(2);
+  });
+
   it("handles malformed JSON lines gracefully", async () => {
     const filePath = join(makeTempDir("cc-test-"), "session-abc123.jsonl");
     setupMocks([

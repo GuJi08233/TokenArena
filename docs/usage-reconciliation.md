@@ -220,6 +220,95 @@ Web 只读统计将 `snow` 与 `snow-app` 汇总为 **Snow**，工具筛选同�
   `durationSeconds` 按首末条生成记录计算。
 - **项目维度**：Muse 对话没有 cwd 项目概念，project 固定为 `Muse`。
 
+## 新增本地来源（cc-switch / magpie 参考）
+
+本轮新增的 12 个来源只读取工具自己的本地账本，不读取 cc-switch 或 magpie 的网关数据库，
+也不把供应商额度、积分或余额转换成 token。所有来源继续使用统一五类计数和半小时聚合。
+
+### Pi 家族：Raft、Cindy
+
+- `raft` 读取 `$SLOCK_HOME`（默认 `~/.slock`）下
+  `agents/*/{.pi-sessions,.builtin-sessions}/*.jsonl`；`cindy` 读取用户配置目录下
+  `Cindy/pi-agent-home/sessions` 与 `CindyGlobal/pi-agent-home/sessions`。
+- 两者复用 [Pi 解析内核](../cli/src/parsers/shared/pi-session.ts)，token 字段、fork/子代理
+  去重和无效时间行为与 `pi-coding-agent` 一致；只改变来源身份和扫描根目录。
+- JSONL 来源实现 `listSourceFiles()`，扫描文件集合与解析读取集合保持一致。
+
+### WorkBuddy 家族：WorkBuddy、WorkBuddy AI、CodeBuddy
+
+- 分别读取 `~/.workbuddy/projects`、`~/.workbuddy-ai/projects`、
+  `~/.codebuddy/projects`；前两者和 CodeBuddy 支持各自的目录覆盖变量。
+- 共享 [WorkBuddy 解析内核](../cli/src/parsers/shared/buddy-session.ts)。优先读取
+  `providerData.rawUsage`，回退旧 `providerData.usage`；`prompt_tokens` 含缓存读写，
+  因此普通输入为 `prompt_tokens - cache_read - cache_write`。
+- WorkBuddy 按事件 ID/`messageId` 合并同一回复；CodeBuddy 按
+  `session + messageId + stepSeq` 区分同轮多个 step，并移除 `custom-local:` 模型前缀。
+  子代理文件归入父会话。`completion_tokens` 已包含 thinking，不重复累加。
+- 不把 WorkBuddy/CodeBuddy 的积分字段当作 token 或费用。
+
+### 独立 JSONL：Qoder CN CLI、LiveAgent、Antigravity CLI
+
+- `qoder-cn` 读取 `~/.qoder-cn/projects` 的 Claude 兼容 JSONL，按 UUID/requestId
+  合并回复块，子代理归父会话；credits-only 记录只保留会话事件，不伪造 token。
+- `liveagent` 全文件读取 `session_meta` 和 message：逐回复 usage 先按消息时间计入，
+  再把 `model_usage`/`sub_usage` 中尚未计入的累计残差落到最后消息日；fork 复制前缀和
+  task 子会话不重复计量。文件由工具整体重写，因此每次扫描全读。
+- `agy` 读取多个 Antigravity CLI/T3 Code brain 根下的 `transcript_full.jsonl`，
+  按 `step_index` 保留最新 `PLANNER_RESPONSE/DONE`；`RUNNING` 步骤不计量。
+  `input_tokens` 已是 fresh input，output 保留完整值；模型可从同 step 之前的
+  `USER_INPUT` Model Selection 变更继承。本轮不读取原生 SQLite/Protobuf，也不补计时。
+- 三者实现 `listSourceFiles()`；损坏行返回 `partial`，不会以空结果覆盖历史。
+
+### SQLite 与混合存储：Devin CLI、Alma、OpenMausBot、CatPaw
+
+- `devin` 同时发现 `sessions.db` 与 `sessions/<id>/log.jsonl`，同一会话两种存储并存时
+  选最新来源；assistant `metadata.request_id` 跨节点和跨存储去重。
+- `alma` 只读 `chat_threads.db`，计入 `usage_records` 与 `aux_usage_records`；
+  input 含缓存读写，分别拆出后保留 fresh input。旧 schema 缺少可选列时按缺失处理。
+- `openmausbot` 只读 `messages.db` 并结合 `bots.json` 与 `usage/*.jsonl`；
+  只统计直接调用模型 API 的 driver，CLI driver 的用量交给对应 CLI 会话，避免双计。
+- `catpaw` 只读 `globalCache.sqlite`，从 `t_ui_messages.content` 解析 `tokenUsage`；
+  Anthropic 式独立 cache read 与 OpenAI `prompt_tokens_details` 内含 cache read 分开处理，
+  按 `responseId` 取最大 usage，子代理会话折叠到父会话。
+- 这些来源使用只读 SQLite 连接，不启用仅依赖主数据库 mtime 的解析缓存；锁定、
+  schema 不兼容或关键读取失败返回 `incomplete`，不上传部分快照。
+
+### Claude Desktop / Cowork
+
+- `claude-desktop` 只统计 Claude Desktop 的 **Code tab 与 Cowork agent mode**；普通 Desktop
+  聊天没有本地 token transcript，不虚构用量。
+- Cowork 读取各 Desktop Data/3P/MSIX 目录下
+  `local-agent-mode-sessions/*/*/local_*/.claude/{projects,transcripts,sessions}`；Code tab
+  仍位于标准 Claude Code roots，仅逐行接受 `entrypoint=claude-desktop` 或
+  `claude-desktop-3p`。`claude-code` 排除相同 entrypoint，避免同一请求双计。
+- 复用 [Claude JSONL 解析内核](../cli/src/parsers/shared/claude-session.ts)，usage、缓存 TTL、
+  请求快照选择和跨文件去重与 Claude Code 一致。Cowork 子代理归父会话；Claude Code 保持
+  既有独立子代理会话行为。本轮不实现标题元数据或完整 fork family 语义。
+- JSONL 来源实现 `listSourceFiles()`，目录发现覆盖 macOS、Linux、Windows 经典安装与 MSIX。
+
+### Antigravity Desktop / Insiders
+
+- `antigravity` 读取 `~/.gemini/antigravity/conversations/*.db` 与
+  `~/.gemini/antigravity-insiders/conversations/*.db`，不读取 magpie/cc-switch 数据库。
+- `steps.metadata` 的 Protobuf field 1 提供时间，field 9 提供 fresh input、output、缓存读写和
+  responseId，field 20.3 关联 `gen_metadata`；模型从 generator 请求 field 1 内的 19、21、22
+  字段按优先级读取，并归一化 Gemini 单字母部署后缀。
+- 单库内相同 responseId 以后出现的 step 为准，跨库按 responseId 去重；无 responseId 时使用
+  `session + step idx`。Insiders 使用独立 `insiders-` 命名空间。output 已包含 thinking，
+  reasoning 保持 0。
+- 使用只读 SQLite，不启用解析缓存。本轮不覆盖 WSL 路径、transcript 工具指标和
+  fork/battle/group 语义；锁定或 schema 不兼容返回 `incomplete`。
+
+### MiniMax Code 双账本边界
+
+- `mcode` 继续优先读取 `runtime-state.sqlite`。JSONL `v2/sessions/**/messages*.jsonl`
+  只在 SQLite 不存在或明确缺少 `local_runtime_token_usage` 表时作为完整回退账本。
+- SQLite 存在但锁定、损坏或查询失败时返回 `incomplete`，不使用 JSONL 上传；SQLite 可读时
+  独占账本，若 SQLite 为空而 JSONL 有数据也返回 `incomplete`，避免较小快照覆盖云端历史。
+- JSONL 按会话目录 `-session_` 后的 base64 还原 session ID，并按 `[sessionId, message_id]`
+  去重；无 ID 时使用完整行语义指纹。唯一 JSONL 账本出现损坏行时返回 `incomplete`。
+- 不把 SQLite 与 JSONL 相加，也不做无共同行 ID 的跨账本合并。
+
 ## 仍然存在的产品边界
 
 - **请求数、消息数和会话数**：CC Switch 的请求数实质上是有效日志行数。

@@ -1,6 +1,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { beforeAll, describe, expect, it, vi } from "vitest";
+import type { IParser } from "../parsers/types";
 import { useTempDirs } from "../testing/temp-dir";
 
 const mocks = vi.hoisted(() => ({ home: "" }));
@@ -29,6 +30,17 @@ const makeTempDir = useTempDirs("tokenarena-scan-");
 function writeJsonl(path: string, lines: unknown[]) {
   mkdirSync(join(path, ".."), { recursive: true });
   writeFileSync(path, lines.map((line) => JSON.stringify(line)).join("\n"));
+}
+
+async function expectParseCacheCoverage(parser: IParser) {
+  readPaths.length = 0;
+  await parser.parse();
+  const listed = new Set(parser.listSourceFiles?.());
+
+  expect(readPaths.length).toBeGreaterThan(0);
+  for (const path of readPaths) {
+    expect(listed).toContain(path);
+  }
 }
 
 /**
@@ -196,5 +208,214 @@ describe("listSourceFiles covers everything parse reads", () => {
     for (const path of readPaths) {
       expect(listed).toContain(path);
     }
+  });
+
+  it("qoder-cn", async () => {
+    const configDir = join(mocks.home, ".qoder-cn");
+    writeJsonl(join(configDir, "projects", "-home-user-app", "s1.jsonl"), [
+      {
+        type: "assistant",
+        uuid: "a1",
+        timestamp: "2026-12-01T12:00:00.000Z",
+        message: {
+          id: "m1",
+          model: "qoder-cn-model",
+          usage: { input_tokens: 10, output_tokens: 2 },
+        },
+      },
+    ]);
+
+    const { QoderCnParser } = await import("../parsers/qoder-cn");
+    await expectParseCacheCoverage(new QoderCnParser(configDir));
+  });
+
+  it("raft", async () => {
+    const slockHome = join(mocks.home, ".slock");
+    writeJsonl(
+      join(slockHome, "agents", "agent-1", ".pi-sessions", "s1.jsonl"),
+      [
+        {
+          type: "session",
+          id: "s1",
+          cwd: "/work/raft",
+          timestamp: "2026-12-01T12:00:00.000Z",
+        },
+        {
+          type: "message",
+          id: "m1",
+          timestamp: "2026-12-01T12:00:01.000Z",
+          message: {
+            role: "assistant",
+            model: "pi-model",
+            usage: { input: 10, output: 2, cacheRead: 3, cacheWrite: 4 },
+          },
+        },
+      ],
+    );
+
+    const { RaftParser } = await import("../parsers/raft");
+    await expectParseCacheCoverage(new RaftParser(slockHome));
+  });
+
+  it("cindy", async () => {
+    const configDir = join(mocks.home, ".config");
+    writeJsonl(
+      join(configDir, "Cindy", "pi-agent-home", "sessions", "s1.jsonl"),
+      [
+        {
+          type: "session",
+          id: "s1",
+          cwd: "/work/cindy",
+          timestamp: "2026-12-01T12:00:00.000Z",
+        },
+        {
+          type: "message",
+          id: "m1",
+          timestamp: "2026-12-01T12:00:01.000Z",
+          message: {
+            role: "assistant",
+            model: "pi-model",
+            usage: { input: 10, output: 2, cacheRead: 3, cacheWrite: 4 },
+          },
+        },
+      ],
+    );
+
+    const { CindyParser } = await import("../parsers/cindy");
+    await expectParseCacheCoverage(new CindyParser(configDir));
+  });
+
+  it.each([
+    ["workbuddy", "workbuddy"],
+    ["workbuddy-ai", "workbuddy-ai"],
+    ["codebuddy", "codebuddy"],
+  ] as const)("%s", async (id, directory) => {
+    const projectsDir = join(mocks.home, directory, "projects");
+    writeJsonl(join(projectsDir, "project", "s1.jsonl"), [
+      {
+        id: "a1",
+        sessionId: "s1",
+        timestamp: Date.parse("2026-12-01T12:00:00.000Z"),
+        type: "message",
+        role: "assistant",
+        cwd: "/work/project",
+        providerData: {
+          model: "buddy-model",
+          messageId: "m1",
+          stepSeq: 1,
+          rawUsage: { prompt_tokens: 10, completion_tokens: 2 },
+        },
+      },
+    ]);
+
+    if (id === "workbuddy") {
+      const { WorkBuddyParser } = await import("../parsers/workbuddy");
+      await expectParseCacheCoverage(new WorkBuddyParser(projectsDir));
+    } else if (id === "workbuddy-ai") {
+      const { WorkBuddyAIParser } = await import("../parsers/workbuddy-ai");
+      await expectParseCacheCoverage(new WorkBuddyAIParser(projectsDir));
+    } else {
+      const { CodeBuddyParser } = await import("../parsers/codebuddy");
+      await expectParseCacheCoverage(new CodeBuddyParser(projectsDir));
+    }
+  });
+
+  it("liveagent", async () => {
+    const dataDir = join(mocks.home, ".liveagent");
+    writeJsonl(join(dataDir, "sessions", "project", "s1", "session.jsonl"), [
+      {
+        type: "session_meta",
+        payload: {
+          id: "s1",
+          cwd: "/work/liveagent",
+          model: "live-model",
+          provider: "provider",
+          usage_in: 10,
+          usage_out: 2,
+        },
+      },
+      {
+        type: "message",
+        payload: {
+          seq: 1,
+          message: {
+            id: "m1",
+            role: "assistant",
+            sent_at: "2026-12-01T12:00:01.000Z",
+            model: "live-model @ provider",
+            usage: { prompt_tokens: 10, completion_tokens: 2 },
+          },
+        },
+      },
+    ]);
+
+    const { LiveAgentParser } = await import("../parsers/liveagent");
+    await expectParseCacheCoverage(new LiveAgentParser(dataDir));
+  });
+
+  it("claude-desktop", async () => {
+    const desktopRoot = join(mocks.home, "Claude");
+    writeJsonl(
+      join(
+        desktopRoot,
+        "local-agent-mode-sessions",
+        "account",
+        "org",
+        "local_1",
+        ".claude",
+        "projects",
+        "-home-user-app",
+        "s1.jsonl",
+      ),
+      [
+        {
+          type: "assistant",
+          uuid: "a1",
+          timestamp: "2026-12-01T12:00:00.000Z",
+          message: {
+            id: "m1",
+            model: "claude-desktop-model",
+            usage: { input_tokens: 10, output_tokens: 2 },
+          },
+        },
+      ],
+    );
+
+    const { ClaudeDesktopParser } = await import("../parsers/claude-desktop");
+    await expectParseCacheCoverage(
+      new ClaudeDesktopParser({
+        desktopRoots: [desktopRoot],
+        claudeRoots: [],
+      }),
+    );
+  });
+
+  it("agy", async () => {
+    const brain = join(mocks.home, ".gemini", "antigravity-cli", "brain");
+    writeJsonl(
+      join(brain, "s1", ".system_generated", "logs", "transcript_full.jsonl"),
+      [
+        {
+          step_index: 0,
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: "2026-12-01T12:00:00.000Z",
+          content: "<USER_REQUEST>hello</USER_REQUEST>",
+        },
+        {
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          created_at: "2026-12-01T12:00:01.000Z",
+          input_tokens: 10,
+          output_tokens: 2,
+          cache_read_tokens: 3,
+          cache_write_tokens: 4,
+        },
+      ],
+    );
+
+    const { AgyParser } = await import("../parsers/agy");
+    await expectParseCacheCoverage(new AgyParser({ brainRoots: [brain] }));
   });
 });
