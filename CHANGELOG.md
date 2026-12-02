@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.2](https://github.com/GuJi08233/TokenArena/compare/v0.28.1...v0.28.2) (2026-12-02)
+
+
+### Bug Fixes
+
+* remove mirasim usage parser support ([ceaa763](https://github.com/GuJi08233/TokenArena/commit/ceaa7635a781d3673863424147b98218ecbeeb57))
+
 ## [0.28.1](https://github.com/GuJi08233/TokenArena/compare/v0.28.0...v0.28.1) (2026-12-02)
 
 
