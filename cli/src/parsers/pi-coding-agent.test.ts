@@ -10,7 +10,12 @@ import {
 
 const makeTempDir = useTempDirs();
 
-function writeSession(directory: string, name: string, rows: unknown[]) {
+function writeSession(
+  directory: string,
+  name: string,
+  rows: unknown[],
+  header: Record<string, unknown> = {},
+) {
   mkdirSync(directory, { recursive: true });
   writeFileSync(
     join(directory, `${name}.jsonl`),
@@ -20,6 +25,7 @@ function writeSession(directory: string, name: string, rows: unknown[]) {
         id: name,
         cwd: "/work/project",
         timestamp: "2026-03-26T10:00:00Z",
+        ...header,
       },
       ...rows,
     ]
@@ -266,5 +272,172 @@ describe("PiCodingAgentParser", () => {
       totalTokens: 150,
       primaryModel: "gpt-5.4",
     });
+  });
+
+  it("keeps all five token categories with alternate Pi field names", async () => {
+    const root = makeTempDir("tokenarena-pi-five-tokens-");
+    writeSession(root, "five-tokens", [
+      {
+        type: "message",
+        id: "five-tokens",
+        timestamp: "2026-03-26T10:00:01Z",
+        message: {
+          role: "assistant",
+          model: "requested-model",
+          responseModel: "actual-model",
+          usage: {
+            inputTokens: 11,
+            outputTokens: 17,
+            reasoningOutputTokens: 7,
+            cacheReadTokens: 13,
+            cacheWriteTokens: 19,
+          },
+        },
+      },
+    ]);
+
+    const result = await new PiCodingAgentParser(root).parse();
+
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]).toMatchObject({
+      source: "pi-coding-agent",
+      model: "actual-model",
+      inputTokens: 11,
+      outputTokens: 10,
+      reasoningTokens: 7,
+      cachedTokens: 13,
+      cacheCreationTokens: 19,
+      totalTokens: 60,
+    });
+  });
+
+  it("reads nested subagent sessions and deduplicates their forked copies", async () => {
+    const root = makeTempDir("tokenarena-pi-subagents-");
+    const projectDir = join(root, "--work-project--");
+    const parentRows = [
+      {
+        type: "message",
+        id: "parent-request",
+        timestamp: "2026-03-26T10:00:01Z",
+        message: {
+          role: "assistant",
+          model: "parent-model",
+          usage: { input: 10, output: 5 },
+        },
+      },
+    ];
+    const parentFile = join(projectDir, "20260326_parent.jsonl");
+    const forkFile = join(projectDir, "20260326_fork.jsonl");
+    const subagentFile = join(
+      projectDir,
+      "20260326_parent",
+      "run-1",
+      "session.jsonl",
+    );
+
+    writeSession(projectDir, "20260326_parent", parentRows, {
+      id: "parent",
+    });
+    writeSession(projectDir, "20260326_fork", parentRows, {
+      id: "fork",
+    });
+    writeSession(
+      join(subagentFile, ".."),
+      "session",
+      [
+        {
+          type: "message",
+          id: "subagent-request",
+          timestamp: "2026-03-26T10:00:02Z",
+          message: {
+            role: "assistant",
+            model: "subagent-model",
+            usage: { input: 3, output: 2, cacheRead: 4 },
+          },
+        },
+      ],
+      {
+        id: "subagent",
+        parentSession: "parent",
+      },
+    );
+
+    const parser = new PiCodingAgentParser(root);
+    const result = await parser.parse();
+
+    expect(result.buckets).toHaveLength(2);
+    expect(
+      result.buckets.reduce((sum, bucket) => sum + bucket.totalTokens, 0),
+    ).toBe(24);
+    expect(result.sessions).toHaveLength(2);
+    expect(parser.listSourceFiles()).toEqual(
+      expect.arrayContaining([parentFile, forkFile, subagentFile]),
+    );
+  });
+
+  it("lists every recursively discovered JSONL file and ignores other files", async () => {
+    const root = makeTempDir("tokenarena-pi-source-files-");
+    const first = join(root, "workspace-one", "first.jsonl");
+    const second = join(root, "workspace-two", "nested", "second.jsonl");
+    const usageRows = [
+      {
+        type: "message",
+        id: "listed-request",
+        timestamp: "2026-03-26T10:00:01Z",
+        message: {
+          role: "assistant",
+          model: "listed-model",
+          usage: { input: 2 },
+        },
+      },
+    ];
+    writeSession(join(first, ".."), "first", usageRows);
+    writeSession(join(second, ".."), "second", [
+      { ...usageRows[0], id: "listed-request-2" },
+    ]);
+    writeFileSync(join(root, "ignored.txt"), "not a session");
+
+    const parser = new PiCodingAgentParser(root);
+
+    expect(parser.listSourceFiles()).toEqual(
+      expect.arrayContaining([first, second]),
+    );
+    expect(parser.listSourceFiles()).toHaveLength(2);
+    expect((await parser.parse()).buckets[0]?.totalTokens).toBe(4);
+  });
+
+  it("returns empty results when the sessions directory is missing", async () => {
+    const root = join(makeTempDir("tokenarena-pi-missing-"), "missing");
+    const parser = new PiCodingAgentParser(root);
+
+    expect(parser.listSourceFiles()).toEqual([]);
+    expect(parser.isInstalled()).toBe(false);
+    await expect(parser.parse()).resolves.toEqual({
+      buckets: [],
+      sessions: [],
+    });
+  });
+
+  it("retains the Pi tool identity and path fallback rules", () => {
+    const root = makeTempDir("tokenarena-pi-paths-");
+    const parser = new PiCodingAgentParser(root);
+
+    expect(parser.tool).toEqual({
+      id: "pi-coding-agent",
+      name: "pi",
+      dataDir: root,
+    });
+    expect(extractPiProjectFromDir(join(root, "session.jsonl"), root)).toBe(
+      "session.jsonl",
+    );
+    expect(
+      extractPiProjectFromDir(
+        "C:\\sessions\\%2Fwork%2Ftokenarena\\session.jsonl",
+        "C:\\sessions\\",
+      ),
+    ).toBe("tokenarena");
+    expect(extractPiProjectFromDir("/other/session.jsonl", root)).toBe(
+      "unknown",
+    );
   });
 });

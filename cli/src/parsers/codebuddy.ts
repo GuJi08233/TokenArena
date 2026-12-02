@@ -1,0 +1,28 @@
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { registerParser } from "./registry";
+import {
+  BuddySessionParser,
+  resolveBuddyProjectsDir,
+} from "./shared/buddy-session";
+
+const DEFAULT_CONFIG_DIR = join(homedir(), ".codebuddy");
+
+export function getCodeBuddyProjectsDir(
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  return resolveBuddyProjectsDir(env.CODEBUDDY_CONFIG_DIR, DEFAULT_CONFIG_DIR);
+}
+
+export class CodeBuddyParser extends BuddySessionParser {
+  constructor(projectsDir = getCodeBuddyProjectsDir()) {
+    super({
+      id: "codebuddy",
+      name: "CodeBuddy",
+      projectsDir,
+      mode: "codebuddy",
+    });
+  }
+}
+
+registerParser(new CodeBuddyParser());
