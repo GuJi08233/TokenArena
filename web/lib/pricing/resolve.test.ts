@@ -98,6 +98,97 @@ const catalog: PricingCatalog = new Map([
       ]),
     },
   ],
+  [
+    "google",
+    {
+      id: "google",
+      name: "Google",
+      modelsByLower: new Map([
+        [
+          "gemini-4-hydrogen",
+          {
+            id: "gemini-4-hydrogen",
+            name: "Gemini 4 Hydrogen",
+            cost: { input: 1.5, output: 7.5, cache_read: 0.075 },
+          },
+        ],
+        [
+          "gemini-4-neon",
+          {
+            id: "gemini-4-neon",
+            name: "Gemini 4 Neon",
+            cost: { input: 3, output: 15, cache_read: 0.15 },
+          },
+        ],
+        [
+          "gemini-3.8-flash",
+          {
+            id: "gemini-3.8-flash",
+            name: "Gemini 3.8 Flash",
+            cost: { input: 0.75, output: 3.75, cache_read: 0.075 },
+          },
+        ],
+        [
+          "gemini-4-custom",
+          {
+            id: "gemini-4-custom",
+            name: "Gemini 4 Custom",
+            cost: { input: 1, output: 2 },
+          },
+        ],
+        [
+          "gemini-4-custom-high",
+          {
+            id: "gemini-4-custom-high",
+            name: "Gemini 4 Custom High",
+            cost: { input: 9, output: 18 },
+          },
+        ],
+      ]),
+    },
+  ],
+  [
+    "openai",
+    {
+      id: "openai",
+      name: "OpenAI",
+      modelsByLower: new Map([
+        [
+          "gpt-5.4",
+          {
+            id: "gpt-5.4",
+            name: "GPT-5.4",
+            cost: { input: 2.5, output: 15 },
+          },
+        ],
+        [
+          "o3",
+          {
+            id: "o3",
+            name: "o3",
+            cost: { input: 2, output: 8 },
+          },
+        ],
+      ]),
+    },
+  ],
+  [
+    "xai",
+    {
+      id: "xai",
+      name: "xAI",
+      modelsByLower: new Map([
+        [
+          "grok-4.20-multi-agent",
+          {
+            id: "grok-4.20-multi-agent",
+            name: "Grok 4.20 Multi-Agent",
+            cost: { input: 2, output: 10 },
+          },
+        ],
+      ]),
+    },
+  ],
 ]);
 
 describe("resolveOfficialPricingProviderId", () => {
@@ -296,5 +387,72 @@ describe("Claude name aliases", () => {
       "kimi-k2.5-thinking",
     ]);
     expect(resolveOfficialPricingMatch(catalog, "kimi-k2-5")).toBeNull();
+  });
+});
+
+describe("Effort suffix aliases", () => {
+  it.each([
+    ["gemini-4-hydrogen-xhigh", "gemini-4-hydrogen"],
+    ["gemini-4-hydrogen-medium", "gemini-4-hydrogen"],
+    ["gemini-4-neon-xhigh", "gemini-4-neon"],
+    ["gemini-3.8-flash-high", "gemini-3.8-flash"],
+    ["gemini-3.8-flash-low", "gemini-3.8-flash"],
+    ["gemini-3.8-flash-minimal", "gemini-3.8-flash"],
+    ["google/gemini-4-hydrogen-xhigh", "gemini-4-hydrogen"],
+    ["gemini-4-hydrogen-xhigh:latest", "gemini-4-hydrogen"],
+  ])("prices Google effort variant %s as %s with non-zero cost", (rawModel, expectedModelId) => {
+    const match = resolveOfficialPricingMatch(catalog, rawModel);
+    expect(match?.modelId).toBe(expectedModelId);
+    const estimate = estimateCostUsd(
+      {
+        inputTokens: 100_000,
+        outputTokens: 10_000,
+        reasoningTokens: 0,
+        cachedTokens: 50_000,
+      },
+      match?.cost,
+    );
+    expect(estimate?.totalUsd).toBeGreaterThan(0);
+  });
+
+  it.each([
+    "claude-opus-4.6-high",
+    "claude-opus-4-6-xhigh",
+    "claude-opus-4.6-max",
+    "claude-opus-4.6-thinking-high",
+    "claude-opus-4.6-high-thinking",
+  ])("prices Claude effort variant %s as claude-opus-4-6", (rawModel) => {
+    expect(resolveOfficialPricingMatch(catalog, rawModel)?.modelId).toBe(
+      "claude-opus-4-6",
+    );
+  });
+
+  it.each([
+    ["gpt-5.4-high", "gpt-5.4"],
+    ["gpt-5.4-xhigh", "gpt-5.4"],
+    ["o3-high", "o3"],
+    ["grok-4.20-multi-agent-xhigh", "grok-4.20-multi-agent"],
+  ])("prices OpenAI and xAI effort variant %s as %s", (rawModel, expectedModelId) => {
+    expect(resolveOfficialPricingMatch(catalog, rawModel)?.modelId).toBe(
+      expectedModelId,
+    );
+  });
+
+  it("prefers an exact suffixed catalog entry over the stripped base model", () => {
+    const match = resolveOfficialPricingMatch(catalog, "gemini-4-custom-high");
+    expect(match?.modelId).toBe("gemini-4-custom-high");
+    expect(match?.cost?.input).toBe(9);
+  });
+
+  it("does not strip non-effort providers or reduce names to bare family prefixes", () => {
+    expect(buildModelLookupCandidates("mistral-medium")).toEqual([
+      "mistral-medium",
+    ]);
+    expect(buildModelLookupCandidates("qwen4-max")).toEqual(["qwen4-max"]);
+    expect(buildModelLookupCandidates("kimi-k2.5-thinking")).toEqual([
+      "kimi-k2.5-thinking",
+    ]);
+    expect(buildModelLookupCandidates("gemini-high")).toEqual(["gemini-high"]);
+    expect(buildModelLookupCandidates("claude-high")).toEqual(["claude-high"]);
   });
 });

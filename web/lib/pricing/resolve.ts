@@ -10,6 +10,17 @@ const MODEL_PATH_SEPARATOR = "/";
 const MODEL_VARIANT_SEPARATOR = ":";
 const CLAUDE_MODEL_PREFIX = "claude-";
 const CLAUDE_THINKING_SUFFIX = "-thinking";
+const CLAUDE_EFFORT_SUFFIX_PATTERN = /-(?:minimal|low|medium|high|xhigh|max)$/;
+const EFFORT_SUFFIX_PATTERN = /-(?:minimal|low|medium|high|xhigh)$/;
+const EFFORT_SUFFIX_MODEL_PREFIXES = [
+  "gemini-",
+  "gpt-",
+  "o1-",
+  "o3-",
+  "o4-",
+  "grok-",
+];
+const BARE_BASE_ALLOWED_PREFIXES = new Set(["o1-", "o3-", "o4-"]);
 const VERSION_DOT_PATTERN = /(\d)\.(?=\d)/g;
 
 export type PricingModelMatch = {
@@ -70,6 +81,9 @@ export function buildModelLookupCandidates(rawModel: string) {
     for (const alias of buildClaudeAliases(candidate)) {
       seen.add(alias);
     }
+    for (const alias of buildEffortAliases(candidate)) {
+      seen.add(alias);
+    }
   }
 
   return Array.from(seen);
@@ -77,10 +91,10 @@ export function buildModelLookupCandidates(rawModel: string) {
 
 /**
  * Official Claude ids spell versions with dashes, but routers such as
- * OpenRouter report `claude-opus-4.6`, and some proxies append `-thinking` to
- * the same model at the same price. The aliases come after the exact names so
- * a real catalog id always wins. Other providers are left alone: their ids use
- * dots themselves, and their thinking variants can be priced separately.
+ * OpenRouter report `claude-opus-4.6`, and some proxies or CLIs append
+ * `-thinking` or an effort tier (e.g. `-high`, `-xhigh`) to the same model at
+ * the same price. The aliases come after the exact names so a real catalog id
+ * always wins.
  */
 function buildClaudeAliases(candidate: string) {
   if (!candidate.startsWith(CLAUDE_MODEL_PREFIX)) {
@@ -88,11 +102,43 @@ function buildClaudeAliases(candidate: string) {
   }
 
   const dashed = candidate.replace(VERSION_DOT_PATTERN, "$1-");
-  const base = dashed.endsWith(CLAUDE_THINKING_SUFFIX)
-    ? dashed.slice(0, -CLAUDE_THINKING_SUFFIX.length)
-    : dashed;
+  const withoutEffort = dashed.replace(CLAUDE_EFFORT_SUFFIX_PATTERN, "");
+  const withoutThinking = withoutEffort.endsWith(CLAUDE_THINKING_SUFFIX)
+    ? withoutEffort.slice(0, -CLAUDE_THINKING_SUFFIX.length)
+    : withoutEffort;
+  const base = withoutThinking.replace(CLAUDE_EFFORT_SUFFIX_PATTERN, "");
 
-  return [dashed, base];
+  return [dashed, withoutEffort, withoutThinking, base].filter(
+    (alias) => alias.length > CLAUDE_MODEL_PREFIX.length,
+  );
+}
+
+/**
+ * Strip a single trailing reasoning/thinking effort suffix for model families
+ * whose official catalog ids do not encode effort tiers. Exact catalog ids are
+ * tried first, and stripping down to a bare family prefix is rejected unless
+ * the family id itself is the prefix stem (e.g. `o3-high` -> `o3`).
+ */
+function buildEffortAliases(candidate: string) {
+  const prefix = EFFORT_SUFFIX_MODEL_PREFIXES.find((item) =>
+    candidate.startsWith(item),
+  );
+  if (!prefix) {
+    return [];
+  }
+
+  const base = candidate.replace(EFFORT_SUFFIX_PATTERN, "");
+  if (base === candidate) {
+    return [];
+  }
+
+  const allowsBareStem =
+    BARE_BASE_ALLOWED_PREFIXES.has(prefix) && base === prefix.slice(0, -1);
+  if (base.length <= prefix.length && !allowsBareStem) {
+    return [];
+  }
+
+  return [base];
 }
 
 export function resolveOfficialPricingProviderId(rawModel: string) {
