@@ -10,7 +10,6 @@ import type {
 } from "../../domain/types";
 import {
   findJsonlFiles,
-  parseJsonl,
   readFileSafe,
   trimTrailingSeparators,
 } from "../../infrastructure/fs/utils";
@@ -80,14 +79,15 @@ export function findDirectJsonlFiles(directory: string): string[] {
   try {
     return readdirSync(directory, { withFileTypes: true })
       .filter((entry) => !entry.isDirectory() && entry.name.endsWith(".jsonl"))
-      .map((entry) => join(directory, entry.name));
+      .map((entry) => join(directory, entry.name))
+      .sort();
   } catch {
     return [];
   }
 }
 
 function findSourceFiles(source: PiSessionSource): string[] {
-  return (source.findFiles ?? findJsonlFiles)(source.directory);
+  return (source.findFiles ?? findJsonlFiles)(source.directory).sort();
 }
 
 export function findPiSessionFiles(sources: PiSessionSource[]): string[] {
@@ -163,6 +163,28 @@ function usageIdentity(row: PiEvent, kind: string, usage: PiUsage) {
   };
 }
 
+function parsePiJsonl(content: string): { rows: PiEvent[]; partial: boolean } {
+  const rows: PiEvent[] = [];
+  let partial = false;
+  for (const line of content.replace(/^\uFEFF/, "").split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      partial = true;
+      continue;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      partial = true;
+      continue;
+    }
+    rows.push(parsed as PiEvent);
+  }
+  return { rows, partial };
+}
+
 export function parsePiSessions(
   toolId: string,
   sources: PiSessionSource[],
@@ -179,12 +201,19 @@ export function parsePiSessions(
   const seenRequests = new Set<string>();
   const seenSemantics = new Set<string>();
   const legacySemantics = new Set<string>();
+  let partial = false;
 
   for (const { filePath, source } of discovered) {
     const content = readFileSafe(filePath);
+    if (content === null) {
+      if (existsSync(filePath)) partial = true;
+      continue;
+    }
     if (!content) continue;
 
-    const rows = parseJsonl<PiEvent>(content);
+    const parsed = parsePiJsonl(content);
+    partial ||= parsed.partial;
+    const rows = parsed.rows;
     if (rows.length === 0) continue;
 
     let sessionId = filePath;
@@ -337,6 +366,7 @@ export function parsePiSessions(
   return {
     buckets: aggregateToBuckets(entries),
     sessions: extractSessions(sessionEvents, entries),
+    ...(partial ? { partial: true } : {}),
   };
 }
 

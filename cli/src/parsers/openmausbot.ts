@@ -8,6 +8,7 @@ import type {
   SessionEvent,
   TokenUsageEntry,
 } from "../domain/types";
+import { trimTrailingSeparators } from "../infrastructure/fs/utils";
 import {
   readSqliteRowsReadonly,
   type SqliteQueryRows,
@@ -57,10 +58,19 @@ export interface OpenMausBotParserOptions {
   queryRows?: SqliteQueryRows;
 }
 
+function expandHome(value: string, home = homedir()): string {
+  if (value === "~") return home;
+  if (value.startsWith("~/") || value.startsWith("~\\")) {
+    return join(home, value.slice(2));
+  }
+  return value;
+}
+
 export function getOpenMausBotDataDir(
   env: NodeJS.ProcessEnv = process.env,
 ): string {
-  return env.OMB_DATA_DIR?.trim() || join(homedir(), ".openmausbot");
+  const configured = env.OMB_DATA_DIR?.trim();
+  return configured ? expandHome(configured) : join(homedir(), ".openmausbot");
 }
 
 function isRecord(value: unknown): value is Row {
@@ -80,14 +90,20 @@ function tokenCount(value: unknown): number {
 
 function toTimestamp(value: unknown): Date | null {
   if (typeof value !== "number" && typeof value !== "string") return null;
-  if (typeof value === "string" && !value.trim()) return null;
   let date: Date;
-  if (typeof value === "number" || /^\d+(?:\.\d+)?$/.test(value)) {
-    const numeric = Number(value);
-    if (!Number.isFinite(numeric)) return null;
-    date = new Date(numeric < 1e12 ? numeric * 1000 : numeric);
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) return null;
+    date = new Date(value < 1e12 ? value * 1000 : value);
   } else {
-    date = new Date(value);
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const numeric = Number(trimmed);
+      if (!Number.isFinite(numeric)) return null;
+      date = new Date(numeric < 1e12 ? numeric * 1000 : numeric);
+    } else {
+      date = new Date(trimmed);
+    }
   }
   return Number.isNaN(date.getTime()) ? null : date;
 }
@@ -96,11 +112,8 @@ function projectName(value: unknown): string {
   const path = text(value);
   if (!path) return "unknown";
   return (
-    path
-      .replace(/[\\/]+$/, "")
-      .split(/[\\/]/)
-      .filter(Boolean)
-      .at(-1) || "unknown"
+    trimTrailingSeparators(path, "/\\").split(/[\\/]/).filter(Boolean).at(-1) ||
+    "unknown"
   );
 }
 

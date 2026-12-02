@@ -14,6 +14,7 @@ import type {
   SessionEvent,
   TokenUsageEntry,
 } from "../domain/types";
+import { trimTrailingSeparators } from "../infrastructure/fs/utils";
 import {
   readSqliteRowsReadonly,
   type SqliteQueryRows,
@@ -47,11 +48,16 @@ interface DevinNodeRow {
   created_at?: unknown;
 }
 
+interface DevinMessageEntry {
+  message: DevinMessage;
+  createdAt?: unknown;
+}
+
 interface DevinSource {
   id: string;
   project: string;
   updatedAt: number;
-  messages: DevinMessage[];
+  messages: DevinMessageEntry[];
   filePath?: string;
 }
 
@@ -60,22 +66,32 @@ export interface DevinParserOptions {
   queryRows?: SqliteQueryRows;
 }
 
+function expandHome(value: string, home = homedir()): string {
+  if (value === "~") return home;
+  if (value.startsWith("~/") || value.startsWith("~\\")) {
+    return join(home, value.slice(2));
+  }
+  return value;
+}
+
 export function getDevinSessionsDir(
   env: NodeJS.ProcessEnv = process.env,
 ): string {
   const override = env.DEVIN_SESSIONS_DIR?.trim();
-  if (override) return join(override, "cli");
+  if (override) return join(expandHome(override), "cli");
 
   if (process.platform === "win32") {
-    return env.APPDATA
-      ? join(env.APPDATA, "devin", "cli")
+    const appData = env.APPDATA?.trim();
+    return appData
+      ? join(appData, "devin", "cli")
       : join(homedir(), "AppData", "Roaming", "devin", "cli");
   }
   if (process.platform === "darwin") {
     return join(homedir(), "Library", "Application Support", "devin", "cli");
   }
-  return env.XDG_DATA_HOME
-    ? join(env.XDG_DATA_HOME, "devin", "cli")
+  const dataHome = env.XDG_DATA_HOME?.trim();
+  return dataHome
+    ? join(dataHome, "devin", "cli")
     : join(homedir(), ".local", "share", "devin", "cli");
 }
 
@@ -96,16 +112,22 @@ function tokenCount(value: unknown): number {
 
 function toTimestamp(value: unknown): Date | null {
   if (typeof value !== "number" && typeof value !== "string") return null;
-  if (typeof value === "string" && !value.trim()) return null;
   let date: Date;
-  if (typeof value === "number" || /^\d+(?:\.\d+)?$/.test(value)) {
-    const numeric = Number(value);
-    if (!Number.isFinite(numeric)) return null;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) return null;
     // Devin's SQLite activity columns are Unix seconds; message metadata is
     // RFC 3339. Accept milliseconds too for older exported databases.
-    date = new Date(numeric < 1e12 ? numeric * 1000 : numeric);
+    date = new Date(value < 1e12 ? value * 1000 : value);
   } else {
-    date = new Date(value);
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const numeric = Number(trimmed);
+      if (!Number.isFinite(numeric)) return null;
+      date = new Date(numeric < 1e12 ? numeric * 1000 : numeric);
+    } else {
+      date = new Date(trimmed);
+    }
   }
   return Number.isNaN(date.getTime()) ? null : date;
 }
@@ -114,11 +136,8 @@ function projectName(value: unknown): string {
   const path = text(value);
   if (!path) return "unknown";
   return (
-    path
-      .replace(/[\\/]+$/, "")
-      .split(/[\\/]/)
-      .filter(Boolean)
-      .at(-1) || "unknown"
+    trimTrailingSeparators(path, "/\\").split(/[\\/]/).filter(Boolean).at(-1) ||
+    "unknown"
   );
 }
 
@@ -206,12 +225,12 @@ export class DevinParser implements IParser {
       partial ||= loaded.partial;
       const seenEvents = new Set<string>();
 
-      for (const message of loaded.messages) {
+      for (const { message, createdAt } of loaded.messages) {
         const role = message.role;
         if (role !== "user" && role !== "assistant") continue;
         const timestamp = messageTimestamp(
           message,
-          source.filePath ? undefined : source.updatedAt,
+          createdAt ?? (source.filePath ? undefined : source.updatedAt),
         );
         if (!timestamp) continue;
 
@@ -325,7 +344,7 @@ export class DevinParser implements IParser {
           partial = true;
           continue;
         }
-        source.messages.push(message);
+        source.messages.push({ message, createdAt: row.created_at });
         const timestamp = messageTimestamp(message, row.created_at);
         if (timestamp) {
           source.updatedAt = Math.max(source.updatedAt, timestamp.getTime());
@@ -374,10 +393,26 @@ export class DevinParser implements IParser {
       try {
         const stat = statSync(filePath);
         if (!stat.isFile()) continue;
+        let updatedAt = stat.mtimeMs;
+        let project = "unknown";
+        try {
+          const meta: unknown = JSON.parse(
+            readFileSync(join(dirname(filePath), "meta.json"), "utf8"),
+          );
+          if (isRecord(meta)) {
+            project = projectName(meta.working_directory);
+            const metaAt =
+              toTimestamp(meta.last_activity_at) ??
+              toTimestamp(meta.updated_at);
+            if (metaAt) updatedAt = metaAt.getTime();
+          }
+        } catch {
+          // meta.json is optional; fall back to log.jsonl's mtime.
+        }
         sources.push({
           id: entry.name,
-          project: "unknown",
-          updatedAt: stat.mtimeMs,
+          project,
+          updatedAt,
           messages: [],
           filePath,
         });
@@ -394,7 +429,7 @@ export class DevinParser implements IParser {
   }
 
   private readFileSource(source: DevinSource): {
-    messages: DevinMessage[];
+    messages: DevinMessageEntry[];
     incomplete: boolean;
     partial: boolean;
   } {
@@ -412,7 +447,7 @@ export class DevinParser implements IParser {
       return { messages: [], incomplete: true, partial: false };
     }
 
-    const messages: DevinMessage[] = [];
+    const messages: DevinMessageEntry[] = [];
     let partial = false;
     for (const line of content.split("\n")) {
       if (!line.trim()) continue;
@@ -422,20 +457,23 @@ export class DevinParser implements IParser {
         const node = parsed.node;
         if (!isRecord(node)) continue;
         const message = parseMessage(node.message);
-        if (message) messages.push(message);
+        if (message) messages.push({ message, createdAt: node.created_at });
       } catch {
         partial = true;
       }
     }
 
-    try {
-      const meta: unknown = JSON.parse(
-        readFileSync(join(dirname(filePath), "meta.json"), "utf8"),
-      );
-      if (isRecord(meta)) source.project = projectName(meta.working_directory);
-    } catch {
-      // meta.json only supplies project metadata; its absence must not hide
-      // otherwise valid token usage from log.jsonl.
+    if (source.project === "unknown") {
+      try {
+        const meta: unknown = JSON.parse(
+          readFileSync(join(dirname(filePath), "meta.json"), "utf8"),
+        );
+        if (isRecord(meta))
+          source.project = projectName(meta.working_directory);
+      } catch {
+        // meta.json only supplies project metadata; its absence must not hide
+        // otherwise valid token usage from log.jsonl.
+      }
     }
     return { messages, incomplete: false, partial };
   }

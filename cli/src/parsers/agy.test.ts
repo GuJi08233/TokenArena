@@ -309,4 +309,101 @@ describe("AgyParser", () => {
       "gemini-4-argon-high",
     );
   });
+
+  it("skips Desktop brain transcripts already owned by antigravity conversation DBs while keeping CLI transcripts", async () => {
+    const home = makeTempDir();
+    const desktopBrain = join(home, ".gemini", "antigravity", "brain");
+    const desktopConversations = join(
+      home,
+      ".gemini",
+      "antigravity",
+      "conversations",
+    );
+    const cliBrain = join(home, ".gemini", "antigravity-cli", "brain");
+    const cliConversations = join(
+      home,
+      ".gemini",
+      "antigravity-cli",
+      "conversations",
+    );
+
+    mkdirSync(desktopConversations, { recursive: true });
+    writeFileSync(join(desktopConversations, "owned-by-desktop.db"), "");
+    writeTranscript(desktopBrain, "owned-by-desktop", [
+      response({ input: 500, output: 50 }),
+    ]);
+
+    // When only Desktop-owned conversations exist, agy reports not installed.
+    const desktopOnlyParser = new AgyParser({ homeDir: home, env: {} });
+    expect(desktopOnlyParser.listSourceFiles()).toEqual([]);
+    expect(desktopOnlyParser.isInstalled()).toBe(false);
+    expect(await desktopOnlyParser.parse()).toEqual({
+      buckets: [],
+      sessions: [],
+    });
+
+    // An orphaned Desktop transcript without a DB and a CLI transcript with its
+    // own CLI DB are both kept.
+    const orphanTranscript = writeTranscript(desktopBrain, "orphan-desktop", [
+      response({ input: 10, output: 2 }),
+    ]);
+    mkdirSync(cliConversations, { recursive: true });
+    writeFileSync(join(cliConversations, "cli-session.db"), "");
+    const cliTranscript = writeTranscript(cliBrain, "cli-session", [
+      response({ input: 20, output: 4 }),
+    ]);
+
+    const parser = new AgyParser({ homeDir: home, env: {} });
+    expect(parser.isInstalled()).toBe(true);
+    expect(parser.listSourceFiles().sort()).toEqual(
+      [orphanTranscript, cliTranscript].sort(),
+    );
+    const result = await parser.parse();
+    expect(result.buckets[0]).toMatchObject({
+      inputTokens: 30,
+      outputTokens: 6,
+    });
+  });
+
+  it("handles combined USER_REQUEST + USER_SETTINGS_CHANGE turns without dropping user prompts or spoofing models", async () => {
+    const brain = join(makeTempDir(), "brain");
+    writeTranscript(brain, "session-1", [
+      {
+        ...userInput(
+          0,
+          "<USER_REQUEST>\nhello\n</USER_REQUEST>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini 4 Neon (XHigh). No need to comment.\n</USER_SETTINGS_CHANGE>",
+        ),
+        cwd: "C:\\work\\MyProject\\",
+      },
+      response({ stepIndex: 1, input: 40, output: 10 }),
+      userInput(
+        2,
+        "<USER_REQUEST>\nPlease fix Model Selection from Foo to Bar in parser\n</USER_REQUEST>",
+        "2026-10-13T19:53:00Z",
+      ),
+      response({
+        stepIndex: 3,
+        createdAt: "2026-10-13T19:53:01Z",
+        input: 20,
+        output: 5,
+      }),
+    ]);
+
+    const result = await new AgyParser({ brainRoots: [brain] }).parse();
+
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]).toMatchObject({
+      model: "gemini-4-neon-xhigh",
+      project: "MyProject",
+      inputTokens: 60,
+      outputTokens: 15,
+    });
+    expect(result.sessions[0]).toMatchObject({
+      userMessageCount: 2,
+      messageCount: 4,
+    });
+    expect(
+      modelFromSettingsChange("Model Selection from Foo to Bar"),
+    ).toBeNull();
+  });
 });

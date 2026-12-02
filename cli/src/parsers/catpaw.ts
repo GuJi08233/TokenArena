@@ -8,6 +8,7 @@ import type {
   SessionEvent,
   TokenUsageEntry,
 } from "../domain/types";
+import { trimTrailingSeparators } from "../infrastructure/fs/utils";
 import {
   readSqliteRowsReadonly,
   type SqliteQueryRows,
@@ -59,6 +60,13 @@ function text(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
 }
 
+function idText(value: unknown): string {
+  if (typeof value === "number" && Number.isSafeInteger(value)) {
+    return String(value);
+  }
+  return text(value);
+}
+
 function tokenCount(value: unknown): number {
   if (typeof value !== "number" && typeof value !== "string") return 0;
   if (typeof value === "string" && !value.trim()) return 0;
@@ -68,14 +76,20 @@ function tokenCount(value: unknown): number {
 
 function toTimestamp(value: unknown): Date | null {
   if (typeof value !== "number" && typeof value !== "string") return null;
-  if (typeof value === "string" && !value.trim()) return null;
   let date: Date;
-  if (typeof value === "number" || /^\d+(?:\.\d+)?$/.test(value)) {
-    const numeric = Number(value);
-    if (!Number.isFinite(numeric)) return null;
-    date = new Date(numeric < 1e12 ? numeric * 1000 : numeric);
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) return null;
+    date = new Date(value < 1e12 ? value * 1000 : value);
   } else {
-    date = new Date(value);
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const numeric = Number(trimmed);
+      if (!Number.isFinite(numeric)) return null;
+      date = new Date(numeric < 1e12 ? numeric * 1000 : numeric);
+    } else {
+      date = new Date(trimmed);
+    }
   }
   return Number.isNaN(date.getTime()) ? null : date;
 }
@@ -88,11 +102,8 @@ function projectName(value: unknown): string {
     if (separator > 0) path = path.slice(0, separator);
   }
   return (
-    path
-      .replace(/[\\/]+$/, "")
-      .split(/[\\/]/)
-      .filter(Boolean)
-      .at(-1) || "unknown"
+    trimTrailingSeparators(path, "/\\").split(/[\\/]/).filter(Boolean).at(-1) ||
+    "unknown"
   );
 }
 
@@ -116,19 +127,26 @@ function parseUsage(value: unknown): CatPawUsage | null {
 
   // A standalone cache_read_tokens/cacheReadTokens is additional to prompt
   // tokens (Anthropic). OpenAI's prompt_tokens_details.cached_tokens is already
-  // included in prompt_tokens and must be removed from fresh input.
+  // included in prompt_tokens and must be removed from fresh input. If a
+  // wrapper emits a zero placeholder cache_read_tokens alongside a positive
+  // OpenAI prompt_tokens_details.cached_tokens, prefer the populated detail.
+  const explicitCacheRead =
+    value.cache_read_tokens !== undefined && value.cache_read_tokens !== null
+      ? tokenCount(value.cache_read_tokens)
+      : value.cacheReadTokens !== undefined && value.cacheReadTokens !== null
+        ? tokenCount(value.cacheReadTokens)
+        : null;
+  const detailedCacheRead = isRecord(value.prompt_tokens_details)
+    ? tokenCount(value.prompt_tokens_details.cached_tokens)
+    : null;
+
   if (
-    value.cache_read_tokens !== undefined &&
-    value.cache_read_tokens !== null
+    explicitCacheRead !== null &&
+    (explicitCacheRead > 0 || !detailedCacheRead)
   ) {
-    cachedTokens = tokenCount(value.cache_read_tokens);
-  } else if (
-    value.cacheReadTokens !== undefined &&
-    value.cacheReadTokens !== null
-  ) {
-    cachedTokens = tokenCount(value.cacheReadTokens);
-  } else if (isRecord(value.prompt_tokens_details)) {
-    cachedTokens = tokenCount(value.prompt_tokens_details.cached_tokens);
+    cachedTokens = explicitCacheRead;
+  } else if (detailedCacheRead !== null) {
+    cachedTokens = detailedCacheRead;
     inputTokens = Math.max(0, prompt - cachedTokens);
   }
 
@@ -328,12 +346,13 @@ export class CatPawParser implements IParser {
       if (!usage || usageTotal(usage) === 0) continue;
       const responseId = text(content.responseId);
       const messageId =
-        text(row.message_id) || text(row.id) || String(index + 1);
+        idText(row.message_id) || idText(row.id) || String(index + 1);
       const key = responseId
         ? `response:${responseId}`
         : `message:${conversationId}:${messageId}`;
-      const model =
-        text(content.actualUseModelName) || pickedModels.get(root) || "unknown";
+      const explicitModel = text(content.actualUseModelName);
+      const pickedModel = pickedModels.get(root) || "";
+      const model = explicitModel || pickedModel || "unknown";
       const entry: TokenUsageEntry = {
         sessionId: root,
         source: TOOL_ID,
@@ -348,7 +367,17 @@ export class CatPawParser implements IParser {
       if (!previous) {
         responses.set(key, { entry, total: usageTotal(usage) });
       } else if (usageTotal(usage) > previous.total) {
-        responses.set(key, { entry, total: usageTotal(usage) });
+        const preservedModel =
+          explicitModel ||
+          (previous.entry.model !== "unknown"
+            ? previous.entry.model
+            : pickedModel || "unknown");
+        responses.set(key, {
+          entry: { ...entry, model: preservedModel },
+          total: usageTotal(usage),
+        });
+      } else if (explicitModel) {
+        previous.entry.model = explicitModel;
       } else if (previous.entry.model === "unknown" && model !== "unknown") {
         previous.entry.model = model;
       }

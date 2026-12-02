@@ -83,10 +83,12 @@ function cacheCreationCount(usage: JsonRecord): number {
 }
 
 /** The session id is the main transcript's file name, including subagents. */
-function sessionIdFromPath(filePath: string): string {
-  const parts = filePath.split(/[\\/]+/);
+function sessionIdFromPath(filePath: string, projectsDir: string): string {
+  const rel = relative(projectsDir, filePath);
+  const parts = rel.split(/[\\/]+/);
   const subagentsIndex = parts.lastIndexOf("subagents");
-  if (subagentsIndex > 0) return parts[subagentsIndex - 1] ?? "unknown";
+  // Layout: <project>/<sessionId>/subagents/<agent>.jsonl
+  if (subagentsIndex >= 2) return parts[subagentsIndex - 1] ?? "unknown";
   return basename(filePath, ".jsonl");
 }
 
@@ -165,11 +167,14 @@ export class QoderCnParser implements IParser {
         continue;
       }
 
-      const sessionId = sessionIdFromPath(filePath);
+      const sessionId = sessionIdFromPath(filePath, this.projectsDir);
       const project = extractProjectFromPath(filePath, this.projectsDir);
       const fileIdentity = relative(this.projectsDir, filePath);
 
-      for (const [lineIndex, line] of content.split("\n").entries()) {
+      for (const [lineIndex, line] of content
+        .replace(/^\uFEFF/, "")
+        .split("\n")
+        .entries()) {
         if (!line.trim()) continue;
         let record: JsonRecord;
         try {
@@ -190,9 +195,12 @@ export class QoderCnParser implements IParser {
         const messageId = getString(message?.id);
         const requestId =
           getString(record.requestId) ?? getString(record.request_id) ?? "";
-        const anonymousId = createHash("sha256")
-          .update(JSON.stringify([fileIdentity, lineIndex, line]))
-          .digest("hex");
+        const anonymousId =
+          uuid || messageId
+            ? ""
+            : createHash("sha256")
+                .update(JSON.stringify([fileIdentity, lineIndex, line]))
+                .digest("hex");
         const eventKey = uuid
           ? JSON.stringify(["uuid", uuid])
           : messageId

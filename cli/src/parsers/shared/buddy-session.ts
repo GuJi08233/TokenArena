@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, relative } from "node:path";
 import { aggregateToBuckets } from "../../domain/aggregator";
@@ -20,6 +20,8 @@ export interface BuddySessionParserOptions {
   name: string;
   projectsDir: string;
   mode: BuddySessionMode;
+  /** Skip scanning when `projectsDir` resolves to any of these directories. */
+  excludedProjectsDirs?: () => string[];
 }
 
 export interface BuddySessionFile {
@@ -77,17 +79,21 @@ function detailCount(value: unknown, key: string): number {
 }
 
 function parseTimestamp(value: unknown): Date | null {
-  let candidate = value;
-  if (typeof candidate === "string") {
-    const trimmed = candidate.trim();
+  if (typeof value === "string") {
+    const trimmed = value.trim();
     if (!trimmed) return null;
     const numeric = Number(trimmed);
-    candidate = Number.isFinite(numeric) ? numeric : trimmed;
+    if (Number.isFinite(numeric)) {
+      const timestamp = new Date(
+        Math.abs(numeric) < 1e12 ? numeric * 1000 : numeric,
+      );
+      return Number.isNaN(timestamp.getTime()) ? null : timestamp;
+    }
+    const timestamp = new Date(trimmed);
+    return Number.isNaN(timestamp.getTime()) ? null : timestamp;
   }
-  if (typeof candidate !== "number" || !Number.isFinite(candidate)) return null;
-  const timestamp = new Date(
-    Math.abs(candidate) < 1e12 ? candidate * 1000 : candidate,
-  );
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  const timestamp = new Date(Math.abs(value) < 1e12 ? value * 1000 : value);
   return Number.isNaN(timestamp.getTime()) ? null : timestamp;
 }
 
@@ -140,6 +146,7 @@ export function parseBuddyUsage(
   }
 
   const raw = asRecord(providerData.rawUsage);
+  const usage = asRecord(providerData.usage);
   if (raw) {
     const prompt = tokenCount(raw.prompt_tokens);
     const completion = tokenCount(raw.completion_tokens);
@@ -160,24 +167,25 @@ export function parseBuddyUsage(
         tokenCount(asRecord(raw.completion_tokens_details)?.reasoning_tokens),
       ),
     );
-
-    return {
+    const counts: BuddyTokenCounts = {
       inputTokens: Math.max(0, prompt - cacheRead - cacheWrite),
       outputTokens: completion - reasoning,
       reasoningTokens: reasoning,
       cachedTokens: cacheRead,
       cacheCreationTokens: cacheWrite,
     };
+    if (hasTokens(counts) || !usage) {
+      return counts;
+    }
   }
 
-  const usage = asRecord(providerData.usage);
   if (!usage) return null;
 
   const input = firstTokenCount(usage.inputTokens, usage.input_tokens);
   const completion = firstTokenCount(usage.outputTokens, usage.output_tokens);
   const cacheRead = Math.max(
-    detailCount(usage.inputTokensDetails, "cached_tokens") +
-      detailCount(usage.input_tokens_details, "cached_tokens"),
+    detailCount(usage.inputTokensDetails, "cached_tokens"),
+    detailCount(usage.input_tokens_details, "cached_tokens"),
     tokenCount(usage.cacheReadTokens),
     tokenCount(usage.cache_read_input_tokens),
     tokenCount(usage.cachedTokens),
@@ -190,8 +198,8 @@ export function parseBuddyUsage(
   const reasoning = Math.min(
     completion,
     Math.max(
-      detailCount(usage.outputTokensDetails, "reasoning_tokens") +
-        detailCount(usage.output_tokens_details, "reasoning_tokens"),
+      detailCount(usage.outputTokensDetails, "reasoning_tokens"),
+      detailCount(usage.output_tokens_details, "reasoning_tokens"),
       tokenCount(usage.reasoningTokens),
     ),
   );
@@ -213,8 +221,9 @@ export function findBuddySessionFiles(projectsDir: string): BuddySessionFile[] {
       const parts = relative(projectsDir, filePath).split(/[\\/]/);
       if (parts.some((part) => NON_TRANSCRIPT_DIRS.has(part))) return [];
       const subagentsIndex = parts.lastIndexOf("subagents");
+      // Layout: <project>/<sessionId>/subagents/<agent>.jsonl
       const parentSessionId =
-        subagentsIndex > 0 ? parts[subagentsIndex - 1] : undefined;
+        subagentsIndex >= 2 ? parts[subagentsIndex - 1] : undefined;
       return [{ filePath, ...(parentSessionId ? { parentSessionId } : {}) }];
     });
 }
@@ -310,14 +319,28 @@ function hasTokens(usage: BuddyTokenCounts): boolean {
   );
 }
 
+function sameExistingDirectory(left: string, right: string): boolean {
+  try {
+    const leftReal = realpathSync(left);
+    const rightReal = realpathSync(right);
+    return process.platform === "win32"
+      ? leftReal.toLowerCase() === rightReal.toLowerCase()
+      : leftReal === rightReal;
+  } catch {
+    return false;
+  }
+}
+
 export class BuddySessionParser implements IParser {
   readonly tool: ToolDefinition;
   private readonly projectsDir: string;
   private readonly mode: BuddySessionMode;
+  private readonly excludedProjectsDirs?: () => string[];
 
   constructor(options: BuddySessionParserOptions) {
     this.projectsDir = options.projectsDir;
     this.mode = options.mode;
+    this.excludedProjectsDirs = options.excludedProjectsDirs;
     this.tool = {
       id: options.id,
       name: options.name,
@@ -325,7 +348,13 @@ export class BuddySessionParser implements IParser {
     };
   }
 
+  private isExcluded(): boolean {
+    const excluded = this.excludedProjectsDirs?.() ?? [];
+    return excluded.some((dir) => sameExistingDirectory(this.projectsDir, dir));
+  }
+
   async parse(): Promise<ParseResult> {
+    if (this.isExcluded()) return { buckets: [], sessions: [] };
     const entries: TokenUsageEntry[] = [];
     const sessionEvents: SessionEvent[] = [];
     const requestIndexes = new Map<string, number>();
@@ -399,7 +428,9 @@ export class BuddySessionParser implements IParser {
         }
 
         const nonzero = hasTokens(usage);
-        const requestSessionId = asText(record.sessionId) ?? sessionId;
+        const requestSessionId =
+          asText(record.sessionId) ??
+          (parentSessionId ? fileSessionId : sessionId);
         const keys = nonzero
           ? requestKeys(record, providerData ?? {}, requestSessionId, this.mode)
           : [];
@@ -407,38 +438,42 @@ export class BuddySessionParser implements IParser {
           .map((key) => requestIndexes.get(key))
           .find((index): index is number => index !== undefined);
         if (existingIndex !== undefined) {
-          if (this.mode === "workbuddy" && timestamp) {
-            const previous = entries[existingIndex];
-            const nextTotal =
-              usage.inputTokens +
-              usage.outputTokens +
-              usage.reasoningTokens +
-              usage.cachedTokens +
-              usage.cacheCreationTokens;
-            const previousTotal =
-              previous.inputTokens +
-              previous.outputTokens +
-              previous.reasoningTokens +
-              previous.cachedTokens +
-              (previous.cacheCreationTokens ?? 0);
-            if (
-              nextTotal > previousTotal ||
-              (nextTotal === previousTotal && timestamp > previous.timestamp)
-            ) {
-              entries[existingIndex] = {
-                sessionId,
-                source: this.tool.id,
-                model: currentModel,
-                project,
-                timestamp,
-                inputTokens: usage.inputTokens,
-                outputTokens: usage.outputTokens,
-                reasoningTokens: usage.reasoningTokens,
-                cachedTokens: usage.cachedTokens,
-                cacheCreationTokens: usage.cacheCreationTokens,
-              };
+          if (this.mode === "workbuddy") {
+            if (!timestamp) {
+              partial = true;
+            } else {
+              const previous = entries[existingIndex];
+              const nextTotal =
+                usage.inputTokens +
+                usage.outputTokens +
+                usage.reasoningTokens +
+                usage.cachedTokens +
+                usage.cacheCreationTokens;
+              const previousTotal =
+                previous.inputTokens +
+                previous.outputTokens +
+                previous.reasoningTokens +
+                previous.cachedTokens +
+                (previous.cacheCreationTokens ?? 0);
+              if (
+                nextTotal > previousTotal ||
+                (nextTotal === previousTotal && timestamp > previous.timestamp)
+              ) {
+                entries[existingIndex] = {
+                  sessionId: previous.sessionId,
+                  source: this.tool.id,
+                  model: currentModel,
+                  project: previous.project,
+                  timestamp,
+                  inputTokens: usage.inputTokens,
+                  outputTokens: usage.outputTokens,
+                  reasoningTokens: usage.reasoningTokens,
+                  cachedTokens: usage.cachedTokens,
+                  cacheCreationTokens: usage.cacheCreationTokens,
+                };
+              }
+              for (const key of keys) requestIndexes.set(key, existingIndex);
             }
-            for (const key of keys) requestIndexes.set(key, existingIndex);
           }
           continue;
         }
@@ -483,12 +518,13 @@ export class BuddySessionParser implements IParser {
   }
 
   listSourceFiles(): string[] {
+    if (this.isExcluded()) return [];
     return findBuddySessionFiles(this.projectsDir).map(
       ({ filePath }) => filePath,
     );
   }
 
   isInstalled(): boolean {
-    return existsSync(this.projectsDir);
+    return !this.isExcluded() && existsSync(this.projectsDir);
   }
 }

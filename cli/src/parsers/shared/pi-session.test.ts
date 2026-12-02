@@ -109,4 +109,23 @@ describe("PiSessionParser", () => {
       sessions: [],
     });
   });
+
+  it("marks malformed JSONL lines partial while retaining valid usage", async () => {
+    const root = makeTempDir("tokenarena-shared-pi-partial-");
+    const filePath = join(root, "s1.jsonl");
+    writeSession(filePath, "s1", 7);
+    writeFileSync(filePath, "\n{broken\n", { flag: "a" });
+
+    const parser = new PiSessionParser(
+      { id: "shared-pi", name: "Shared Pi", dataDir: root },
+      [{ directory: root, findFiles: findDirectJsonlFiles }],
+    );
+
+    const result = await parser.parse();
+    expect(result.partial).toBe(true);
+    expect(result.buckets[0]).toMatchObject({
+      inputTokens: 7,
+      totalTokens: 7,
+    });
+  });
 });

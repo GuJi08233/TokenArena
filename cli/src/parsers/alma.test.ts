@@ -317,4 +317,70 @@ describe("AlmaParser", () => {
     expect(result.partial).toBe(true);
     expect(result.buckets[0].totalTokens).toBe(7);
   });
+
+  it("does not double-count assistant messages from usage rows and supports integer SQLite IDs", async () => {
+    const { parser } = parserFor({
+      threads: [
+        {
+          id: 42,
+          workspace_id: 7,
+          metadata: "{}",
+          created_at: new Date(at).toISOString(),
+        },
+      ],
+      workspaces: [{ id: 7, path: "C:\\work\\IntProject\\" }],
+      messages: [
+        {
+          id: 1,
+          thread_id: 42,
+          message: JSON.stringify({ role: "user", parts: [] }),
+          timestamp: new Date(at).toISOString(),
+        },
+        {
+          id: 2,
+          thread_id: 42,
+          message: JSON.stringify({ role: "assistant", parts: [] }),
+          timestamp: new Date(at + 5000).toISOString(),
+        },
+        {
+          id: 3,
+          thread_id: 42,
+          message: null,
+          timestamp: new Date(at + 5000).toISOString(),
+        },
+      ],
+      usage: [
+        {
+          id: 100,
+          thread_id: 42,
+          model: "openai:gpt-5",
+          input_tokens: 100,
+          output_tokens: 20,
+          timestamp: new Date(at + 5000).toISOString(),
+        },
+        {
+          id: 100,
+          thread_id: 42,
+          model: "openai:gpt-5",
+          input_tokens: 100,
+          output_tokens: 20,
+          timestamp: new Date(at + 5000).toISOString(),
+        },
+      ],
+    });
+
+    const result = await parser.parse();
+    expect(result.partial).toBeUndefined();
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]).toMatchObject({
+      project: "IntProject",
+      inputTokens: 100,
+      outputTokens: 20,
+    });
+    expect(result.sessions[0]).toMatchObject({
+      userMessageCount: 1,
+      messageCount: 2,
+      totalTokens: 120,
+    });
+  });
 });

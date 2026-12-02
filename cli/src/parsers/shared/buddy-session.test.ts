@@ -388,4 +388,54 @@ describe("Buddy usage helpers", () => {
       "custom-other:model",
     );
   });
+
+  it("parses ISO timestamps, falls back past empty rawUsage, takes max across aliased detail keys, and ignores shallow subagents dirs", async () => {
+    expect(
+      parseBuddyUsage(
+        {
+          rawUsage: {},
+          usage: {
+            inputTokens: 500,
+            outputTokens: 50,
+            inputTokensDetails: [{ cached_tokens: 300 }],
+            input_tokens_details: [{ cached_tokens: 300 }],
+            outputTokensDetails: [{ reasoning_tokens: 10 }],
+            output_tokens_details: [{ reasoning_tokens: 10 }],
+          },
+        },
+        "workbuddy",
+      ),
+    ).toEqual({
+      inputTokens: 200,
+      outputTokens: 40,
+      reasoningTokens: 10,
+      cachedTokens: 300,
+      cacheCreationTokens: 0,
+    });
+
+    const projectsDir = makeTempDir();
+    const shallowDir = join(projectsDir, "work-project", "subagents");
+    mkdirSync(shallowDir, { recursive: true });
+    writeFileSync(
+      join(shallowDir, "s-iso.jsonl"),
+      `${JSON.stringify({
+        id: "a1",
+        timestamp: "2026-12-01T12:00:01.000Z",
+        type: "message",
+        role: "assistant",
+        cwd: "/work/project",
+        providerData: {
+          model: "glm-5",
+          rawUsage: { prompt_tokens: 50, completion_tokens: 10 },
+        },
+      })}\n`,
+    );
+
+    const result = await parser(projectsDir, "workbuddy").parse();
+    expect(result.partial).toBeUndefined();
+    expect(result.buckets[0].totalTokens).toBe(60);
+    expect(result.sessions[0].sessionHash).toBe(
+      createHash("sha256").update("s-iso").digest("hex").slice(0, 16),
+    );
+  });
 });

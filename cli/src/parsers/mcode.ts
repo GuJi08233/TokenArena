@@ -115,17 +115,26 @@ function decodeBase64(
     encoding === "base64url"
       ? value.replace(/\+/g, "-").replace(/\//g, "_")
       : value.replace(/-/g, "+").replace(/_/g, "/");
-  if (!normalized || !/^[A-Za-z0-9+/]+={0,2}$/.test(normalized)) return null;
+  const pattern =
+    encoding === "base64url"
+      ? /^[A-Za-z0-9_-]+={0,2}$/
+      : /^[A-Za-z0-9+/]+={0,2}$/;
+  if (!normalized || !pattern.test(normalized)) return null;
 
-  const unpadded = normalized.replace(/=+$/, "");
+  const unpadded = trimTrailingSeparators(normalized, "=");
   if (unpadded.length % 4 === 1) return null;
-  const padded = unpadded + "=".repeat((4 - (unpadded.length % 4)) % 4);
-  const bytes = Buffer.from(padded, encoding);
+  const input =
+    encoding === "base64url"
+      ? unpadded
+      : unpadded + "=".repeat((4 - (unpadded.length % 4)) % 4);
+  const bytes = Buffer.from(input, encoding);
   if (bytes.length === 0) return null;
 
   const decoded = bytes.toString("utf8");
   if (!Buffer.from(decoded, "utf8").equals(bytes)) return null;
-  if (bytes.toString(encoding).replace(/=+$/, "") !== unpadded) return null;
+  if (trimTrailingSeparators(bytes.toString(encoding), "=") !== unpadded) {
+    return null;
+  }
   return decoded;
 }
 

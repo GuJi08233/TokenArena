@@ -120,10 +120,10 @@ function parseUsage(value: unknown): ParsedUsage | null {
 
   const usage = value as Record<string, unknown>;
   const counts = [
-    tokenCount(usage.input === undefined ? 0 : usage.input),
-    tokenCount(usage.output === undefined ? 0 : usage.output),
-    tokenCount(usage.cacheRead === undefined ? 0 : usage.cacheRead),
-    tokenCount(usage.cacheWrite === undefined ? 0 : usage.cacheWrite),
+    tokenCount(usage.input == null ? 0 : usage.input),
+    tokenCount(usage.output == null ? 0 : usage.output),
+    tokenCount(usage.cacheRead == null ? 0 : usage.cacheRead),
+    tokenCount(usage.cacheWrite == null ? 0 : usage.cacheWrite),
   ];
   if (counts.some((count) => count === null)) return null;
 
@@ -236,7 +236,7 @@ export class StepCodeParser implements IParser {
   }
 
   async parse(): Promise<ParseResult> {
-    const sessionFiles = findJsonlFiles(this.sessionsDir);
+    const sessionFiles = findJsonlFiles(this.sessionsDir).sort();
     if (sessionFiles.length === 0) return { buckets: [], sessions: [] };
 
     const entries: TokenUsageEntry[] = [];
@@ -413,7 +413,7 @@ export class StepCodeParser implements IParser {
   }
 
   listSourceFiles(): string[] {
-    return findJsonlFiles(this.sessionsDir);
+    return findJsonlFiles(this.sessionsDir).sort();
   }
 
   isInstalled(): boolean {
