@@ -34,7 +34,6 @@ export const SUPPORTED_TOOLS = [
   { id: "gsd", name: "GSD-2" },
   { id: "atomcode", name: "AtomCode" },
   { id: "letcode", name: "LetCode" },
-  { id: "mirasim", name: "Mirasim" },
   { id: "snow", name: "Snow CLI" },
   { id: "snow-app", name: "Snow App" },
   { id: "muse", name: "Muse" },

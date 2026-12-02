@@ -187,7 +187,7 @@ export class CherryStudioParser implements IParser {
           0,
           toSafeCount(row.inputTokens) - cachedTokens - cacheCreationTokens,
         );
-      // Reasoning is reported as a subset of output, like parsers/mirasim.ts.
+      // Reasoning is reported as a subset of output.
       const reasoningTokens = toSafeCount(row.reasoningTokens);
       const outputTokens = Math.max(
         0,
