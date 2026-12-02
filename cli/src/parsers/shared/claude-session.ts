@@ -15,6 +15,7 @@ import {
   extractSessionId,
   findJsonlFiles,
   readFileSafe,
+  trimTrailingSeparators,
 } from "../../infrastructure/fs/utils";
 import type { IParser, ToolDefinition } from "../types";
 
@@ -87,7 +88,7 @@ export function getClaudeRoots(
   if (cfg) {
     let custom = cfg;
     if (custom.startsWith("~")) custom = join(home, custom.slice(1));
-    custom = custom.replace(/[/\\]+$/, "") || custom;
+    custom = trimTrailingSeparators(custom, "/\\") || custom;
     roots.push(custom);
   }
 

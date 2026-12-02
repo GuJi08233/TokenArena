@@ -355,6 +355,7 @@ describe("listSourceFiles covers everything parse reads", () => {
 
   it("claude-desktop", async () => {
     const desktopRoot = join(mocks.home, "Claude");
+    const claudeRoot = join(mocks.home, ".claude-desktop-code");
     writeJsonl(
       join(
         desktopRoot,
@@ -380,12 +381,25 @@ describe("listSourceFiles covers everything parse reads", () => {
         },
       ],
     );
+    writeJsonl(join(claudeRoot, "projects", "-home-user-code", "s2.jsonl"), [
+      {
+        type: "assistant",
+        uuid: "a2",
+        entrypoint: "claude-desktop",
+        timestamp: "2026-12-01T12:01:00.000Z",
+        message: {
+          id: "m2",
+          model: "claude-desktop-model",
+          usage: { input_tokens: 8, output_tokens: 4 },
+        },
+      },
+    ]);
 
     const { ClaudeDesktopParser } = await import("../parsers/claude-desktop");
     await expectParseCacheCoverage(
       new ClaudeDesktopParser({
         desktopRoots: [desktopRoot],
-        claudeRoots: [],
+        claudeRoots: [claudeRoot],
       }),
     );
   });

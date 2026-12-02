@@ -1,6 +1,14 @@
 import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  sep,
+  win32,
+} from "node:path";
 import { aggregateToBuckets } from "../domain/aggregator";
 import { extractSessions } from "../domain/session-extractor";
 import { hasInvalidTokenCounts } from "../domain/token-usage";
@@ -78,7 +86,7 @@ interface ParsedSession {
   project: string;
   meta: LiveAgentMeta;
   messages: ParsedMessage[];
-  modifiedAt: Date;
+  modifiedAt: Date | null;
 }
 
 interface ParsedSessionFile {
@@ -126,7 +134,7 @@ function configuredAbsolutePath(
   const raw = value?.trim();
   if (!raw) return null;
   const expanded = expandHome(raw, home);
-  return isAbsolute(expanded) ? expanded : null;
+  return isAbsolute(expanded) || win32.isAbsolute(expanded) ? expanded : null;
 }
 
 /**
@@ -342,7 +350,7 @@ function parseSessionFile(filePath: string): ParsedSessionFile | null {
   const taskId = getString(resolvedMeta.task_id);
   const parentId =
     taskId && forkedFrom && forkedFrom !== sessionId ? forkedFrom : null;
-  let modifiedAt = new Date(0);
+  let modifiedAt: Date | null = null;
   try {
     modifiedAt = statSync(filePath).mtime;
   } catch {
@@ -356,9 +364,10 @@ function parseSessionFile(filePath: string): ParsedSessionFile | null {
       sessionId,
       parentId,
       project:
-        basename(
-          trimTrailingSeparators(getString(resolvedMeta.cwd) ?? "", "/\\"),
-        ) || "unknown",
+        trimTrailingSeparators(getString(resolvedMeta.cwd) ?? "", "/\\")
+          .split(/[\\/]/)
+          .filter(Boolean)
+          .at(-1) || "unknown",
       meta: resolvedMeta,
       messages: Array.from(messages.values()),
       modifiedAt,
@@ -433,13 +442,17 @@ export class LiveAgentParser implements IParser {
       const counted = new Map<string, TokenCounts>();
       const copied = new Map<string, TokenCounts>();
       const fallbackModel = getString(session.meta.model) ?? "unknown";
-      const forkSeq = tokenCount(session.meta.fork_seq);
+      const rawForkSeq = session.meta.fork_seq;
+      const forkSeq = rawForkSeq == null ? null : tokenCount(rawForkSeq);
+      if (forkSeq !== null && Number.isNaN(forkSeq)) partial = true;
       let lastMessageAt: Date | null = null;
 
       for (const { seq, message } of session.messages) {
         const copiedFromFork =
           !isTask &&
           Boolean(getString(session.meta.forked_from)) &&
+          forkSeq !== null &&
+          !Number.isNaN(forkSeq) &&
           seq !== null &&
           seq <= forkSeq;
         const timestamp = parseTimestamp(message.sent_at);
@@ -460,15 +473,18 @@ export class LiveAgentParser implements IParser {
         if (timestamp && (!lastMessageAt || timestamp > lastMessageAt)) {
           lastMessageAt = timestamp;
         }
+        const eventTimestamp = timestamp ?? session.modifiedAt;
         if (message.role === "assistant") {
-          sessionEvents.push({
-            sessionId,
-            source: TOOL_ID,
-            project,
-            timestamp: timestamp ?? session.modifiedAt,
-            role: "assistant",
-          });
-          sessionsWithEvents.add(sessionId);
+          if (eventTimestamp) {
+            sessionEvents.push({
+              sessionId,
+              source: TOOL_ID,
+              project,
+              timestamp: eventTimestamp,
+              role: "assistant",
+            });
+            sessionsWithEvents.add(sessionId);
+          }
           if (!isTask) {
             const counts = usageCounts(message.usage);
             if (counts) {
@@ -497,14 +513,16 @@ export class LiveAgentParser implements IParser {
           message.origin !== "background" &&
           messageText(message.content)
         ) {
-          sessionEvents.push({
-            sessionId,
-            source: TOOL_ID,
-            project,
-            timestamp: timestamp ?? session.modifiedAt,
-            role: "user",
-          });
-          sessionsWithEvents.add(sessionId);
+          if (eventTimestamp) {
+            sessionEvents.push({
+              sessionId,
+              source: TOOL_ID,
+              project,
+              timestamp: eventTimestamp,
+              role: "user",
+            });
+            sessionsWithEvents.add(sessionId);
+          }
         }
       }
 
@@ -524,11 +542,10 @@ export class LiveAgentParser implements IParser {
           addCounts(totals, modelFromLabel(label, fallbackModel), counts);
         }
       } else if (
-        tokenCount(session.meta.usage_in) +
-          tokenCount(session.meta.usage_out) +
-          tokenCount(session.meta.usage_cached) +
-          tokenCount(session.meta.usage_cache_write) >
-        0
+        session.meta.usage_in != null ||
+        session.meta.usage_out != null ||
+        session.meta.usage_cached != null ||
+        session.meta.usage_cache_write != null
       ) {
         const legacy = usageCounts({
           prompt_tokens: session.meta.usage_in,
@@ -536,8 +553,8 @@ export class LiveAgentParser implements IParser {
           prompt_cache_hit_tokens: session.meta.usage_cached,
           prompt_cache_write_tokens: session.meta.usage_cache_write,
         });
-        if (legacy) addCounts(totals, fallbackModel, legacy);
-        else partial = true;
+        if (!legacy) partial = true;
+        else if (hasUsage(legacy)) addCounts(totals, fallbackModel, legacy);
       }
 
       subtractCounts(totals, copied);
@@ -560,6 +577,10 @@ export class LiveAgentParser implements IParser {
         session.modifiedAt;
       for (const [model, counts] of totals) {
         if (!hasUsage(counts)) continue;
+        if (!residualAt) {
+          partial = true;
+          continue;
+        }
         const entry: TokenUsageEntry = {
           sessionId,
           source: TOOL_ID,
@@ -574,6 +595,7 @@ export class LiveAgentParser implements IParser {
       // Meta-only sessions (for example after compaction removed all message
       // rows) still need a timing anchor for extractSessions().
       if (
+        residualAt &&
         !sessionsWithEvents.has(sessionId) &&
         entries.some((entry) => entry.sessionId === sessionId)
       ) {

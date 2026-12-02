@@ -32,6 +32,7 @@ export function getRaftSessionDirs(slockHome = getRaftSlockHome()): string[] {
   try {
     return readdirSync(agentsDir, { withFileTypes: true })
       .filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
+      .sort((left, right) => left.name.localeCompare(right.name))
       .flatMap((entry) =>
         SESSION_DIR_NAMES.map((name) => join(agentsDir, entry.name, name)),
       );

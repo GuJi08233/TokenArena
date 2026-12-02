@@ -96,6 +96,9 @@ describe("OpenMausBotParser", () => {
     expect(getOpenMausBotDataDir({ OMB_DATA_DIR: "  custom  " })).toBe(
       "custom",
     );
+    expect(getOpenMausBotDataDir({ OMB_DATA_DIR: "~/omb" })).toBe(
+      join(homedir(), "omb"),
+    );
     expect(getOpenMausBotDataDir({})).toBe(join(homedir(), ".openmausbot"));
     expect(getParser("openmausbot")).toBeInstanceOf(OpenMausBotParser);
     expect(new OpenMausBotParser({ dataDir: temp() })).not.toHaveProperty(

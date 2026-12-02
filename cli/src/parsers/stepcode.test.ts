@@ -300,4 +300,36 @@ describe("StepCodeParser", () => {
       sessions: [],
     });
   });
+
+  it("treats null optional usage fields as zero instead of marking partial", async () => {
+    const sessionsDir = makeTempDir("tokenarena-stepcode-null-fields-");
+    writeSession(sessionsDir, "null-fields", [
+      {
+        type: "message",
+        id: "assistant-1",
+        timestamp: "2026-12-01T12:00:01.000Z",
+        message: {
+          role: "assistant",
+          model: "step-5",
+          usage: {
+            input: 12,
+            output: 3,
+            cacheRead: null,
+            cacheWrite: null,
+          },
+        },
+      },
+    ]);
+
+    const result = await new StepCodeParser(sessionsDir).parse();
+
+    expect(result.partial).toBeUndefined();
+    expect(result.buckets[0]).toMatchObject({
+      inputTokens: 12,
+      outputTokens: 3,
+      cachedTokens: 0,
+      cacheCreationTokens: 0,
+      totalTokens: 15,
+    });
+  });
 });

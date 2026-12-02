@@ -222,7 +222,7 @@ Web 只读统计将 `snow` 与 `snow-app` 汇总为 **Snow**，工具筛选同�
 
 ## 新增本地来源（cc-switch / magpie 参考）
 
-本轮新增的 12 个来源只读取工具自己的本地账本，不读取 cc-switch 或 magpie 的网关数据库，
+本轮新增的 14 个来源只读取工具自己的本地账本，不读取 cc-switch 或 magpie 的网关数据库，
 也不把供应商额度、积分或余额转换成 token。所有来源继续使用统一五类计数和半小时聚合。
 
 ### Pi 家族：Raft、Cindy
@@ -231,16 +231,20 @@ Web 只读统计将 `snow` 与 `snow-app` 汇总为 **Snow**，工具筛选同�
   `agents/*/{.pi-sessions,.builtin-sessions}/*.jsonl`；`cindy` 读取用户配置目录下
   `Cindy/pi-agent-home/sessions` 与 `CindyGlobal/pi-agent-home/sessions`。
 - 两者复用 [Pi 解析内核](../cli/src/parsers/shared/pi-session.ts)，token 字段、fork/子代理
-  去重和无效时间行为与 `pi-coding-agent` 一致；只改变来源身份和扫描根目录。
+  去重和无效时间行为与 `pi-coding-agent` 一致；损坏行或读取失败返回 `partial`，
+  只改变来源身份和扫描根目录。
 - JSONL 来源实现 `listSourceFiles()`，扫描文件集合与解析读取集合保持一致。
 
 ### WorkBuddy 家族：WorkBuddy、WorkBuddy AI、CodeBuddy
 
 - 分别读取 `~/.workbuddy/projects`、`~/.workbuddy-ai/projects`、
-  `~/.codebuddy/projects`；前两者和 CodeBuddy 支持各自的目录覆盖变量。
+  `~/.codebuddy/projects`；其中 WorkBuddy 与 CodeBuddy 支持各自的目录覆盖变量
+  （`WORKBUDDY_CONFIG_DIR`、`CODEBUDDY_CONFIG_DIR`），WorkBuddy AI 固定读取
+  `~/.workbuddy-ai/projects`。若 WorkBuddy AI 或 CodeBuddy 指向与 WorkBuddy
+  相同的实际目录，会自动跳过以避免双计。
 - 共享 [WorkBuddy 解析内核](../cli/src/parsers/shared/buddy-session.ts)。优先读取
-  `providerData.rawUsage`，回退旧 `providerData.usage`；`prompt_tokens` 含缓存读写，
-  因此普通输入为 `prompt_tokens - cache_read - cache_write`。
+  `providerData.rawUsage`，为空或无计数时回退旧 `providerData.usage`；`prompt_tokens`
+  含缓存读写，因此普通输入为 `prompt_tokens - cache_read - cache_write`。
 - WorkBuddy 按事件 ID/`messageId` 合并同一回复；CodeBuddy 按
   `session + messageId + stepSeq` 区分同轮多个 step，并移除 `custom-local:` 模型前缀。
   子代理文件归入父会话。`completion_tokens` 已包含 thinking，不重复累加。
@@ -256,7 +260,10 @@ Web 只读统计将 `snow` 与 `snow-app` 汇总为 **Snow**，工具筛选同�
 - `agy` 读取多个 Antigravity CLI/T3 Code brain 根下的 `transcript_full.jsonl`，
   按 `step_index` 保留最新 `PLANNER_RESPONSE/DONE`；`RUNNING` 步骤不计量。
   `input_tokens` 已是 fresh input，output 保留完整值；模型可从同 step 之前的
-  `USER_INPUT` Model Selection 变更继承。本轮不读取原生 SQLite/Protobuf，也不补计时。
+  `USER_INPUT` `<USER_SETTINGS_CHANGE>` / `changed setting` Model Selection 变更继承。
+  若 `~/.gemini/antigravity/brain/<id>` 同级已存在 `conversations/<id>.db`，该会话由
+  `antigravity` 解析器独占，`agy` 自动跳过以避免双计。`agy` 本身不读取原生
+  SQLite/Protobuf，也不补计时。
 - 三者实现 `listSourceFiles()`；损坏行返回 `partial`，不会以空结果覆盖历史。
 
 ### SQLite 与混合存储：Devin CLI、Alma、OpenMausBot、CatPaw
@@ -296,8 +303,9 @@ Web 只读统计将 `snow` 与 `snow-app` 汇总为 **Snow**，工具筛选同�
 - 单库内相同 responseId 以后出现的 step 为准，跨库按 responseId 去重；无 responseId 时使用
   `session + step idx`。Insiders 使用独立 `insiders-` 命名空间。output 已包含 thinking，
   reasoning 保持 0。
-- 使用只读 SQLite，不启用解析缓存。本轮不覆盖 WSL 路径、transcript 工具指标和
-  fork/battle/group 语义；锁定或 schema 不兼容返回 `incomplete`。
+- 使用只读 SQLite（BLOB 列以 `hex()` 读取以兼容 `sqlite3 -json` 回退），不启用解析缓存。
+  会话项目固定为 `unknown`、`userMessageCount` 为 0；本轮不覆盖 WSL 路径、transcript
+  工具指标和 fork/battle/group 语义；锁定或 schema 不兼容返回 `incomplete`。
 
 ### MiniMax Code 双账本边界
 

@@ -321,4 +321,42 @@ describe("CatPawParser", () => {
       result.sessions.find((session) => session.totalTokens === 6),
     ).toBeDefined();
   });
+
+  it("falls through zero cache_read_tokens to prompt_tokens_details and preserves known model on larger snapshots", async () => {
+    const { parser } = parserFor(
+      [conversation("root")],
+      [
+        message("m1", "root", "thinking", at, {
+          responseId: "resp-1",
+          actualUseModelName: "claude-sonnet-4",
+          tokenUsage: {
+            prompt_tokens: 100,
+            completion_tokens: 5,
+            cache_read_tokens: 0,
+            prompt_tokens_details: { cached_tokens: 60 },
+          },
+        }),
+        message("m2", "root", "text", at + 1000, {
+          content: "Final reply",
+          responseId: "resp-1",
+          tokenUsage: {
+            prompt_tokens: 100,
+            completion_tokens: 25,
+            cache_read_tokens: 0,
+            prompt_tokens_details: { cached_tokens: 60 },
+          },
+        }),
+      ],
+    );
+
+    const result = await parser.parse();
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]).toMatchObject({
+      model: "claude-sonnet-4",
+      inputTokens: 40,
+      outputTokens: 25,
+      cachedTokens: 60,
+      totalTokens: 125,
+    });
+  });
 });

@@ -8,6 +8,7 @@ import type {
   SessionEvent,
   TokenUsageEntry,
 } from "../domain/types";
+import { trimTrailingSeparators } from "../infrastructure/fs/utils";
 import {
   readSqliteRowsReadonly,
   type SqliteQueryRows,
@@ -30,8 +31,9 @@ export interface AlmaParserOptions {
 
 export function getAlmaDbPath(env: NodeJS.ProcessEnv = process.env): string {
   if (process.platform === "win32") {
-    return env.APPDATA
-      ? join(env.APPDATA, "alma", "chat_threads.db")
+    const appData = env.APPDATA?.trim();
+    return appData
+      ? join(appData, "alma", "chat_threads.db")
       : join(homedir(), "AppData", "Roaming", "alma", "chat_threads.db");
   }
   if (process.platform === "darwin") {
@@ -43,8 +45,9 @@ export function getAlmaDbPath(env: NodeJS.ProcessEnv = process.env): string {
       "chat_threads.db",
     );
   }
-  return env.XDG_CONFIG_HOME
-    ? join(env.XDG_CONFIG_HOME, "alma", "chat_threads.db")
+  const configHome = env.XDG_CONFIG_HOME?.trim();
+  return configHome
+    ? join(configHome, "alma", "chat_threads.db")
     : join(homedir(), ".config", "alma", "chat_threads.db");
 }
 
@@ -56,6 +59,13 @@ function text(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
 }
 
+function idText(value: unknown): string {
+  if (typeof value === "number" && Number.isSafeInteger(value)) {
+    return String(value);
+  }
+  return text(value);
+}
+
 function tokenCount(value: unknown): number {
   if (typeof value !== "number" && typeof value !== "string") return 0;
   if (typeof value === "string" && !value.trim()) return 0;
@@ -65,17 +75,22 @@ function tokenCount(value: unknown): number {
 
 function toTimestamp(value: unknown): Date | null {
   if (typeof value !== "string" && typeof value !== "number") return null;
-  if (typeof value === "string" && !value.trim()) return null;
   let date: Date;
   if (typeof value === "number") {
+    if (!Number.isFinite(value)) return null;
     date = new Date(value < 1e12 ? value * 1000 : value);
-  } else if (/^\d+(?:\.\d+)?$/.test(value)) {
-    const numeric = Number(value);
-    date = new Date(numeric < 1e12 ? numeric * 1000 : numeric);
-  } else if (/^\d{4}-\d{2}-\d{2}$/.test(value)) {
-    date = new Date(`${value}T00:00:00.000Z`);
   } else {
-    date = new Date(value);
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const numeric = Number(trimmed);
+      if (!Number.isFinite(numeric)) return null;
+      date = new Date(numeric < 1e12 ? numeric * 1000 : numeric);
+    } else if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+      date = new Date(`${trimmed}T00:00:00.000Z`);
+    } else {
+      date = new Date(trimmed);
+    }
   }
   return Number.isNaN(date.getTime()) ? null : date;
 }
@@ -84,11 +99,8 @@ function projectName(value: unknown): string {
   const path = text(value);
   if (!path) return "unknown";
   return (
-    path
-      .replace(/[\\/]+$/, "")
-      .split(/[\\/]/)
-      .filter(Boolean)
-      .at(-1) || "unknown"
+    trimTrailingSeparators(path, "/\\").split(/[\\/]/).filter(Boolean).at(-1) ||
+    "unknown"
   );
 }
 
@@ -190,22 +202,23 @@ export class AlmaParser implements IParser {
     const threadById = new Map<string, Row>();
     const excluded = new Set<string>();
     for (const thread of threads) {
-      const id = text(thread.id);
+      const id = idText(thread.id);
       if (!id) continue;
       threadById.set(id, thread);
       if (excludedThread(thread)) excluded.add(id);
     }
     const workspacePaths = new Map<string, string>();
     for (const workspace of workspaces) {
-      const id = text(workspace.id);
+      const id = idText(workspace.id);
       if (id) workspacePaths.set(id, text(workspace.path));
     }
 
     const events: SessionEvent[] = [];
+    const eventSessionIds = new Set<string>();
     const lastMessageAt = new Map<string, number>();
     let partial = false;
     for (const row of messages) {
-      const threadId = text(row.thread_id);
+      const threadId = idText(row.thread_id);
       if (!threadId || excluded.has(threadId)) continue;
       const thread = threadById.get(threadId);
       const timestamp =
@@ -216,9 +229,11 @@ export class AlmaParser implements IParser {
         toTimestamp(thread?.created_at);
       if (!timestamp) continue;
 
+      const rawMessage = text(row.message);
+      if (!rawMessage) continue;
       let message: unknown;
       try {
-        message = JSON.parse(text(row.message));
+        message = JSON.parse(rawMessage);
       } catch {
         partial = true;
         continue;
@@ -238,10 +253,10 @@ export class AlmaParser implements IParser {
       // A subagent's user message is the parent's tool instruction, not a
       // second prompt from the person. Its assistant activity still belongs
       // to the same thread and contributes to session timing.
-      if (role === "user" && text(row.parent_tool_call_id)) continue;
+      if (role === "user" && idText(row.parent_tool_call_id)) continue;
 
       const project = projectName(
-        workspacePaths.get(text(thread?.workspace_id)),
+        workspacePaths.get(idText(thread?.workspace_id)),
       );
       events.push({
         sessionId: threadId,
@@ -250,6 +265,7 @@ export class AlmaParser implements IParser {
         timestamp,
         role,
       });
+      eventSessionIds.add(threadId);
       lastMessageAt.set(
         threadId,
         Math.max(lastMessageAt.get(threadId) ?? 0, timestamp.getTime()),
@@ -258,14 +274,18 @@ export class AlmaParser implements IParser {
 
     const entries: TokenUsageEntry[] = [];
     const seenUsage = new Set<string>();
+    const latestUsageAnchor = new Map<
+      string,
+      { timestamp: Date; project: string }
+    >();
     for (const [kind, rows] of [
       ["usage", usage],
       ["aux", auxUsage],
     ] as const) {
       for (const row of rows) {
-        const threadId = text(row.thread_id);
+        const threadId = idText(row.thread_id);
         if (threadId && excluded.has(threadId)) continue;
-        const id = text(row.id);
+        const id = idText(row.id);
         if (id) {
           const key = `${kind}:${id}`;
           if (seenUsage.has(key)) continue;
@@ -289,7 +309,9 @@ export class AlmaParser implements IParser {
           sessionId: threadId || undefined,
           source: TOOL_ID,
           model: normalizeModel(row.model, row.provider_id),
-          project: projectName(workspacePaths.get(text(thread?.workspace_id))),
+          project: projectName(
+            workspacePaths.get(idText(thread?.workspace_id)),
+          ),
           timestamp,
           // Alma's input includes both cache categories; output already
           // includes reasoning, so no separate reasoning counter is added.
@@ -310,14 +332,32 @@ export class AlmaParser implements IParser {
         }
         entries.push(entry);
         if (threadId) {
-          events.push({
-            sessionId: threadId,
-            source: TOOL_ID,
-            project: entry.project,
-            timestamp,
-            role: "assistant",
-          });
+          const current = latestUsageAnchor.get(threadId);
+          if (!current || timestamp.getTime() > current.timestamp.getTime()) {
+            latestUsageAnchor.set(threadId, {
+              timestamp,
+              project: entry.project,
+            });
+          }
         }
+      }
+    }
+
+    // Usage-only threads still need an anchor for extractSessions(), and a late
+    // usage record can extend lastMessageAt without double-counting every reply
+    // already emitted from chat_messages.
+    for (const [threadId, anchor] of latestUsageAnchor) {
+      if (
+        !eventSessionIds.has(threadId) ||
+        anchor.timestamp.getTime() > (lastMessageAt.get(threadId) ?? 0)
+      ) {
+        events.push({
+          sessionId: threadId,
+          source: TOOL_ID,
+          project: anchor.project,
+          timestamp: anchor.timestamp,
+          role: "assistant",
+        });
       }
     }
 

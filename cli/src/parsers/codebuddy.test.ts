@@ -86,4 +86,33 @@ describe("CodeBuddyParser", () => {
       sessions: [],
     });
   });
+
+  it("skips scanning when CodeBuddy points to the same directory as WorkBuddy", async () => {
+    const sharedDir = makeTempDir();
+    const projectDir = join(sharedDir, "project");
+    mkdirSync(projectDir, { recursive: true });
+    writeFileSync(
+      join(projectDir, "s1.jsonl"),
+      `${JSON.stringify({
+        id: "c1",
+        sessionId: "s1",
+        timestamp: Date.parse("2026-12-01T12:00:00.000Z"),
+        type: "function_call",
+        providerData: {
+          messageId: "m1",
+          stepSeq: 1,
+          model: "glm-5",
+          rawUsage: { prompt_tokens: 100, completion_tokens: 20 },
+        },
+      })}\n`,
+    );
+
+    const parser = new CodeBuddyParser(sharedDir, () => [sharedDir]);
+    expect(parser.isInstalled()).toBe(false);
+    expect(parser.listSourceFiles()).toEqual([]);
+    await expect(parser.parse()).resolves.toEqual({
+      buckets: [],
+      sessions: [],
+    });
+  });
 });

@@ -323,8 +323,8 @@ describe("AntigravityParser", () => {
     expect(result.incomplete).toBeUndefined();
     expect(queryRows).toHaveBeenCalledTimes(2);
     expect(queryRows.mock.calls.map(([, query]) => query)).toEqual([
-      "SELECT idx, data FROM gen_metadata ORDER BY idx",
-      "SELECT idx, metadata FROM steps ORDER BY idx",
+      "SELECT idx, hex(data) AS data FROM gen_metadata ORDER BY idx",
+      "SELECT idx, hex(metadata) AS metadata FROM steps ORDER BY idx",
     ]);
     expect(result.buckets).toHaveLength(4);
     expect(
@@ -671,6 +671,68 @@ describe("AntigravityParser", () => {
     expect(
       result.buckets.find((bucket) => bucket.model === "unknown"),
     ).toMatchObject({ inputTokens: 5, outputTokens: 1, totalTokens: 6 });
+  });
+
+  it("decodes hex-encoded BLOBs returned by the sqlite3 CLI fallback and marks empty timestamps on billed steps partial", async () => {
+    const homeDir = temp();
+    const generators = [
+      {
+        idx: 1,
+        data: Buffer.from(generatorData({ 19: "gemini-3.8-flash-a" }))
+          .toString("hex")
+          .toUpperCase(),
+      },
+    ];
+    const steps = [
+      {
+        idx: 1,
+        metadata: Buffer.from(
+          stepMetadata({
+            generatorIdx: 1,
+            usage: usageBytes({
+              input: 40,
+              output: 10,
+              cacheRead: 5,
+              responseId: "hex-resp",
+            }),
+          }),
+        )
+          .toString("hex")
+          .toUpperCase(),
+      },
+      {
+        idx: 2,
+        metadata: Buffer.from(
+          message(
+            bytesField(1, []),
+            bytesField(9, usageBytes({ input: 20, output: 5 })),
+          ),
+        ).toString("hex"),
+      },
+    ];
+    const dbPath = addDatabase(
+      homeDir,
+      "antigravity",
+      "insiders-looking-stable-name",
+      generators,
+      steps,
+    );
+    const { parser } = parserFor(
+      homeDir,
+      new Map([[dbPath, { generators, steps }]]),
+    );
+
+    const result = await parser.parse();
+    expect(result.partial).toBe(true);
+    expect(result.incomplete).toBeUndefined();
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]).toMatchObject({
+      model: "gemini-3.8-flash",
+      inputTokens: 40,
+      outputTokens: 10,
+      cachedTokens: 5,
+      totalTokens: 55,
+    });
   });
 });
 

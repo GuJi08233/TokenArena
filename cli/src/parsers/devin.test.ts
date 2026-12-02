@@ -334,4 +334,71 @@ describe("DevinParser", () => {
     expect(result.buckets).toEqual([]);
     expect(result.sessions[0].totalTokens).toBe(0);
   });
+
+  it("uses per-node created_at before session updatedAt, honors meta.json activity clock, and expands ~", async () => {
+    expect(getDevinSessionsDir({ DEVIN_SESSIONS_DIR: "~/devin-data" })).toBe(
+      join(homedir(), "devin-data", "cli"),
+    );
+
+    // DB message without metadata.created_at should use its own node created_at,
+    // not the session's later last_activity_at.
+    const earlier = Date.UTC(2026, 10, 13, 3, 0, 0);
+    const later = Date.UTC(2026, 10, 13, 5, 0, 0);
+    const { parser } = databaseParser(
+      [
+        {
+          id: "s1",
+          working_directory: "/work/project",
+          last_activity_at: later / 1000,
+        },
+      ],
+      [
+        {
+          session_id: "s1",
+          chat_message: assistant("req-earlier", { created_at: undefined }),
+          created_at: earlier / 1000,
+        },
+      ],
+    );
+    const dbResult = await parser.parse();
+    expect(dbResult.buckets[0].bucketStart).toBe("2026-11-13T03:00:00.000Z");
+
+    // Copied file store with newer disk mtime but older meta.json last_activity_at
+    // must NOT override a newer DB session.
+    const sessionsDir = temp();
+    writeFileSync(join(sessionsDir, "sessions.db"), "test double");
+    writeFileSession(
+      sessionsDir,
+      "shared",
+      [{ kind: "node", node: { message: assistant("file-old") } }],
+      new Date(later + 60_000),
+    );
+    writeFileSync(
+      join(sessionsDir, "sessions", "shared", "meta.json"),
+      JSON.stringify({
+        working_directory: "C:\\work\\FileProject",
+        last_activity_at: earlier / 1000,
+      }),
+    );
+    const result = await new DevinParser({
+      sessionsDir,
+      queryRows: async <TRow>(_path: string, query: string) =>
+        (query.includes("FROM sessions")
+          ? [
+              {
+                id: "shared",
+                working_directory: "/work/DbProject",
+                last_activity_at: later / 1000,
+              },
+            ]
+          : [
+              {
+                session_id: "shared",
+                chat_message: assistant("db-new"),
+                created_at: later / 1000,
+              },
+            ]) as TRow[],
+    }).parse();
+    expect(result.buckets[0].project).toBe("DbProject");
+  });
 });

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -332,6 +333,29 @@ describe("QoderCnParser", () => {
 
     expect(new QoderCnParser(configDir).listSourceFiles().sort()).toEqual(
       [main, subagent].sort(),
+    );
+  });
+
+  it("ignores ancestor directories named subagents and strips a leading UTF-8 BOM", async () => {
+    const configDir = join(makeTempDir(), "subagents", "qoder-config");
+    const filePath = join(
+      configDir,
+      "projects",
+      "host-project",
+      "session-real.jsonl",
+    );
+    mkdirSync(dirname(filePath), { recursive: true });
+    writeFileSync(
+      filePath,
+      `\uFEFF${JSON.stringify(assistant({ usage: { input_tokens: 15, output_tokens: 5 } }))}\n`,
+    );
+
+    const result = await new QoderCnParser(configDir).parse();
+
+    expect(result.partial).toBeUndefined();
+    expect(result.buckets[0].totalTokens).toBe(20);
+    expect(result.sessions[0].sessionHash).toBe(
+      createHash("sha256").update("session-real").digest("hex").slice(0, 16),
     );
   });
 });

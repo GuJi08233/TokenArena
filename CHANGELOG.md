@@ -6,7 +6,6 @@
 ### Features
 
 * **cli:** add 14 usage sources and MiniMax JSONL fallback ([d573eb8](https://github.com/GuJi08233/TokenArena/commit/d573eb8e725896ed9141f77a8db76b699341d73c))
-* **cli:** expand usage adapters to 46 sources ([d915147](https://github.com/GuJi08233/TokenArena/commit/d9151478ff7627bad70e3b186058fa1c4cbce706))
 
 
 ### Bug Fixes

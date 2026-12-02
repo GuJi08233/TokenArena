@@ -456,4 +456,50 @@ describe("LiveAgentParser", () => {
       [project, old].sort(),
     );
   });
+
+  it("marks invalid legacy counters partial, keeps seq 0 when fork_seq is absent, and handles Windows paths", async () => {
+    const dataDir = makeTempDir();
+    writeSession(dataDir, "parser/bad-legacy", [
+      metaLine(
+        baseMeta({
+          id: "bad-legacy",
+          cwd: "C:\\work\\WinProject\\",
+          usage_in: -10,
+          usage_out: 20,
+        }),
+      ),
+    ]);
+    writeSession(dataDir, "parser/fork-no-seq", [
+      metaLine(
+        baseMeta({
+          id: "fork-no-seq",
+          cwd: "C:\\work\\WinProject\\",
+          forked_from: "parent-1",
+          fork_seq: undefined,
+          model_usage: {
+            "glm-5.1 @ magpie": usage({ prompt: 100, completion: 10 }),
+          },
+        }),
+      ),
+      messageLine(0, {
+        role: "assistant",
+        model: "glm-5.1 @ magpie",
+        usage: usage({ prompt: 100, completion: 10 }),
+        sent_at: "2026-11-01T09:00:10Z",
+      }),
+    ]);
+
+    const result = await new LiveAgentParser(dataDir).parse();
+
+    expect(result.partial).toBe(true);
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]).toMatchObject({
+      project: "WinProject",
+      inputTokens: 100,
+      outputTokens: 10,
+    });
+    expect(
+      resolveLiveAgentDir({ LIVEAGENT_HOME: "C:\\liveagent" }, "C:\\home"),
+    ).toBe("C:\\liveagent");
+  });
 });

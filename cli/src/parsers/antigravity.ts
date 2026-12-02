@@ -47,6 +47,7 @@ interface StepRow extends Row {
 interface DatabaseSource {
   dbPath: string;
   sessionId: string;
+  namespace: string;
 }
 
 interface DiscoveryResult {
@@ -77,6 +78,13 @@ export function normalizeAntigravityModel(model: string): string {
 function toBytes(value: unknown): Uint8Array | null {
   if (value instanceof Uint8Array) return value;
   if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(trimmed)) {
+      return null;
+    }
+    return Uint8Array.from(Buffer.from(trimmed, "hex"));
+  }
   return null;
 }
 
@@ -104,8 +112,12 @@ function parseTimestamp(fields: readonly ProtobufField[]): Date | null {
   const timestamp = getProtobufMessage(fields, 1);
   if (!timestamp) return null;
 
-  const rawSeconds = getProtobufVarint(timestamp, 1) ?? 0n;
-  const nanos = getProtobufVarint(timestamp, 2) ?? 0n;
+  const maybeSeconds = getProtobufVarint(timestamp, 1);
+  const maybeNanos = getProtobufVarint(timestamp, 2);
+  if (maybeSeconds === undefined && maybeNanos === undefined) return null;
+
+  const rawSeconds = maybeSeconds ?? 0n;
+  const nanos = maybeNanos ?? 0n;
   if (nanos < 0n || nanos > 999999999n) {
     throw new ProtobufDecodeError("timestamp nanos are out of range");
   }
@@ -220,6 +232,7 @@ function discoverDatabases(homeDir: string): DiscoveryResult {
       sources.push({
         dbPath: join(conversationsDir, entry.name),
         sessionId: `${namespace}${stem}`,
+        namespace,
       });
     }
   }
@@ -262,13 +275,15 @@ export class AntigravityParser implements IParser {
       let generators: GeneratorRow[];
       let steps: StepRow[];
       try {
+        // Encode BLOB columns with hex() so the sqlite3 -json CLI fallback
+        // never corrupts binary protobuf bytes when node:sqlite is unavailable.
         generators = await this.queryRows<GeneratorRow>(
           source.dbPath,
-          "SELECT idx, data FROM gen_metadata ORDER BY idx",
+          "SELECT idx, hex(data) AS data FROM gen_metadata ORDER BY idx",
         );
         steps = await this.queryRows<StepRow>(
           source.dbPath,
-          "SELECT idx, metadata FROM steps ORDER BY idx",
+          "SELECT idx, hex(metadata) AS metadata FROM steps ORDER BY idx",
         );
       } catch (error) {
         incomplete = true;
@@ -278,7 +293,12 @@ export class AntigravityParser implements IParser {
         continue;
       }
 
-      const result = this.parseDatabase(source.sessionId, generators, steps);
+      const result = this.parseDatabase(
+        source.sessionId,
+        source.namespace,
+        generators,
+        steps,
+      );
       partial ||= result.partial;
       for (const [key, entry] of result.entries) {
         // Per-database maps already retain the last step for a response. Across
@@ -312,6 +332,7 @@ export class AntigravityParser implements IParser {
 
   private parseDatabase(
     sessionId: string,
+    namespace: string,
     generators: GeneratorRow[],
     steps: StepRow[],
   ): { entries: Map<string, TokenUsageEntry>; partial: boolean } {
@@ -375,7 +396,7 @@ export class AntigravityParser implements IParser {
         markPartial();
         continue;
       }
-      if (!timestamp || !usageBytes) continue;
+      if (!usageBytes) continue;
 
       let usage: Usage;
       try {
@@ -393,6 +414,10 @@ export class AntigravityParser implements IParser {
       // A step can be rewritten while it is still incomplete. Zero-usage
       // snapshots carry no billing evidence and must not erase a known response.
       if (usageTotal === 0) continue;
+      if (!timestamp) {
+        markPartial();
+        continue;
+      }
 
       const entry: TokenUsageEntry = {
         sessionId,
@@ -406,11 +431,8 @@ export class AntigravityParser implements IParser {
         cachedTokens: usage.cachedTokens,
         cacheCreationTokens: usage.cacheCreationTokens,
       };
-      const responseNamespace = sessionId.startsWith("insiders-")
-        ? "insiders-"
-        : "";
       const key = usage.responseId
-        ? `response:${responseNamespace}${usage.responseId}`
+        ? `response:${namespace}${usage.responseId}`
         : `step:${sessionId}:${stepIndex}`;
       // Later non-empty steps replace earlier snapshots for the same response.
       entries.set(key, entry);

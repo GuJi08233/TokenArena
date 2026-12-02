@@ -6,6 +6,8 @@ import {
   resolveBuddyProjectsDir,
 } from "./shared/buddy-session";
 
+import { getWorkBuddyProjectsDir } from "./workbuddy";
+
 const DEFAULT_CONFIG_DIR = join(homedir(), ".workbuddy-ai");
 
 export function getWorkBuddyAIProjectsDir(): string {
@@ -13,12 +15,16 @@ export function getWorkBuddyAIProjectsDir(): string {
 }
 
 export class WorkBuddyAIParser extends BuddySessionParser {
-  constructor(projectsDir = getWorkBuddyAIProjectsDir()) {
+  constructor(
+    projectsDir = getWorkBuddyAIProjectsDir(),
+    excludedProjectsDirs: () => string[] = () => [getWorkBuddyProjectsDir()],
+  ) {
     super({
       id: "workbuddy-ai",
       name: "WorkBuddy AI",
       projectsDir,
       mode: "workbuddy",
+      excludedProjectsDirs,
     });
   }
 }

@@ -1,6 +1,14 @@
 import { existsSync, readdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, isAbsolute, join, relative, sep } from "node:path";
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  sep,
+  win32,
+} from "node:path";
 import { aggregateToBuckets } from "../domain/aggregator";
 import { extractSessions } from "../domain/session-extractor";
 import { hasInvalidTokenCounts } from "../domain/token-usage";
@@ -9,7 +17,11 @@ import type {
   SessionEvent,
   TokenUsageEntry,
 } from "../domain/types";
-import { findJsonlFiles, readFileSafe } from "../infrastructure/fs/utils";
+import {
+  findJsonlFiles,
+  readFileSafe,
+  trimTrailingSeparators,
+} from "../infrastructure/fs/utils";
 import { registerParser } from "./registry";
 import type { IParser, ToolDefinition } from "./types";
 
@@ -70,7 +82,7 @@ function t3CodeHome(env: NodeJS.ProcessEnv, home: string): string | null {
   const configured = env.T3CODE_HOME?.trim();
   if (!configured) return null;
   const expanded = expandHome(configured, home);
-  return isAbsolute(expanded) ? expanded : null;
+  return isAbsolute(expanded) || win32.isAbsolute(expanded) ? expanded : null;
 }
 
 function t3BrainRoots(base: string): string[] {
@@ -89,16 +101,21 @@ function t3BrainRoots(base: string): string[] {
   return roots.sort();
 }
 
+function canonicalPathKey(value: string): string {
+  let key = value;
+  try {
+    key = realpathSync(value);
+  } catch {
+    // Missing paths still need a stable key for deduplication and root checks.
+  }
+  return process.platform === "win32" ? key.toLowerCase() : key;
+}
+
 function uniqueRoots(roots: string[]): string[] {
   const seen = new Set<string>();
   const result: string[] = [];
   for (const root of roots) {
-    let key = root;
-    try {
-      key = realpathSync(root);
-    } catch {
-      // Missing roots still need to be represented for isInstalled().
-    }
+    const key = canonicalPathKey(root);
     if (seen.has(key)) continue;
     seen.add(key);
     result.push(root);
@@ -120,9 +137,12 @@ export function getAgyBrainRoots(
   // CC Switch API-key profiles privateise agy's Gemini directory.
   const profiles = join(home, ".cc-switch", "agy");
   try {
-    for (const entry of readdirSync(profiles, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
-      roots.push(join(profiles, entry.name, "antigravity-cli", "brain"));
+    const profileDirs = readdirSync(profiles, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name)
+      .sort((left, right) => left.localeCompare(right));
+    for (const name of profileDirs) {
+      roots.push(join(profiles, name, "antigravity-cli", "brain"));
     }
   } catch {
     // No private profiles.
@@ -131,6 +151,23 @@ export function getAgyBrainRoots(
   const customT3Home = t3CodeHome(env, home);
   roots.push(...t3BrainRoots(customT3Home ?? join(home, ".t3")));
   return uniqueRoots(roots);
+}
+
+function pathLeaf(value: string): string {
+  return (
+    trimTrailingSeparators(value, "/\\")
+      .split(/[\\/]/)
+      .filter(Boolean)
+      .at(-1) || ""
+  );
+}
+
+function trimWrappingChar(value: string, char: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && value[start] === char) start++;
+  while (end > start && value[end - 1] === char) end--;
+  return value.slice(start, end);
 }
 
 /** Keep the model name stable while retaining effort/thinking suffixes. */
@@ -145,11 +182,29 @@ export function normalizeAgyModel(model: string): string {
     .join("-");
 }
 
+function extractSettingsChangeRegion(content: string): string | null {
+  const openTag = "<USER_SETTINGS_CHANGE>";
+  const openIndex = content.lastIndexOf(openTag);
+  if (openIndex >= 0) {
+    const afterOpen = content.slice(openIndex + openTag.length);
+    const closeIndex = afterOpen.indexOf("</USER_SETTINGS_CHANGE>");
+    return closeIndex >= 0 ? afterOpen.slice(0, closeIndex) : afterOpen;
+  }
+  // Never infer a model switch from ordinary user prompts wrapped in
+  // <USER_REQUEST> when no <USER_SETTINGS_CHANGE> block is present.
+  if (content.includes("<USER_REQUEST>")) return null;
+  return content;
+}
+
 /** agy records model changes as a USER_INPUT settings notice. */
 export function modelFromSettingsChange(content: string): string | null {
-  const start = content.indexOf("Model Selection");
+  const region = extractSettingsChangeRegion(content);
+  if (!region) return null;
+  const noticeIndex = region.toLowerCase().indexOf("changed setting");
+  if (noticeIndex < 0) return null;
+  const start = region.indexOf("Model Selection", noticeIndex);
   if (start < 0) return null;
-  const rest = content.slice(start);
+  const rest = region.slice(start);
   const to = rest.indexOf(" to ");
   if (to < 0) return null;
   const tail = rest.slice(to + 4);
@@ -166,10 +221,7 @@ export function modelFromSettingsChange(content: string): string | null {
     }
   }
   let model = tail.slice(0, end).trim();
-  model = model
-    .replace(/^`+|`+$/g, "")
-    .replace(/[.]+$/, "")
-    .trim();
+  model = trimTrailingSeparators(trimWrappingChar(model, "`"), ".").trim();
   if (!model || model.toLowerCase() === "none") return null;
   return model;
 }
@@ -224,8 +276,37 @@ export class AgyParser implements IParser {
         );
   }
 
+  private get desktopBrainRootKey(): string {
+    return canonicalPathKey(
+      join(
+        this.options.homeDir ?? homedir(),
+        ".gemini",
+        "antigravity",
+        "brain",
+      ),
+    );
+  }
+
+  private isDesktopOwnedConversation(
+    brainRoot: string,
+    sessionId: string,
+  ): boolean {
+    if (canonicalPathKey(brainRoot) !== this.desktopBrainRootKey) return false;
+    // Antigravity Desktop owns ~/.gemini/antigravity/conversations/<id>.db via
+    // the `antigravity` parser. Skip its exported brain transcript to avoid
+    // double-counting the same conversation under both `agy` and `antigravity`.
+    return existsSync(
+      join(dirname(brainRoot), "conversations", `${sessionId}.db`),
+    );
+  }
+
   isInstalled(): boolean {
-    return this.brainRoots.some((root) => existsSync(root));
+    const desktopKey = this.desktopBrainRootKey;
+    for (const root of this.brainRoots) {
+      if (canonicalPathKey(root) === desktopKey) continue;
+      if (existsSync(root)) return true;
+    }
+    return this.sourceFiles().length > 0;
   }
 
   private sourceFiles(): SourceFile[] {
@@ -237,6 +318,7 @@ export class AgyParser implements IParser {
         .sort();
       for (const filePath of transcripts) {
         const sessionId = sessionIdFromTranscript(filePath, brainRoot);
+        if (this.isDesktopOwnedConversation(brainRoot, sessionId)) continue;
         // The same conversation can be visible through more than one profile.
         // Root order is the precedence order, matching agy's own session list.
         if (seenSessions.has(sessionId)) continue;
@@ -285,6 +367,9 @@ export class AgyParser implements IParser {
           !Number.isSafeInteger(step) ||
           step < 0
         ) {
+          if (record.type === "PLANNER_RESPONSE" && record.status === "DONE") {
+            partial = true;
+          }
           continue;
         }
         // The exporter rewrites a step as it progresses. Only the last row for
@@ -301,12 +386,15 @@ export class AgyParser implements IParser {
       for (const [, record] of ordered) {
         if (record.type === "USER_INPUT") {
           const cwd = getString(record.cwd);
-          if (cwd) project = basename(cwd.replace(/[\\/]+$/, "")) || project;
+          if (cwd) project = pathLeaf(cwd) || project;
           const content = getString(record.content);
           const selected = content ? modelFromSettingsChange(content) : null;
           if (selected) currentModel = selected;
+          const hasUserRequest = content
+            ? content.includes("<USER_REQUEST>")
+            : false;
           const timestamp = parseTimestamp(record.created_at);
-          if (timestamp && !selected) {
+          if (timestamp && (!selected || hasUserRequest)) {
             sessionEvents.push({
               sessionId,
               source: TOOL_ID,
@@ -321,8 +409,22 @@ export class AgyParser implements IParser {
           continue;
         }
 
+        const inputTokens = tokenCount(record.input_tokens);
+        // agy's output count already includes thinking; reasoning stays 0.
+        const outputTokens = tokenCount(record.output_tokens);
+        const cachedTokens = tokenCount(record.cache_read_tokens);
+        const cacheCreationTokens = tokenCount(record.cache_write_tokens);
         const timestamp = parseTimestamp(record.created_at);
-        if (!timestamp) continue;
+        if (!timestamp) {
+          const invalidOrNonzero =
+            Number.isNaN(inputTokens) ||
+            Number.isNaN(outputTokens) ||
+            Number.isNaN(cachedTokens) ||
+            Number.isNaN(cacheCreationTokens) ||
+            inputTokens + outputTokens + cachedTokens + cacheCreationTokens > 0;
+          if (invalidOrNonzero) partial = true;
+          continue;
+        }
         sessionEvents.push({
           sessionId,
           source: TOOL_ID,
@@ -342,12 +444,11 @@ export class AgyParser implements IParser {
           model,
           project,
           timestamp,
-          inputTokens: tokenCount(record.input_tokens),
-          // agy's output count already includes thinking; reasoning stays 0.
-          outputTokens: tokenCount(record.output_tokens),
+          inputTokens,
+          outputTokens,
           reasoningTokens: 0,
-          cachedTokens: tokenCount(record.cache_read_tokens),
-          cacheCreationTokens: tokenCount(record.cache_write_tokens),
+          cachedTokens,
+          cacheCreationTokens,
         };
         if (hasInvalidTokenCounts(entry)) {
           partial = true;
