@@ -1,5 +1,6 @@
 type PricingProviderRule = {
   providerId: string;
+  fallbackProviderIds?: readonly string[];
   matches: (candidate: string) => boolean;
 };
 
@@ -30,14 +31,17 @@ export const OFFICIAL_PRICING_PROVIDER_RULES: PricingProviderRule[] = [
   },
   {
     providerId: "moonshotai",
+    fallbackProviderIds: ["moonshotai-cn"],
     matches: (candidate) => candidate.startsWith("kimi-"),
   },
   {
     providerId: "zai",
+    fallbackProviderIds: ["zhipuai"],
     matches: (candidate) => candidate.startsWith("glm-"),
   },
   {
     providerId: "alibaba",
+    fallbackProviderIds: ["alibaba-cn"],
     matches: (candidate) =>
       candidate.startsWith("qwen") ||
       candidate.startsWith("qwq-") ||
@@ -45,7 +49,14 @@ export const OFFICIAL_PRICING_PROVIDER_RULES: PricingProviderRule[] = [
   },
   {
     providerId: "minimax",
+    fallbackProviderIds: ["minimax-cn"],
     matches: (candidate) => candidate.startsWith("minimax-"),
+  },
+  {
+    providerId: "stepfun-ai",
+    fallbackProviderIds: ["stepfun"],
+    matches: (candidate) =>
+      candidate.startsWith("step-") || candidate.startsWith("stepaudio-"),
   },
   {
     providerId: "xai",
@@ -66,6 +77,23 @@ export const OFFICIAL_PRICING_PROVIDER_RULES: PricingProviderRule[] = [
     matches: (candidate) =>
       candidate.startsWith("command-") || candidate.startsWith("embed-"),
   },
+  {
+    providerId: "xiaomi",
+    matches: (candidate) => candidate.startsWith("mimo-"),
+  },
+  {
+    providerId: "meta",
+    matches: (candidate) => candidate.startsWith("muse-"),
+  },
+  {
+    providerId: "volcengine",
+    matches: (candidate) => candidate.startsWith("doubao-"),
+  },
+  {
+    providerId: "perplexity",
+    matches: (candidate) =>
+      candidate === "sonar" || candidate.startsWith("sonar-"),
+  },
 ];
 
 /**
@@ -74,5 +102,8 @@ export const OFFICIAL_PRICING_PROVIDER_RULES: PricingProviderRule[] = [
  * over half of the 2 MB data cache entry limit.
  */
 export const OFFICIAL_PRICING_PROVIDER_IDS: ReadonlySet<string> = new Set(
-  OFFICIAL_PRICING_PROVIDER_RULES.map((rule) => rule.providerId),
+  OFFICIAL_PRICING_PROVIDER_RULES.flatMap((rule) => [
+    rule.providerId,
+    ...(rule.fallbackProviderIds ?? []),
+  ]),
 );

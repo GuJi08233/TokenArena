@@ -7,6 +7,7 @@ import {
   resolveOfficialPricingMatch,
   resolveOfficialPricingProvider,
   resolveOfficialPricingProviderId,
+  resolveOfficialPricingProviderIds,
 } from "./resolve";
 
 const catalog: PricingCatalog = new Map([
@@ -189,12 +190,171 @@ const catalog: PricingCatalog = new Map([
       ]),
     },
   ],
+  [
+    "stepfun-ai",
+    {
+      id: "stepfun-ai",
+      name: "StepFun (Global)",
+      modelsByLower: new Map([
+        [
+          "step-5",
+          {
+            id: "step-5",
+            name: "Step 5",
+            cost: { input: 1, output: 2.7, cache_read: 0.1 },
+          },
+        ],
+        [
+          "step-5-preview",
+          {
+            id: "step-5-preview",
+            name: "Step 5 Preview",
+            cost: { input: 1, output: 2.7, cache_read: 0.1 },
+          },
+        ],
+        [
+          "step-tts-2",
+          {
+            id: "step-tts-2",
+            name: "Step TTS 2",
+            cost: null,
+          },
+        ],
+        [
+          "step-overseas-unpriced",
+          {
+            id: "step-overseas-unpriced",
+            name: "Step Overseas Unpriced",
+            cost: null,
+          },
+        ],
+      ]),
+    },
+  ],
+  [
+    "stepfun",
+    {
+      id: "stepfun",
+      name: "StepFun (China)",
+      modelsByLower: new Map([
+        [
+          "step-5",
+          {
+            id: "step-5",
+            name: "Step 5",
+            cost: { input: 1.05, output: 3, cache_read: 0.105 },
+          },
+        ],
+        [
+          "step-cn-only",
+          {
+            id: "step-cn-only",
+            name: "Step CN Only",
+            cost: { input: 0.2, output: 0.8 },
+          },
+        ],
+        [
+          "step-overseas-unpriced",
+          {
+            id: "step-overseas-unpriced",
+            name: "Step Overseas Unpriced",
+            cost: { input: 0.5, output: 1.5 },
+          },
+        ],
+      ]),
+    },
+  ],
+  [
+    "xiaomi",
+    {
+      id: "xiaomi",
+      name: "Xiaomi",
+      modelsByLower: new Map([
+        [
+          "mimo-v2.6-pro",
+          {
+            id: "mimo-v2.6-pro",
+            name: "MiMo V2.6 Pro",
+            cost: { input: 0.435, output: 0.87, cache_read: 0.0036 },
+          },
+        ],
+      ]),
+    },
+  ],
+  [
+    "meta",
+    {
+      id: "meta",
+      name: "Meta",
+      modelsByLower: new Map([
+        [
+          "muse-spark-1.1",
+          {
+            id: "muse-spark-1.1",
+            name: "Muse Spark 1.1",
+            cost: { input: 1.25, output: 4.25, cache_read: 0.15 },
+          },
+        ],
+      ]),
+    },
+  ],
+  [
+    "volcengine",
+    {
+      id: "volcengine",
+      name: "Volcengine Ark",
+      modelsByLower: new Map([
+        [
+          "doubao-seed-1-6",
+          {
+            id: "doubao-seed-1-6",
+            name: "Doubao Seed 1.6",
+            cost: { input: 0.11, output: 0.27 },
+          },
+        ],
+      ]),
+    },
+  ],
 ]);
 
 describe("resolveOfficialPricingProviderId", () => {
   it("normalizes model casing before resolving the official provider", () => {
     expect(resolveOfficialPricingProviderId("MiniMax-M2.5")).toBe("minimax");
     expect(resolveOfficialPricingProviderId("Qwen-Plus")).toBe("alibaba");
+    expect(resolveOfficialPricingProviderId("step-5")).toBe("stepfun-ai");
+    expect(resolveOfficialPricingProviderId("stepaudio-2.5-chat")).toBe(
+      "stepfun-ai",
+    );
+    expect(resolveOfficialPricingProviderId("mimo-v2.6-pro")).toBe("xiaomi");
+    expect(resolveOfficialPricingProviderId("muse-spark-1.1")).toBe("meta");
+    expect(resolveOfficialPricingProviderId("doubao-seed-1-6")).toBe(
+      "volcengine",
+    );
+    expect(resolveOfficialPricingProviderId("sonar")).toBe("perplexity");
+    expect(resolveOfficialPricingProviderId("sonar-pro")).toBe("perplexity");
+  });
+
+  it("returns overseas-first priority lists for dual-region providers", () => {
+    expect(resolveOfficialPricingProviderIds("step-5")).toEqual([
+      "stepfun-ai",
+      "stepfun",
+    ]);
+    expect(resolveOfficialPricingProviderIds("kimi-k2.5")).toEqual([
+      "moonshotai",
+      "moonshotai-cn",
+    ]);
+    expect(resolveOfficialPricingProviderIds("glm-5")).toEqual([
+      "zai",
+      "zhipuai",
+    ]);
+    expect(resolveOfficialPricingProviderIds("qwen-plus")).toEqual([
+      "alibaba",
+      "alibaba-cn",
+    ]);
+    expect(resolveOfficialPricingProviderIds("minimax-m2.5")).toEqual([
+      "minimax",
+      "minimax-cn",
+    ]);
   });
 });
 
@@ -207,6 +367,48 @@ describe("resolveOfficialPricingMatch", () => {
         providerId: "moonshotai",
         modelId: "kimi-k2.5",
         modelName: "Kimi K2.5",
+      }),
+    );
+  });
+
+  it("matches step-5, step-5-preview, and guji/step-5 to overseas StepFun (Global) pricing", () => {
+    for (const rawModel of ["step-5", "step-5-preview", "guji/step-5"]) {
+      const match = resolveOfficialPricingMatch(catalog, rawModel);
+      expect(match).toEqual(
+        expect.objectContaining({
+          providerId: "stepfun-ai",
+          providerName: "StepFun (Global)",
+          cost: { input: 1, output: 2.7, cache_read: 0.1 },
+        }),
+      );
+    }
+  });
+
+  it("falls back to domestic provider for CN-only models or unpriced overseas models", () => {
+    expect(resolveOfficialPricingMatch(catalog, "step-cn-only")).toEqual(
+      expect.objectContaining({
+        providerId: "stepfun",
+        providerName: "StepFun (China)",
+        modelId: "step-cn-only",
+        cost: { input: 0.2, output: 0.8 },
+      }),
+    );
+
+    expect(
+      resolveOfficialPricingMatch(catalog, "step-overseas-unpriced"),
+    ).toEqual(
+      expect.objectContaining({
+        providerId: "stepfun",
+        providerName: "StepFun (China)",
+        cost: { input: 0.5, output: 1.5 },
+      }),
+    );
+
+    expect(resolveOfficialPricingMatch(catalog, "step-tts-2")).toEqual(
+      expect.objectContaining({
+        providerId: "stepfun-ai",
+        modelId: "step-tts-2",
+        cost: null,
       }),
     );
   });

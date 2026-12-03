@@ -141,18 +141,22 @@ function buildEffortAliases(candidate: string) {
   return [base];
 }
 
-export function resolveOfficialPricingProviderId(rawModel: string) {
+export function resolveOfficialPricingProviderIds(rawModel: string): string[] {
   const candidates = buildModelLookupCandidates(rawModel);
 
   for (const rule of OFFICIAL_PRICING_PROVIDER_RULES) {
     for (const candidate of candidates) {
       if (rule.matches(candidate)) {
-        return rule.providerId;
+        return [rule.providerId, ...(rule.fallbackProviderIds ?? [])];
       }
     }
   }
 
-  return null;
+  return [];
+}
+
+export function resolveOfficialPricingProviderId(rawModel: string) {
+  return resolveOfficialPricingProviderIds(rawModel)[0] ?? null;
 }
 
 export function resolveOfficialPricingProvider(
@@ -163,20 +167,17 @@ export function resolveOfficialPricingProvider(
     return null;
   }
 
-  const providerId = resolveOfficialPricingProviderId(rawModel);
-  if (!providerId) {
-    return null;
+  for (const providerId of resolveOfficialPricingProviderIds(rawModel)) {
+    const provider = catalog.get(providerId);
+    if (provider) {
+      return {
+        providerId,
+        providerName: provider.name,
+      };
+    }
   }
 
-  const provider = catalog.get(providerId);
-  if (!provider) {
-    return null;
-  }
-
-  return {
-    providerId,
-    providerName: provider.name,
-  };
+  return null;
 }
 
 function findCatalogModel(
@@ -210,27 +211,38 @@ export function resolveOfficialPricingMatch(
     return null;
   }
 
-  const providerId = resolveOfficialPricingProviderId(rawModel);
-  if (!providerId) {
+  const providerIds = resolveOfficialPricingProviderIds(rawModel);
+  if (providerIds.length === 0) {
     return null;
   }
 
-  const match = findCatalogModel(
-    catalog,
-    providerId,
-    buildModelLookupCandidates(rawModel),
-  );
-  if (!match) {
-    return null;
+  const candidates = buildModelLookupCandidates(rawModel);
+  let unpricedFallback: PricingModelMatch | null = null;
+
+  for (const providerId of providerIds) {
+    const match = findCatalogModel(catalog, providerId, candidates);
+    if (!match) {
+      continue;
+    }
+
+    const resolved: PricingModelMatch = {
+      providerId,
+      providerName: match.providerName,
+      modelId: match.model.id,
+      modelName: match.model.name,
+      cost: match.model.cost,
+    };
+
+    if (match.model.cost != null) {
+      return resolved;
+    }
+
+    if (!unpricedFallback) {
+      unpricedFallback = resolved;
+    }
   }
 
-  return {
-    providerId,
-    providerName: match.providerName,
-    modelId: match.model.id,
-    modelName: match.model.name,
-    cost: match.model.cost,
-  };
+  return unpricedFallback;
 }
 
 export function estimateCostUsd(
