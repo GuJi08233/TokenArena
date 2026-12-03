@@ -3,6 +3,7 @@ import {
   type PricingCatalog,
   type PricingCatalogModel,
   type PricingCost,
+  stripDateSnapshotSuffix,
 } from "./catalog";
 import { OFFICIAL_PRICING_PROVIDER_RULES } from "./providers";
 
@@ -19,7 +20,10 @@ const EFFORT_SUFFIX_MODEL_PREFIXES = [
   "o3-",
   "o4-",
   "grok-",
+  "deepseek-",
 ];
+const DEEPSEEK_MODEL_PREFIX = "deepseek-";
+const DEEPSEEK_DASHED_VERSION_PATTERN = /^(deepseek-v\d+)-(\d+)(?=-|$)/;
 const BARE_BASE_ALLOWED_PREFIXES = new Set(["o1-", "o3-", "o4-"]);
 const VERSION_DOT_PATTERN = /(\d)\.(?=\d)/g;
 
@@ -81,12 +85,45 @@ export function buildModelLookupCandidates(rawModel: string) {
     for (const alias of buildClaudeAliases(candidate)) {
       seen.add(alias);
     }
+    for (const alias of buildDeepSeekAliases(candidate)) {
+      seen.add(alias);
+    }
     for (const alias of buildEffortAliases(candidate)) {
       seen.add(alias);
     }
   }
 
+  // Strip trailing date-snapshot suffixes (e.g. `-1017`, `-20250514`,
+  // `-2024-11-20`) after exact and effort aliases so a real dated catalog
+  // entry always wins before falling back to the base model.
+  for (const candidate of Array.from(seen)) {
+    const stripped = stripDateSnapshotSuffix(candidate);
+    if (stripped) {
+      seen.add(stripped);
+      for (const alias of buildClaudeAliases(stripped)) {
+        seen.add(alias);
+      }
+      for (const alias of buildDeepSeekAliases(stripped)) {
+        seen.add(alias);
+      }
+    }
+  }
+
   return Array.from(seen);
+}
+
+/**
+ * Some routers spell DeepSeek minor versions with dashes (`deepseek-v4-1-flash`)
+ * instead of dots (`deepseek-v4.1-flash`). Try the exact name first, then the
+ * dotted version alias.
+ */
+function buildDeepSeekAliases(candidate: string) {
+  if (!candidate.startsWith(DEEPSEEK_MODEL_PREFIX)) {
+    return [];
+  }
+
+  const dotted = candidate.replace(DEEPSEEK_DASHED_VERSION_PATTERN, "$1.$2");
+  return dotted !== candidate ? [dotted] : [];
 }
 
 /**

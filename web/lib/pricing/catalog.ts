@@ -10,9 +10,33 @@ export const PRIMARY_PRICING_MANIFEST_URL =
 export const FALLBACK_PRICING_CATALOG_URL = "https://models.dev/api.json";
 
 const PRICING_CATALOG_REVALIDATE_SECONDS = 60 * 60 * 12;
-const PRICING_CATALOG_CACHE_KEY = "pricing-catalog-v2";
+const PRICING_CATALOG_CACHE_KEY = "pricing-catalog-v3";
 const PRICING_CATALOG_FETCH_TIMEOUT_MS = 15_000;
 const PRICING_MANIFEST_FETCH_TIMEOUT_MS = 5_000;
+
+const DATE_SNAPSHOT_SUFFIX_PATTERNS = [
+  /-20\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])$/,
+  /-20\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$/,
+  /-(?:0[1-9]|1[0-2])-20\d{2}$/,
+  /-2\d(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$/,
+  /-(?:(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])|2[3-9](?:0[1-9]|1[0-2]))$/,
+] as const;
+
+/**
+ * Strip a single trailing date-snapshot suffix (e.g. `-1017`, `-0813`,
+ * `-20250514`, `-2024-11-20`, `-260915`) while refusing to reduce a model id
+ * down to a bare single-segment family prefix.
+ */
+export function stripDateSnapshotSuffix(candidate: string): string | null {
+  for (const pattern of DATE_SNAPSHOT_SUFFIX_PATTERNS) {
+    const stripped = candidate.replace(pattern, "");
+    if (stripped !== candidate && stripped.includes("-")) {
+      return stripped;
+    }
+  }
+
+  return null;
+}
 
 const DEFAULT_PRICING_EXCHANGE_RATES: Readonly<Record<string, number>> = {
   CNY: 7.3,
@@ -65,6 +89,8 @@ type RawCatalogPayload = Record<
       {
         id?: string;
         name?: string;
+        canonical_model_id?: string | null;
+        status?: string | null;
         cost?: RawPricingCost | null;
       }
     >;
@@ -165,9 +191,19 @@ export function createPricingCatalogSnapshot(
 
     const providerName = providerValue.name ?? providerId;
     const serializedModels: SerializedPricingCatalogModel[] = [];
+    const seenLookupKeys = new Set<string>();
     const rawModels = providerValue.models;
 
     if (rawModels && typeof rawModels === "object") {
+      const parsedEntries: Array<{
+        lookupKey: string;
+        modelId: string;
+        modelNameOverride: string | null;
+        cost: PricingCost | null;
+        canonicalKey: string | null;
+        deprecated: boolean;
+      }> = [];
+
       for (const [modelKey, modelValue] of Object.entries(rawModels)) {
         if (!modelValue || typeof modelValue !== "object") {
           continue;
@@ -180,13 +216,73 @@ export function createPricingCatalogSnapshot(
         }
 
         const modelName = modelValue.name ?? modelId;
+        const modelNameOverride = modelName === modelId ? null : modelName;
+        const cost = normalizePricingCost(modelValue.cost, exchangeRates);
+        const rawCanonical =
+          typeof modelValue.canonical_model_id === "string"
+            ? modelValue.canonical_model_id
+            : "";
+        const canonicalSegment = rawCanonical.includes("/")
+          ? (rawCanonical.split("/").at(-1) ?? "")
+          : rawCanonical;
+        const canonicalKey = normalizeModelLookupKey(canonicalSegment) || null;
 
-        serializedModels.push([
+        serializedModels.push([lookupKey, modelId, modelNameOverride, cost]);
+        seenLookupKeys.add(lookupKey);
+        parsedEntries.push({
           lookupKey,
           modelId,
-          modelName === modelId ? null : modelName,
-          normalizePricingCost(modelValue.cost, exchangeRates),
+          modelNameOverride,
+          cost,
+          canonicalKey,
+          deprecated: modelValue.status === "deprecated",
+        });
+      }
+
+      // Secondary aliases (canonical_model_id and date-stripped base names)
+      // never overwrite an exact catalog model id. Prefer active, priced, and
+      // newest snapshot entries when multiple models share an alias.
+      const prioritizedEntries = parsedEntries.toSorted((left, right) => {
+        const leftPriced = left.cost !== null ? 1 : 0;
+        const rightPriced = right.cost !== null ? 1 : 0;
+        if (rightPriced !== leftPriced) {
+          return rightPriced - leftPriced;
+        }
+
+        const leftActive = left.deprecated ? 0 : 1;
+        const rightActive = right.deprecated ? 0 : 1;
+        if (rightActive !== leftActive) {
+          return rightActive - leftActive;
+        }
+
+        return right.lookupKey.localeCompare(left.lookupKey);
+      });
+
+      const registerAlias = (
+        aliasKey: string | null,
+        entry: (typeof parsedEntries)[number],
+      ) => {
+        if (!aliasKey || seenLookupKeys.has(aliasKey)) {
+          return;
+        }
+        seenLookupKeys.add(aliasKey);
+        serializedModels.push([
+          aliasKey,
+          entry.modelId,
+          entry.modelNameOverride,
+          entry.cost,
         ]);
+      };
+
+      for (const entry of prioritizedEntries) {
+        registerAlias(entry.canonicalKey, entry);
+      }
+
+      for (const entry of prioritizedEntries) {
+        registerAlias(stripDateSnapshotSuffix(entry.lookupKey), entry);
+        if (entry.canonicalKey) {
+          registerAlias(stripDateSnapshotSuffix(entry.canonicalKey), entry);
+        }
       }
     }
 

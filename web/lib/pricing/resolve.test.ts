@@ -315,6 +315,41 @@ const catalog: PricingCatalog = new Map([
       ]),
     },
   ],
+  [
+    "deepseek",
+    {
+      id: "deepseek",
+      name: "DeepSeek",
+      modelsByLower: new Map([
+        [
+          "deepseek-v4.1-flash",
+          {
+            id: "deepseek-flash",
+            name: "DeepSeek V4.1 Flash 1017",
+            cost: {
+              input: 0.15,
+              output: 0.6,
+              reasoning: 0.6,
+              cache_read: 0.003,
+            },
+          },
+        ],
+        [
+          "deepseek-v4-pro",
+          {
+            id: "deepseek-v4-pro",
+            name: "DeepSeek V4 Pro",
+            cost: {
+              input: 0.66,
+              output: 1.98,
+              reasoning: 1.98,
+              cache_read: 0.022,
+            },
+          },
+        ],
+      ]),
+    },
+  ],
 ]);
 
 describe("resolveOfficialPricingProviderId", () => {
@@ -656,5 +691,60 @@ describe("Effort suffix aliases", () => {
     ]);
     expect(buildModelLookupCandidates("gemini-high")).toEqual(["gemini-high"]);
     expect(buildModelLookupCandidates("claude-high")).toEqual(["claude-high"]);
+  });
+});
+
+describe("Date snapshot and DeepSeek aliases", () => {
+  it.each([
+    ["deepseek-v4.1-flash-1017", "deepseek-flash", 0.15],
+    ["deepseek-v4.1-flash-0910", "deepseek-flash", 0.15],
+    ["deepseek-v4-1-flash-1017", "deepseek-flash", 0.15],
+    ["deepseek-v4-1-flash-261017", "deepseek-flash", 0.15],
+    ["deepseek/deepseek-v4.1-flash-1017", "deepseek-flash", 0.15],
+    ["deepseek-v4.1-flash-1017-high", "deepseek-flash", 0.15],
+    ["deepseek-v4-pro-0813", "deepseek-v4-pro", 0.66],
+    ["claude-opus-4-6-20260514", "claude-opus-4-6", 5],
+    ["gpt-5.4-2026-03-05", "gpt-5.4", 2.5],
+  ])("resolves dated snapshot %s to %s", (rawModel, expectedModelId, expectedInput) => {
+    const match = resolveOfficialPricingMatch(catalog, rawModel);
+    expect(match?.modelId).toBe(expectedModelId);
+    expect(match?.cost?.input).toBe(expectedInput);
+  });
+
+  it("prefers an exact dated catalog entry over the date-stripped base model", () => {
+    const datedCatalog: PricingCatalog = new Map([
+      [
+        "deepseek",
+        {
+          id: "deepseek",
+          name: "DeepSeek",
+          modelsByLower: new Map([
+            [
+              "deepseek-v4.1-flash",
+              {
+                id: "deepseek-v4.1-flash",
+                name: "Base",
+                cost: { input: 0.1, output: 0.4 },
+              },
+            ],
+            [
+              "deepseek-v4.1-flash-1017",
+              {
+                id: "deepseek-v4.1-flash-1017",
+                name: "Dated",
+                cost: { input: 0.15, output: 0.6 },
+              },
+            ],
+          ]),
+        },
+      ],
+    ]);
+
+    const match = resolveOfficialPricingMatch(
+      datedCatalog,
+      "deepseek-v4.1-flash-1017",
+    );
+    expect(match?.modelId).toBe("deepseek-v4.1-flash-1017");
+    expect(match?.cost?.input).toBe(0.15);
   });
 });

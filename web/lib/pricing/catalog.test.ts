@@ -14,6 +14,7 @@ import {
   normalizePricingCost,
   PRIMARY_PRICING_CATALOG_URL,
   PRIMARY_PRICING_MANIFEST_URL,
+  stripDateSnapshotSuffix,
 } from "./catalog";
 
 describe("pricing catalog snapshot", () => {
@@ -292,6 +293,121 @@ describe("pricing catalog snapshot", () => {
         { CNY: 7.3 },
       ),
     ).toBeNull();
+  });
+
+  it("indexes canonical_model_id and date-stripped aliases without overwriting exact catalog ids", () => {
+    const snapshot = createPricingCatalogSnapshot({
+      deepseek: {
+        id: "deepseek",
+        name: "DeepSeek",
+        models: {
+          "deepseek-v4-flash": {
+            id: "deepseek-v4-flash",
+            name: "DeepSeek V4 Flash",
+            status: "deprecated",
+            canonical_model_id: "deepseek/deepseek-v4.1-flash-1017",
+            cost: { input: 0.15, output: 0.6, cache_read: 0.003 },
+          },
+          "deepseek-flash": {
+            id: "deepseek-flash",
+            name: "DeepSeek V4.1 Flash 1017",
+            canonical_model_id: "deepseek/deepseek-v4.1-flash-1017",
+            cost: { input: 0.15, output: 0.6, cache_read: 0.003 },
+          },
+          "deepseek-v4-pro": {
+            id: "deepseek-v4-pro",
+            name: "DeepSeek V4 Pro",
+            canonical_model_id: "deepseek/deepseek-v4-pro-0813",
+            cost: { input: 0.66, output: 1.98, cache_read: 0.022 },
+          },
+        },
+      },
+      zai: {
+        id: "zai",
+        name: "Z.AI",
+        models: {
+          "glm-5.3-flash": {
+            id: "glm-5.3-flash",
+            name: "GLM 5.3 Flash",
+            cost: { input: 0.1, output: 0.4 },
+          },
+          "glm-5.3-flashx": {
+            id: "glm-5.3-flashx",
+            name: "GLM 5.3 FlashX",
+            canonical_model_id: "zhipuai/glm-5.3-flash",
+            cost: { input: 0.5, output: 2 },
+          },
+        },
+      },
+      volcengine: {
+        id: "volcengine",
+        name: "Volcengine Ark",
+        models: {
+          "doubao-seed-2-1-pro-260628": {
+            id: "doubao-seed-2-1-pro-260628",
+            cost: { input: 0.2, output: 0.8 },
+          },
+          "doubao-seed-2-1-pro-260915": {
+            id: "doubao-seed-2-1-pro-260915",
+            cost: { input: 0.3, output: 1.2 },
+          },
+        },
+      },
+    });
+
+    const catalog = hydratePricingCatalogSnapshot(snapshot);
+    const deepseek = catalog.get("deepseek")?.modelsByLower;
+
+    // Active entry wins over deprecated entry for shared canonical_model_id.
+    expect(deepseek?.get("deepseek-v4.1-flash-1017")).toEqual({
+      id: "deepseek-flash",
+      name: "DeepSeek V4.1 Flash 1017",
+      cost: { input: 0.15, output: 0.6, cache_read: 0.003 },
+    });
+    expect(deepseek?.get("deepseek-v4.1-flash")).toEqual({
+      id: "deepseek-flash",
+      name: "DeepSeek V4.1 Flash 1017",
+      cost: { input: 0.15, output: 0.6, cache_read: 0.003 },
+    });
+    expect(deepseek?.get("deepseek-v4-pro-0813")?.id).toBe("deepseek-v4-pro");
+
+    // Exact modelId must never be overwritten by another model's canonical alias.
+    expect(catalog.get("zai")?.modelsByLower.get("glm-5.3-flash")).toEqual({
+      id: "glm-5.3-flash",
+      name: "GLM 5.3 Flash",
+      cost: { input: 0.1, output: 0.4 },
+    });
+
+    // When multiple dated snapshots share a base name, the newest snapshot wins.
+    expect(
+      catalog.get("volcengine")?.modelsByLower.get("doubao-seed-2-1-pro")?.id,
+    ).toBe("doubao-seed-2-1-pro-260915");
+  });
+
+  it("strips only valid date-snapshot suffixes", () => {
+    expect(stripDateSnapshotSuffix("deepseek-v4.1-flash-1017")).toBe(
+      "deepseek-v4.1-flash",
+    );
+    expect(stripDateSnapshotSuffix("deepseek-v4-pro-0813")).toBe(
+      "deepseek-v4-pro",
+    );
+    expect(stripDateSnapshotSuffix("claude-opus-4-6-20260514")).toBe(
+      "claude-opus-4-6",
+    );
+    expect(stripDateSnapshotSuffix("gpt-4o-2024-11-20")).toBe("gpt-4o");
+    expect(stripDateSnapshotSuffix("step-3.5-flash-2603")).toBe(
+      "step-3.5-flash",
+    );
+    expect(stripDateSnapshotSuffix("doubao-seed-2-1-pro-260915")).toBe(
+      "doubao-seed-2-1-pro",
+    );
+    expect(stripDateSnapshotSuffix("deep-research-preview-04-2026")).toBe(
+      "deep-research-preview",
+    );
+
+    expect(stripDateSnapshotSuffix("glm-4-32b-128k")).toBeNull();
+    expect(stripDateSnapshotSuffix("gpt-4.1-2025")).toBeNull();
+    expect(stripDateSnapshotSuffix("deepseek-1017")).toBeNull();
   });
 });
 
