@@ -9,7 +9,11 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { useRouter } from "@/i18n/navigation";
-import { formatTokenCount, formatUsdAmount } from "@/lib/usage/format";
+import {
+  formatTokenCount,
+  formatUsdAmount,
+  getCacheHitRate,
+} from "@/lib/usage/format";
 import type {
   BreakdownRow,
   UsageBreakdowns,
@@ -50,6 +54,7 @@ type BreakdownChartDatum = {
   share: number;
   totalTokens: number;
   estimatedCostUsd: number;
+  cacheHitRate: number | null;
   totalSeconds: number;
   sessions: number;
   messages: number;
@@ -228,6 +233,7 @@ function toChartData(
       share: getMetricShare(rows, row, metric),
       totalTokens: row.totalTokens,
       estimatedCostUsd: row.estimatedCostUsd,
+      cacheHitRate: getCacheHitRate(row),
       totalSeconds: row.totalSeconds,
       sessions: row.sessions,
       messages: row.messages,

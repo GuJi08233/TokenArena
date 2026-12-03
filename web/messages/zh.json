@@ -286,7 +286,13 @@
       "totalTokens": "总 Tokens",
       "tokenCompositionOpen": "查看 Token 构成明细",
       "tokenCompositionTitle": "Token 构成明细",
-      "tokenCompositionInline": "入 {input} · 出 {output} · 缓 {cache}",
+      "tokenCompositionInline": "输入 {input} · 输出 {output} · 缓存 {cache}",
+      "inlineInput": "输入 {value}",
+      "inlineOutput": "输出 {value}",
+      "inlineCache": "缓存 {value}",
+      "inlineCacheWithHitRate": "缓存 {value}（命中率 {hitRate}）",
+      "cacheHitRate": "缓存命中率",
+      "cacheHitRateFormula": "缓存命中率 = 缓存读取 ÷（输入 + 缓存写入 + 缓存读取）",
       "inputTokens": "输入 Tokens",
       "outputTokens": "输出 Tokens",
       "reasoningTokens": "推理 Tokens",
@@ -339,7 +345,8 @@
       "cost": "预估费用",
       "totalTime": "总时长",
       "emptyCost": "这个时间范围内没有可定价的模型使用数据。",
-      "cacheCreation": "缓存写入"
+      "cacheCreation": "缓存写入",
+      "cacheHitRate": "缓存命中率"
     },
     "hourlyHeatmap": {
       "title": "分时活跃",
@@ -444,7 +451,8 @@
         "userMessages": "用户消息数",
         "share": "占比",
         "reasoning": "推理 {value}",
-        "cacheCreation": "缓存写入"
+        "cacheCreation": "缓存写入",
+        "cacheHitRate": "缓存命中率"
       }
     },
     "sessions": {
@@ -464,12 +472,33 @@
         "output": "输出",
         "reasoning": "推理",
         "cache": "缓存",
-        "cacheCreation": "缓存写入"
+        "cacheCreation": "缓存写入",
+        "cacheHitRate": "缓存命中率"
       },
       "pagination": {
         "prev": "上一页",
         "next": "下一页",
         "info": "第 {from}–{to} 条，共 {total} 条"
+      },
+      "detail": {
+        "title": "会话详情",
+        "openFor": "查看 {time} 的会话详情",
+        "sections": {
+          "basic": "基本信息",
+          "tokens": "Tokens 用量",
+          "activity": "费用与活跃度"
+        },
+        "startedAt": "开始时间",
+        "endedAt": "结束时间",
+        "sessionId": "会话 ID",
+        "copySessionId": "复制会话 ID",
+        "copiedSessionId": "已复制会话 ID",
+        "cacheRead": "缓存读取",
+        "totalTokens": "合计",
+        "activeTime": "活跃时长",
+        "totalTime": "总跨度",
+        "messages": "消息数",
+        "userMessages": "用户消息"
       }
     },
     "accountMenu": {

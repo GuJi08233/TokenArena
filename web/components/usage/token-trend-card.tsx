@@ -9,8 +9,10 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import {
   formatDuration,
+  formatPercentage,
   formatTokenCount,
   formatUsdAmount,
+  getCacheHitRate,
 } from "@/lib/usage/format";
 import type { TokenTrendPoint } from "@/lib/usage/types";
 import { TOKEN_TREND_SERIES } from "./token-trend-series";
@@ -62,6 +64,9 @@ const TOKEN_TREND_TOOLTIP_STYLES = {
   cacheCreation: {
     backgroundColor: TOKEN_TREND_SERIES[1].color,
   },
+  cacheHitRate: {
+    backgroundColor: TOKEN_TREND_SERIES[0].color,
+  },
   input: {
     backgroundColor: TOKEN_TREND_SERIES[2].color,
   },
@@ -83,7 +88,7 @@ type TokenTrendTooltipLabelKey = keyof typeof TOKEN_TREND_TOOLTIP_STYLES;
 
 type TokenTrendTooltipRow = {
   labelKey: TokenTrendTooltipLabelKey;
-  kind: "tokens" | "currency" | "duration";
+  kind: "tokens" | "currency" | "duration" | "percentage";
   value: number;
 };
 
@@ -96,6 +101,8 @@ function formatTooltipRowValue(
       return formatUsdAmount(row.value, locale);
     case "duration":
       return formatDuration(row.value);
+    case "percentage":
+      return formatPercentage(row.value, locale);
     default:
       return formatTokenCount(row.value);
   }
@@ -121,6 +128,8 @@ function getTooltipRows(
     ];
   }
 
+  const cacheHitRate = getCacheHitRate(point);
+
   return [
     { labelKey: "total", kind: "tokens", value: point.totalTokens },
     { labelKey: "cache", kind: "tokens", value: point.cachedTokens },
@@ -129,6 +138,15 @@ function getTooltipRows(
       kind: "tokens",
       value: point.cacheCreationTokens,
     },
+    ...(cacheHitRate !== null
+      ? [
+          {
+            labelKey: "cacheHitRate" as const,
+            kind: "percentage" as const,
+            value: cacheHitRate,
+          },
+        ]
+      : []),
     { labelKey: "input", kind: "tokens", value: point.inputTokens },
     { labelKey: "output", kind: "tokens", value: point.outputTokens },
     { labelKey: "reasoning", kind: "tokens", value: point.reasoningTokens },

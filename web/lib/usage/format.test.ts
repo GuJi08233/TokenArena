@@ -9,6 +9,7 @@ import {
   formatTokenCount,
   formatUsdAmount,
   formatUsdRatePerMillion,
+  getCacheHitRate,
 } from "./format";
 
 describe("usage format helpers", () => {
@@ -114,5 +115,87 @@ describe("formatDateTimeInput", () => {
     expect(formatDateTimeInput("2026-03-26T00:00:00.000Z", "UTC")).toBe(
       "2026-03-26T00:00",
     );
+  });
+});
+
+describe("getCacheHitRate", () => {
+  it("computes cachedTokens over inputTokens + cachedTokens when cacheCreationTokens is omitted or zero", () => {
+    expect(
+      getCacheHitRate({
+        inputTokens: 200,
+        cachedTokens: 800,
+      }),
+    ).toBeCloseTo(0.8);
+    expect(
+      getCacheHitRate({
+        inputTokens: 200,
+        cachedTokens: 800,
+        cacheCreationTokens: 0,
+      }),
+    ).toBeCloseTo(0.8);
+  });
+
+  it("includes cacheCreationTokens in the input-side denominator", () => {
+    expect(
+      getCacheHitRate({
+        inputTokens: 100,
+        cachedTokens: 700,
+        cacheCreationTokens: 200,
+      }),
+    ).toBeCloseTo(0.7);
+  });
+
+  it("returns 0 when cache read is zero and input is positive", () => {
+    expect(
+      getCacheHitRate({
+        inputTokens: 500,
+        cachedTokens: 0,
+        cacheCreationTokens: 100,
+      }),
+    ).toBe(0);
+  });
+
+  it("returns 1 for pure cache read tokens", () => {
+    expect(
+      getCacheHitRate({
+        inputTokens: 0,
+        cachedTokens: 500,
+        cacheCreationTokens: 0,
+      }),
+    ).toBe(1);
+  });
+
+  it("returns null when total input-side tokens are zero", () => {
+    expect(
+      getCacheHitRate({
+        inputTokens: 0,
+        cachedTokens: 0,
+        cacheCreationTokens: 0,
+      }),
+    ).toBeNull();
+  });
+
+  it("clamps negative counts safely to zero", () => {
+    expect(
+      getCacheHitRate({
+        inputTokens: -100,
+        cachedTokens: -50,
+        cacheCreationTokens: -10,
+      }),
+    ).toBeNull();
+    expect(
+      getCacheHitRate({
+        inputTokens: 300,
+        cachedTokens: -50,
+        cacheCreationTokens: 100,
+      }),
+    ).toBe(0);
+    expect(
+      getCacheHitRate({
+        inputTokens: -100,
+        cachedTokens: 300,
+        cacheCreationTokens: 100,
+      }),
+    ).toBeCloseTo(0.75);
   });
 });

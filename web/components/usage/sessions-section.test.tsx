@@ -30,11 +30,29 @@ vi.mock("next-intl", () => ({
           "table.output": "Output",
           "table.reasoning": "Reasoning",
           "table.cache": "Cache",
+          "table.cacheCreation": "Cache write",
+          "table.cacheHitRate": "Cache hit rate",
           "pagination.prev": "Previous",
           "pagination.next": "Next",
           "pagination.info": `${values?.from ?? ""}–${values?.to ?? ""} of ${
             values?.total ?? ""
           }`.trim(),
+          "detail.title": "Session Details",
+          "detail.openFor": `View details for session started at ${values?.time ?? ""}`,
+          "detail.sections.basic": "Basic Info",
+          "detail.sections.tokens": "Token Usage",
+          "detail.sections.activity": "Cost & Activity",
+          "detail.startedAt": "Started",
+          "detail.endedAt": "Ended",
+          "detail.sessionId": "Session ID",
+          "detail.copySessionId": "Copy session ID",
+          "detail.copiedSessionId": "Copied session ID",
+          "detail.cacheRead": "Cache read",
+          "detail.totalTokens": "Total",
+          "detail.activeTime": "Active time",
+          "detail.totalTime": "Total span",
+          "detail.messages": "Messages",
+          "detail.userMessages": "User messages",
         }[key] ?? key
       );
     },
@@ -117,5 +135,8 @@ describe("SessionsSection", () => {
     expect(markup).toContain("Tokens");
     expect(markup).toContain("Model");
     expect(markup).toContain("<table");
+    expect(markup).toContain(
+      'aria-label="View details for session started at ',
+    );
   });
 });

@@ -10,6 +10,8 @@ vi.mock("next-intl", () => ({
       title: "Daily Trend",
       total: "Total",
       cache: "Cache",
+      cacheCreation: "Cache write",
+      cacheHitRate: "Cache hit rate",
       input: "Input",
       output: "Output",
       reasoning: "Reasoning",
@@ -163,6 +165,7 @@ describe("TokenTrendCard", () => {
 
     expect(markup).toContain("Total");
     expect(markup).toContain("Cache");
+    expect(markup).toContain("Cache hit rate");
     expect(markup).toContain("Input");
     expect(markup).toContain("Output");
     expect(markup).toContain("Reasoning");
@@ -170,6 +173,7 @@ describe("TokenTrendCard", () => {
     expect(markup).toContain("Total Time");
     expect(markup).toContain("1.5M");
     expect(markup).toContain("300K");
+    expect(markup).toContain("30.0%");
     expect(markup).toContain("700K");
     expect(markup).toContain("500K");
     expect(markup).toContain("0");
@@ -215,5 +219,35 @@ describe("TokenTrendCard", () => {
     expect(markup).toContain("Est. Cost");
     expect(markup).toContain("$1.25");
     expect(markup).toContain("background-color:var(--chart-3)");
+  });
+
+  it("omits cache hit rate in tokens tooltip when input-side tokens are zero", () => {
+    const markup = renderToStaticMarkup(
+      <TokenTrendTooltipContent
+        active
+        label="2026-03-24"
+        locale="en"
+        view="tokens"
+        payload={[
+          {
+            payload: {
+              label: "2026-03-24",
+              start: "2026-03-24T00:00:00.000Z",
+              totalTokens: 500,
+              inputTokens: 0,
+              outputTokens: 500,
+              cachedTokens: 0,
+              cacheCreationTokens: 0,
+              reasoningTokens: 0,
+              estimatedCostUsd: 0.5,
+              totalSeconds: 120,
+            },
+          },
+        ]}
+      />,
+    );
+
+    expect(markup).toContain("Total");
+    expect(markup).not.toContain("Cache hit rate");
   });
 });

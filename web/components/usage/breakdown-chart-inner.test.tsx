@@ -97,6 +97,41 @@ describe("BreakdownTooltipContent", () => {
     );
     expect(removeMarkup).toContain("usage.breakdowns.clickToRemoveFilter");
   });
+
+  it("renders cache hit rate when present and omits it when null or undefined", () => {
+    const withHitRate = renderToStaticMarkup(
+      <BreakdownTooltipContent
+        active
+        payload={[{ payload: { ...point, cacheHitRate: 0.75 } }]}
+        metric="totalTokens"
+        locale="en"
+      />,
+    );
+    expect(withHitRate).toContain("usage.breakdowns.table.cacheHitRate");
+    expect(withHitRate).toContain("75.0%");
+
+    const withNullHitRate = renderToStaticMarkup(
+      <BreakdownTooltipContent
+        active
+        payload={[{ payload: { ...point, cacheHitRate: null } }]}
+        metric="totalTokens"
+        locale="en"
+      />,
+    );
+    expect(withNullHitRate).not.toContain(
+      "usage.breakdowns.table.cacheHitRate",
+    );
+
+    const withoutHitRate = renderToStaticMarkup(
+      <BreakdownTooltipContent
+        active
+        payload={[{ payload: point }]}
+        metric="totalTokens"
+        locale="en"
+      />,
+    );
+    expect(withoutHitRate).not.toContain("usage.breakdowns.table.cacheHitRate");
+  });
 });
 
 describe("getValueLabelMargin", () => {

@@ -203,6 +203,27 @@ export function formatPercentage(value: number, locale = "en") {
   return getPercentageFormatter(locale).format(value);
 }
 
+/**
+ * Input-side cache hit rate: `cachedTokens / (inputTokens + cachedTokens + cacheCreationTokens)`.
+ * Returns `null` when no input-side tokens exist.
+ */
+export function getCacheHitRate(input: {
+  inputTokens: number;
+  cachedTokens: number;
+  cacheCreationTokens?: number;
+}): number | null {
+  const inputTokens = Math.max(0, input.inputTokens);
+  const cachedTokens = Math.max(0, input.cachedTokens);
+  const cacheCreationTokens = Math.max(0, input.cacheCreationTokens ?? 0);
+  const totalInputTokens = inputTokens + cachedTokens + cacheCreationTokens;
+
+  if (!(totalInputTokens > 0)) {
+    return null;
+  }
+
+  return cachedTokens / totalInputTokens;
+}
+
 export function formatUsdAmount(
   value: number,
   locale = "en",

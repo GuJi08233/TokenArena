@@ -30,6 +30,7 @@ type BreakdownChartDatum = {
   share: number;
   totalTokens: number;
   estimatedCostUsd: number;
+  cacheHitRate?: number | null;
   totalSeconds: number;
   sessions: number;
   messages: number;
@@ -149,6 +150,14 @@ export function BreakdownTooltipContent({
             <span className="text-muted-foreground">{t("estimatedCost")}</span>
             <span className="font-medium text-foreground">
               {formatUsdAmount(point.estimatedCostUsd, locale)}
+            </span>
+          </div>
+        ) : null}
+        {point.cacheHitRate != null ? (
+          <div className="flex items-center justify-between gap-6 text-sm">
+            <span className="text-muted-foreground">{t("cacheHitRate")}</span>
+            <span className="font-medium text-foreground">
+              {formatPercentage(point.cacheHitRate, locale)}
             </span>
           </div>
         ) : null}

@@ -27,12 +27,15 @@ import {
 } from "@/components/ui/tooltip";
 import {
   formatDateTime,
+  formatPercentage,
   formatTokenCount,
   formatUsdAmount,
+  getCacheHitRate,
 } from "@/lib/usage/format";
 import { getUsageSourceLabel } from "@/lib/usage/sources";
 import type { UsageSessionRow } from "@/lib/usage/types";
 import { CollapsibleSection } from "./collapsible-section";
+import { SessionDetailDialog } from "./session-detail-dialog";
 
 const PAGE_SIZE = 20;
 
@@ -84,6 +87,17 @@ export function SessionsSection({
   const totalPages = Math.max(1, Math.ceil(sessions.length / PAGE_SIZE));
   const [page, setPage] = useState(1);
   const clampedPage = Math.min(page, totalPages);
+  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(
+    null,
+  );
+
+  const selectedSession = useMemo(
+    () =>
+      selectedSessionId
+        ? (sessions.find((session) => session.id === selectedSessionId) ?? null)
+        : null,
+    [sessions, selectedSessionId],
+  );
 
   const pagedSessions = useMemo(
     () =>
@@ -128,113 +142,142 @@ export function SessionsSection({
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {pagedSessions.map((session) => (
-                  <TableRow key={session.id}>
-                    <TableCell className="align-top tabular-nums">
-                      <div className="font-medium">
-                        {formatDateTime(
-                          session.firstMessageAt,
-                          timezone,
-                          locale,
-                        )}
-                      </div>
-                    </TableCell>
-                    <TableCell className="align-top font-medium">
-                      {getUsageSourceLabel(session.source)}
-                    </TableCell>
-                    <TableCell
-                      className="max-w-[200px] align-top"
-                      title={session.primaryModel}
+                {pagedSessions.map((session) => {
+                  const cacheHitRate = getCacheHitRate(session);
+                  const startedAtText = formatDateTime(
+                    session.firstMessageAt,
+                    timezone,
+                    locale,
+                  );
+
+                  return (
+                    <TableRow
+                      key={session.id}
+                      className="cursor-pointer transition-colors hover:bg-muted/50"
+                      onClick={() => setSelectedSessionId(session.id)}
                     >
-                      <div className="truncate font-medium">
-                        {session.primaryModel}
-                      </div>
-                    </TableCell>
-                    <TableCell
-                      className="max-w-[220px] align-top"
-                      title={session.projectLabel}
-                    >
-                      <div className="truncate font-medium">
-                        {session.projectLabel}
-                      </div>
-                    </TableCell>
-                    <TableCell
-                      className="max-w-[200px] align-top"
-                      title={session.deviceLabel}
-                    >
-                      <div className="truncate">{session.deviceLabel}</div>
-                    </TableCell>
-                    <TableCell className="align-top text-right tabular-nums">
-                      <Tooltip>
-                        <TooltipTrigger asChild>
-                          <div className="cursor-help font-medium">
-                            {formatTokenCount(session.totalTokens, locale)}
-                          </div>
-                        </TooltipTrigger>
-                        <TooltipContent align="end" side="left">
-                          <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-sm">
-                            <div className="text-muted-foreground">
-                              {t("table.input")}
+                      <TableCell className="align-top tabular-nums">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedSessionId(session.id);
+                          }}
+                          aria-label={t("detail.openFor", {
+                            time: startedAtText,
+                          })}
+                          className="cursor-pointer rounded-sm text-left font-medium underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                        >
+                          {startedAtText}
+                        </button>
+                      </TableCell>
+                      <TableCell className="align-top font-medium">
+                        {getUsageSourceLabel(session.source)}
+                      </TableCell>
+                      <TableCell
+                        className="max-w-[200px] align-top"
+                        title={session.primaryModel}
+                      >
+                        <div className="truncate font-medium">
+                          {session.primaryModel}
+                        </div>
+                      </TableCell>
+                      <TableCell
+                        className="max-w-[220px] align-top"
+                        title={session.projectLabel}
+                      >
+                        <div className="truncate font-medium">
+                          {session.projectLabel}
+                        </div>
+                      </TableCell>
+                      <TableCell
+                        className="max-w-[200px] align-top"
+                        title={session.deviceLabel}
+                      >
+                        <div className="truncate">{session.deviceLabel}</div>
+                      </TableCell>
+                      <TableCell className="align-top text-right tabular-nums">
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <div className="cursor-help font-medium">
+                              {formatTokenCount(session.totalTokens, locale)}
                             </div>
-                            <div className="text-right font-medium">
-                              {formatTokenCount(session.inputTokens, locale)}
+                          </TooltipTrigger>
+                          <TooltipContent align="end" side="left">
+                            <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-sm">
+                              <div className="text-muted-foreground">
+                                {t("table.input")}
+                              </div>
+                              <div className="text-right font-medium">
+                                {formatTokenCount(session.inputTokens, locale)}
+                              </div>
+                              <div className="text-muted-foreground">
+                                {t("table.output")}
+                              </div>
+                              <div className="text-right font-medium">
+                                {formatTokenCount(session.outputTokens, locale)}
+                              </div>
+                              {session.reasoningTokens > 0 && (
+                                <>
+                                  <div className="text-muted-foreground">
+                                    {t("table.reasoning")}
+                                  </div>
+                                  <div className="text-right font-medium">
+                                    {formatTokenCount(
+                                      session.reasoningTokens,
+                                      locale,
+                                    )}
+                                  </div>
+                                </>
+                              )}
+                              {session.cachedTokens > 0 && (
+                                <>
+                                  <div className="text-muted-foreground">
+                                    {t("table.cache")}
+                                  </div>
+                                  <div className="text-right font-medium">
+                                    {formatTokenCount(
+                                      session.cachedTokens,
+                                      locale,
+                                    )}
+                                  </div>
+                                </>
+                              )}
+                              {session.cacheCreationTokens > 0 && (
+                                <>
+                                  <div className="text-muted-foreground">
+                                    {t("table.cacheCreation")}
+                                  </div>
+                                  <div className="text-right font-medium">
+                                    {formatTokenCount(
+                                      session.cacheCreationTokens,
+                                      locale,
+                                    )}
+                                  </div>
+                                </>
+                              )}
+                              {cacheHitRate !== null && (
+                                <>
+                                  <div className="text-muted-foreground">
+                                    {t("table.cacheHitRate")}
+                                  </div>
+                                  <div className="text-right font-medium">
+                                    {formatPercentage(cacheHitRate, locale)}
+                                  </div>
+                                </>
+                              )}
                             </div>
-                            <div className="text-muted-foreground">
-                              {t("table.output")}
-                            </div>
-                            <div className="text-right font-medium">
-                              {formatTokenCount(session.outputTokens, locale)}
-                            </div>
-                            {session.reasoningTokens > 0 && (
-                              <>
-                                <div className="text-muted-foreground">
-                                  {t("table.reasoning")}
-                                </div>
-                                <div className="text-right font-medium">
-                                  {formatTokenCount(
-                                    session.reasoningTokens,
-                                    locale,
-                                  )}
-                                </div>
-                              </>
-                            )}
-                            {session.cachedTokens > 0 && (
-                              <>
-                                <div className="text-muted-foreground">
-                                  {t("table.cache")}
-                                </div>
-                                <div className="text-right font-medium">
-                                  {formatTokenCount(
-                                    session.cachedTokens,
-                                    locale,
-                                  )}
-                                </div>
-                              </>
-                            )}
-                            {session.cacheCreationTokens > 0 && (
-                              <>
-                                <div className="text-muted-foreground">
-                                  {t("table.cacheCreation")}
-                                </div>
-                                <div className="text-right font-medium">
-                                  {formatTokenCount(
-                                    session.cacheCreationTokens,
-                                    locale,
-                                  )}
-                                </div>
-                              </>
-                            )}
-                          </div>
-                        </TooltipContent>
-                      </Tooltip>
-                    </TableCell>
-                    <TableCell className="align-top text-right tabular-nums">
-                      {session.estimatedCostUsd != null
-                        ? formatUsdAmount(session.estimatedCostUsd, locale)
-                        : "—"}
-                    </TableCell>
-                  </TableRow>
-                ))}
+                          </TooltipContent>
+                        </Tooltip>
+                      </TableCell>
+                      <TableCell className="align-top text-right tabular-nums">
+                        {session.estimatedCostUsd != null
+                          ? formatUsdAmount(session.estimatedCostUsd, locale)
+                          : "—"}
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
               </TableBody>
             </Table>
           </div>
@@ -297,6 +340,16 @@ export function SessionsSection({
               </Pagination>
             </div>
           )}
+          <SessionDetailDialog
+            session={selectedSession}
+            timezone={timezone}
+            open={selectedSession !== null}
+            onOpenChange={(open) => {
+              if (!open) {
+                setSelectedSessionId(null);
+              }
+            }}
+          />
         </>
       )}
     </CollapsibleSection>

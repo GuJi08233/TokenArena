@@ -1,5 +1,6 @@
 import { getTranslations } from "next-intl/server";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { formatPercentage, getCacheHitRate } from "@/lib/usage/format";
 import {
   formatKpiDelta,
   formatKpiMetricValue,
@@ -19,6 +20,7 @@ type KpiGridProps = {
   overview: UsageOverviewMetrics;
   pricingSummary?: UsagePricingSummary;
   modelPricingRows?: ModelPricingRow[];
+  locale?: string;
 };
 
 type DeltaTone = "positive" | "negative" | "neutral";
@@ -86,6 +88,7 @@ export async function KpiGrid({
   overview,
   pricingSummary,
   modelPricingRows = EMPTY_MODEL_PRICING_ROWS,
+  locale = "en",
 }: KpiGridProps) {
   const t = await getTranslations("usage.kpis");
 
@@ -108,6 +111,11 @@ export async function KpiGrid({
     overview.outputTokens.current + overview.reasoningTokens.current;
   const cacheCombined =
     overview.cachedTokens.current + overview.cacheCreationTokens.current;
+  const cacheHitRate = getCacheHitRate({
+    inputTokens: overview.inputTokens.current,
+    cachedTokens: overview.cachedTokens.current,
+    cacheCreationTokens: overview.cacheCreationTokens.current,
+  });
   const tokenRows = [
     {
       label: t("inputTokens"),
@@ -140,6 +148,14 @@ export async function KpiGrid({
               overview.cacheCreationTokens.current,
               "tokens",
             ),
+          },
+        ]
+      : []),
+    ...(cacheHitRate !== null
+      ? [
+          {
+            label: t("cacheHitRate"),
+            value: formatPercentage(cacheHitRate, locale),
           },
         ]
       : []),
@@ -196,6 +212,9 @@ export async function KpiGrid({
               <MetricDefinitionPopover
                 ariaLabel={t("tokenCompositionOpen")}
                 title={t("tokenCompositionTitle")}
+                paragraphs={
+                  cacheHitRate !== null ? [t("cacheHitRateFormula")] : undefined
+                }
                 rows={tokenRows}
                 icon="info"
               />
@@ -211,16 +230,31 @@ export async function KpiGrid({
           <div className="text-2xl font-semibold tracking-tight tabular-nums">
             <AnimatedKpiValue kind="tokens" to={tokensMetric.current} />
           </div>
-          <p className="truncate text-xs text-muted-foreground tabular-nums">
-            {t("tokenCompositionInline", {
-              input: formatKpiMetricValue(
-                overview.inputTokens.current,
-                "tokens",
-              ),
-              output: formatKpiMetricValue(outputCombined, "tokens"),
-              cache: formatKpiMetricValue(cacheCombined, "tokens"),
-            })}
-          </p>
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-muted-foreground tabular-nums">
+            <span className="whitespace-nowrap">
+              {t("inlineInput", {
+                value: formatKpiMetricValue(
+                  overview.inputTokens.current,
+                  "tokens",
+                ),
+              })}
+            </span>
+            <span className="whitespace-nowrap">
+              {t("inlineOutput", {
+                value: formatKpiMetricValue(outputCombined, "tokens"),
+              })}
+            </span>
+            <span className="whitespace-nowrap">
+              {cacheHitRate !== null
+                ? t("inlineCacheWithHitRate", {
+                    value: formatKpiMetricValue(cacheCombined, "tokens"),
+                    hitRate: formatPercentage(cacheHitRate, locale),
+                  })
+                : t("inlineCache", {
+                    value: formatKpiMetricValue(cacheCombined, "tokens"),
+                  })}
+            </span>
+          </div>
         </CardContent>
       </Card>
 

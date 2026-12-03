@@ -230,6 +230,7 @@ export default async function UsagePage({
                 overview={dashboard.overview}
                 pricingSummary={dashboard.pricingSummary}
                 modelPricingRows={dashboard.modelPricingRows}
+                locale={locale}
               />
               <UsageVisualizationCard
                 trendData={dashboard.tokenTrend}

@@ -23,7 +23,19 @@ vi.mock("next-intl/server", () => ({
         return `${values?.priced}/${values?.total} models priced`;
       }
       if (key === "tokenCompositionInline") {
-        return `In ${values?.input} · Out ${values?.output} · Cache ${values?.cache}`;
+        return `Input ${values?.input} · Output ${values?.output} · Cache ${values?.cache}`;
+      }
+      if (key === "inlineInput") {
+        return `Input ${values?.value}`;
+      }
+      if (key === "inlineOutput") {
+        return `Output ${values?.value}`;
+      }
+      if (key === "inlineCache") {
+        return `Cache ${values?.value}`;
+      }
+      if (key === "inlineCacheWithHitRate") {
+        return `Cache ${values?.value} (${values?.hitRate} hit)`;
       }
       if (key === "totalTimeInline") {
         return `Total span ${values?.value}`;
@@ -43,6 +55,9 @@ vi.mock("next-intl/server", () => ({
           reasoningTokens: "Reasoning Tokens",
           cachedTokens: "Cached Tokens",
           cacheCreationTokens: "Cache Write Tokens",
+          cacheHitRate: "Cache Hit Rate",
+          cacheHitRateFormula:
+            "Cache hit rate = cache read / (input + cache write + cache read).",
           activeTime: "Active Time",
           totalTime: "Total Time",
           "definitions.activeTime.open": "What is active time?",
@@ -120,7 +135,11 @@ describe("KpiGrid", () => {
     expect(markup).toContain("Total Tokens");
     expect(markup).toContain("330.8M");
     expect(markup).toContain(">+197.9M</span>");
-    expect(markup).toContain("In 18.7M · Out 2.6M · Cache 310.3M");
+    expect(markup).toContain("Input 18.7M");
+    expect(markup).toContain("Output 2.6M");
+    expect(markup).toContain("Cache 310.3M (94.3% hit)");
+    expect(markup).toContain("flex-wrap");
+    expect(markup).not.toMatch(/truncate[^>]*>[^<]*Input 18\.7M/);
     expect(markup).toContain('aria-label="View token breakdown"');
 
     expect(markup).toContain("Active Time");
@@ -138,5 +157,54 @@ describe("KpiGrid", () => {
     expect(markup).not.toContain("opacity-0");
     expect(markup).not.toContain(">Input Tokens</div>");
     expect(markup).not.toContain(">Reasoning Tokens</div>");
+  });
+
+  it("includes cacheCreationTokens in the cache hit rate denominator", async () => {
+    const markup = renderToStaticMarkup(
+      await KpiGrid({
+        overview: {
+          totalTokens: { current: 1000, previous: 0, delta: 1000 },
+          inputTokens: { current: 100, previous: 0, delta: 100 },
+          outputTokens: { current: 0, previous: 0, delta: 0 },
+          reasoningTokens: { current: 0, previous: 0, delta: 0 },
+          cachedTokens: { current: 700, previous: 0, delta: 700 },
+          cacheCreationTokens: { current: 200, previous: 0, delta: 200 },
+          activeSeconds: { current: 60, previous: 0, delta: 60 },
+          totalSeconds: { current: 60, previous: 0, delta: 60 },
+          sessions: { current: 1, previous: 0, delta: 1 },
+          messages: { current: 2, previous: 0, delta: 2 },
+          userMessages: { current: 1, previous: 0, delta: 1 },
+        },
+      }),
+    );
+
+    expect(markup).toContain("Input 100");
+    expect(markup).toContain("Output 0");
+    expect(markup).toContain("Cache 900 (70.0% hit)");
+  });
+
+  it("omits cache hit rate suffix when input-side tokens are zero", async () => {
+    const markup = renderToStaticMarkup(
+      await KpiGrid({
+        overview: {
+          totalTokens: { current: 500, previous: 0, delta: 500 },
+          inputTokens: { current: 0, previous: 0, delta: 0 },
+          outputTokens: { current: 500, previous: 0, delta: 500 },
+          reasoningTokens: { current: 0, previous: 0, delta: 0 },
+          cachedTokens: { current: 0, previous: 0, delta: 0 },
+          cacheCreationTokens: { current: 0, previous: 0, delta: 0 },
+          activeSeconds: { current: 60, previous: 0, delta: 60 },
+          totalSeconds: { current: 60, previous: 0, delta: 60 },
+          sessions: { current: 1, previous: 0, delta: 1 },
+          messages: { current: 2, previous: 0, delta: 2 },
+          userMessages: { current: 1, previous: 0, delta: 1 },
+        },
+      }),
+    );
+
+    expect(markup).toContain("Input 0");
+    expect(markup).toContain("Output 500");
+    expect(markup).toContain(">Cache 0</span>");
+    expect(markup).not.toContain("hit)");
   });
 });
