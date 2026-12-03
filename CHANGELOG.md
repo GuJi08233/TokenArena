@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.32.1](https://github.com/GuJi08233/TokenArena/compare/v0.32.0...v0.32.1) (2026-12-03)
+
+
+### Bug Fixes
+
+* **web:** backfill missing model pricing from models.dev with 1h cache ([f3c0cc4](https://github.com/GuJi08233/TokenArena/commit/f3c0cc48fdaa888eb038c9a7f7290203a830bb29))
+
 ## [0.32.0](https://github.com/GuJi08233/TokenArena/compare/v0.31.0...v0.32.0) (2026-12-03)
 
 
