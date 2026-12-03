@@ -43,6 +43,97 @@ describe("OpenCodeParser", () => {
     ).toBe(hasId ? 24 : 48);
   });
 
+  it("folds SQLite subagent sessions into the parent session and falls back when session table is absent", async () => {
+    const root = makeTempDir("tokenarena-opencode-subagents-");
+    writeFileSync(join(root, "opencode.db"), "");
+
+    const parser = new OpenCodeParser(
+      () => [root],
+      async () => [
+        {
+          messageId: "m-root-user",
+          sessionID: "ses-root",
+          parentSessionID: null,
+          role: "user",
+          created: 1768471200000,
+          modelID: null,
+          rootPath: "/work/TokenArena",
+          tokens: null,
+        },
+        {
+          messageId: "m-root-asst",
+          sessionID: "ses-root",
+          parentSessionID: null,
+          role: "assistant",
+          created: 1768471210000,
+          modelID: "claude-sonnet-4",
+          rootPath: "/work/TokenArena",
+          tokens: JSON.stringify({ input: 100, output: 50 }),
+        },
+        {
+          messageId: "m-child-user",
+          sessionID: "ses-child",
+          parentSessionID: "ses-root",
+          role: "user",
+          created: 1768471220000,
+          modelID: null,
+          rootPath: "/work/TokenArena",
+          tokens: null,
+        },
+        {
+          messageId: "m-child-asst",
+          sessionID: "ses-child",
+          parentSessionID: "ses-root",
+          role: "assistant",
+          created: 1768471240000,
+          modelID: "gpt-5.4",
+          rootPath: "/work/TokenArena",
+          tokens: JSON.stringify({ input: 40, output: 20 }),
+        },
+      ],
+    );
+
+    const result = await parser.parse();
+    expect(result.sessions).toHaveLength(1);
+    expect(result.sessions[0]).toMatchObject({
+      primaryModel: "claude-sonnet-4",
+      inputTokens: 140,
+      outputTokens: 70,
+      totalTokens: 210,
+      messageCount: 3,
+      userMessageCount: 1,
+      durationSeconds: 40,
+    });
+
+    const queries: string[] = [];
+    const legacyParser = new OpenCodeParser(
+      () => [root],
+      async (_path, query) => {
+        queries.push(query);
+        if (query.includes("LEFT JOIN session")) {
+          throw new Error("no such table: session");
+        }
+        return [
+          {
+            messageId: "m-1",
+            sessionID: "ses-legacy",
+            role: "assistant",
+            created: 1768471200000,
+            modelID: "gpt-5",
+            rootPath: "/work/Legacy",
+            tokens: JSON.stringify({ input: 10, output: 5 }),
+          },
+        ];
+      },
+    );
+
+    const legacyResult = await legacyParser.parse();
+    expect(legacyResult.incomplete).toBeUndefined();
+    expect(legacyResult.sessions).toHaveLength(1);
+    expect(legacyResult.sessions[0]?.totalTokens).toBe(15);
+    expect(queries).toHaveLength(2);
+  });
+
   it("deduplicates native JSON message identities across different roots", async () => {
     const roots = [
       makeTempDir("tokenarena-opencode-json-copy-"),

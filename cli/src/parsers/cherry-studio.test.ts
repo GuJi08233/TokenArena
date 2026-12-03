@@ -306,6 +306,75 @@ describe("CherryStudioParser", () => {
     });
   });
 
+  it("omits empty 0-token topics that have messages but no valid token usage", async () => {
+    const dbPath = makeDbPath();
+    const baseAt = 1788800000000;
+    const parser = makeParser({
+      dbPath,
+      usageRows: [
+        {
+          modelId: "claude-opus-5-5",
+          noCacheTokens: 100,
+          inputTokens: 100,
+          outputTokens: 50,
+          reasoningTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          createdAt: baseAt,
+          sessionId: "topic-with-usage",
+        },
+        {
+          modelId: "claude-opus-5-5",
+          noCacheTokens: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          reasoningTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          createdAt: baseAt + 10_000,
+          sessionId: "topic-zero-usage",
+        },
+      ],
+      messageRows: [
+        { sessionId: "topic-with-usage", role: "user", createdAt: baseAt },
+        {
+          sessionId: "topic-with-usage",
+          role: "assistant",
+          createdAt: baseAt + 2000,
+        },
+        {
+          sessionId: "topic-zero-usage",
+          role: "user",
+          createdAt: baseAt + 10_000,
+        },
+        {
+          sessionId: "topic-zero-usage",
+          role: "assistant",
+          createdAt: baseAt + 11_000,
+        },
+        {
+          sessionId: "topic-no-usage",
+          role: "user",
+          createdAt: baseAt + 20_000,
+        },
+        {
+          sessionId: "topic-no-usage",
+          role: "assistant",
+          createdAt: baseAt + 21_000,
+        },
+      ],
+    });
+
+    const result = await parser.parse();
+
+    expect(result.sessions).toHaveLength(1);
+    expect(result.sessions[0]).toMatchObject({
+      primaryModel: "claude-opus-5-5",
+      totalTokens: 150,
+      messageCount: 2,
+    });
+  });
+
   it("returns buckets when the message query fails", async () => {
     const dbPath = makeDbPath();
     const parser = makeParser({

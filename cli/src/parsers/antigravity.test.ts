@@ -144,6 +144,7 @@ type Channel = "antigravity" | "antigravity-insiders";
 interface DatabaseFixture {
   generators: Record<string, unknown>[];
   steps: Record<string, unknown>[];
+  metadata?: Record<string, unknown>[];
 }
 
 function databasePath(homeDir: string, channel: Channel, stem: string): string {
@@ -171,6 +172,9 @@ function parserFor(homeDir: string, databases: Map<string, DatabaseFixture>) {
       if (!database) throw new Error(`unexpected database: ${path}`);
       if (query.includes("FROM gen_metadata")) return database.generators;
       if (query.includes("FROM steps")) return database.steps;
+      if (query.includes("FROM trajectory_metadata_blob")) {
+        return database.metadata ?? [];
+      }
       throw new Error(`unexpected query: ${query}`);
     },
   );
@@ -321,10 +325,11 @@ describe("AntigravityParser", () => {
     const result = await parser.parse();
     expect(result.partial).toBeUndefined();
     expect(result.incomplete).toBeUndefined();
-    expect(queryRows).toHaveBeenCalledTimes(2);
+    expect(queryRows).toHaveBeenCalledTimes(3);
     expect(queryRows.mock.calls.map(([, query]) => query)).toEqual([
       "SELECT idx, hex(data) AS data FROM gen_metadata ORDER BY idx",
       "SELECT idx, hex(metadata) AS metadata FROM steps ORDER BY idx",
+      "SELECT hex(data) AS data FROM trajectory_metadata_blob",
     ]);
     expect(result.buckets).toHaveLength(4);
     expect(
@@ -484,7 +489,7 @@ describe("AntigravityParser", () => {
     );
 
     const result = await parser.parse();
-    expect(queryRows).toHaveBeenCalledTimes(4);
+    expect(queryRows).toHaveBeenCalledTimes(6);
     expect(result.buckets).toHaveLength(2);
     expect(
       result.buckets.find((bucket) => bucket.model === "gemini-stable"),
@@ -834,6 +839,182 @@ describe("AntigravityParser", () => {
       outputTokens: 15,
       totalTokens: 60,
     });
+  });
+
+  it("folds subagent conversations into the root conversation while keeping per-step dedupe and channel isolation", async () => {
+    const homeDir = temp();
+    const rootId = "11111111-1111-4111-8111-111111111111";
+    const childId = "22222222-2222-4222-8222-222222222222";
+    const grandchildId = "33333333-3333-4333-8333-333333333333";
+
+    const rootPath = databasePath(homeDir, "antigravity", rootId);
+    const childPath = databasePath(homeDir, "antigravity", childId);
+    const grandchildPath = databasePath(homeDir, "antigravity", grandchildId);
+    const insidersChildPath = databasePath(
+      homeDir,
+      "antigravity-insiders",
+      childId,
+    );
+    for (const p of [rootPath, childPath, grandchildPath, insidersChildPath]) {
+      writeFileSync(p, "test double");
+    }
+
+    const { parser } = parserFor(
+      homeDir,
+      new Map<string, DatabaseFixture>([
+        [
+          rootPath,
+          {
+            generators: [
+              { idx: 0, data: generatorData({ 19: "gemini-4-hydrogen" }) },
+            ],
+            steps: [
+              {
+                // Intentionally share idx=0 without responseId with child to ensure no key collision.
+                idx: 0,
+                metadata: stepMetadata({
+                  millis: at,
+                  generatorIdx: 0,
+                  usage: usageBytes({ input: 1000, output: 200 }),
+                }),
+              },
+            ],
+            metadata: [{ data: message(bytesField(6, utf8(rootId))) }],
+          },
+        ],
+        [
+          childPath,
+          {
+            generators: [
+              { idx: 0, data: generatorData({ 19: "gemini-4-neon" }) },
+            ],
+            steps: [
+              {
+                idx: 0,
+                metadata: stepMetadata({
+                  millis: at + 60_000,
+                  generatorIdx: 0,
+                  usage: usageBytes({ input: 300, output: 100 }),
+                }),
+              },
+            ],
+            metadata: [
+              {
+                data: message(
+                  bytesField(5, utf8(rootId)),
+                  bytesField(6, utf8(rootId)),
+                ),
+              },
+            ],
+          },
+        ],
+        [
+          grandchildPath,
+          {
+            generators: [
+              { idx: 0, data: generatorData({ 19: "gemini-4-neon" }) },
+            ],
+            steps: [
+              {
+                idx: 0,
+                metadata: stepMetadata({
+                  millis: at + 120_000,
+                  generatorIdx: 0,
+                  usage: usageBytes({ input: 50, output: 25 }),
+                }),
+              },
+            ],
+            metadata: [
+              {
+                data: message(
+                  bytesField(5, utf8(childId)),
+                  bytesField(6, utf8(rootId)),
+                ),
+              },
+            ],
+          },
+        ],
+        [
+          insidersChildPath,
+          {
+            generators: [
+              { idx: 0, data: generatorData({ 19: "gemini-4-neon" }) },
+            ],
+            steps: [
+              {
+                idx: 0,
+                metadata: stepMetadata({
+                  millis: at + 30_000,
+                  generatorIdx: 0,
+                  usage: usageBytes({ input: 10, output: 5 }),
+                }),
+              },
+            ],
+            // Points to a root ID that only exists in stable channel; must stay separate.
+            metadata: [
+              {
+                data: message(
+                  bytesField(5, utf8(rootId)),
+                  bytesField(6, utf8(rootId)),
+                ),
+              },
+            ],
+          },
+        ],
+      ]),
+    );
+
+    const result = await parser.parse();
+    expect(result.incomplete).toBeUndefined();
+    expect(result.partial).toBeUndefined();
+    expect(result.sessions).toHaveLength(2);
+
+    const foldedRoot = result.sessions.find((s) => s.totalTokens === 1675);
+    expect(foldedRoot).toMatchObject({
+      primaryModel: "gemini-4-hydrogen",
+      inputTokens: 1350,
+      outputTokens: 325,
+      totalTokens: 1675,
+      durationSeconds: 120,
+    });
+    expect(foldedRoot?.modelUsages).toHaveLength(2);
+    expect(result.sessions.find((s) => s.totalTokens === 15)).toBeDefined();
+  });
+
+  it("tolerates missing trajectory_metadata_blob table in legacy databases", async () => {
+    const homeDir = temp();
+    const dbPath = databasePath(homeDir, "antigravity", "legacy-session");
+    writeFileSync(dbPath, "test double");
+
+    const parser = new AntigravityParser({
+      homeDir,
+      queryRows: async <TRow>(_path: string, query: string) => {
+        if (query.includes("FROM gen_metadata")) {
+          return [
+            { idx: 0, data: generatorData({ 19: "gemini-4-hydrogen" }) },
+          ] as TRow[];
+        }
+        if (query.includes("FROM steps")) {
+          return [
+            {
+              idx: 0,
+              metadata: stepMetadata({
+                millis: at,
+                generatorIdx: 0,
+                usage: usageBytes({ input: 100, output: 50 }),
+              }),
+            },
+          ] as TRow[];
+        }
+        throw new Error("no such table: trajectory_metadata_blob");
+      },
+    });
+
+    const result = await parser.parse();
+    expect(result.incomplete).toBeUndefined();
+    expect(result.partial).toBeUndefined();
+    expect(result.sessions).toHaveLength(1);
+    expect(result.sessions[0]?.totalTokens).toBe(150);
   });
 });
 

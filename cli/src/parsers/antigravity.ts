@@ -44,8 +44,18 @@ interface StepRow extends Row {
   metadata: unknown;
 }
 
+interface TrajectoryMetadataRow extends Row {
+  data: unknown;
+}
+
+interface TrajectoryParentLink {
+  parentStem?: string;
+  rootStem?: string;
+}
+
 interface DatabaseSource {
   dbPath: string;
+  stem: string;
   sessionId: string;
   namespace: string;
 }
@@ -205,6 +215,96 @@ function usageTotal(entry: TokenUsageEntry): number {
   );
 }
 
+function parseTrajectoryLink(
+  rows: TrajectoryMetadataRow[],
+  selfStem: string,
+  markPartial: () => void,
+): TrajectoryParentLink {
+  const link: TrajectoryParentLink = {};
+
+  for (const row of rows) {
+    if (!row || typeof row !== "object") {
+      markPartial();
+      continue;
+    }
+
+    const bytes = toBytes(row.data);
+    if (!bytes) {
+      if (row.data !== null && row.data !== undefined) markPartial();
+      continue;
+    }
+
+    try {
+      const fields = decodeProtobuf(bytes);
+      // Field 5 holds parent_cascade_id and field 6 holds root_cascade_id.
+      const parentStem = getProtobufString(fields, 5)?.trim();
+      const rootStem = getProtobufString(fields, 6)?.trim();
+      if (parentStem && parentStem !== selfStem) {
+        link.parentStem = parentStem;
+      }
+      if (rootStem && rootStem !== selfStem) {
+        link.rootStem = rootStem;
+      }
+    } catch {
+      markPartial();
+    }
+  }
+
+  return link;
+}
+
+function resolveRootStem(
+  stem: string,
+  knownStems: ReadonlySet<string>,
+  links: ReadonlyMap<string, TrajectoryParentLink>,
+  cache: Map<string, string>,
+): string {
+  const cached = cache.get(stem);
+  if (cached) return cached;
+
+  const path: string[] = [];
+  const positions = new Map<string, number>();
+  let current = stem;
+  let root = current;
+
+  while (true) {
+    const cachedRoot = cache.get(current);
+    if (cachedRoot) {
+      root = cachedRoot;
+      break;
+    }
+
+    const position = positions.get(current);
+    if (position !== undefined) {
+      root = path.slice(position).sort()[0] ?? current;
+      break;
+    }
+
+    positions.set(current, path.length);
+    path.push(current);
+
+    const link = links.get(current);
+    const next =
+      link?.parentStem && knownStems.has(link.parentStem)
+        ? link.parentStem
+        : link?.rootStem && knownStems.has(link.rootStem)
+          ? link.rootStem
+          : undefined;
+    if (!next) {
+      root = current;
+      break;
+    }
+
+    current = next;
+  }
+
+  for (const id of path) {
+    cache.set(id, root);
+  }
+
+  return root;
+}
+
 function discoverDatabases(homeDir: string): DiscoveryResult {
   const sources: DatabaseSource[] = [];
   let incomplete = false;
@@ -232,6 +332,7 @@ function discoverDatabases(homeDir: string): DiscoveryResult {
       const stem = entry.name.slice(0, -3) || entry.name;
       sources.push({
         dbPath: join(conversationsDir, entry.name),
+        stem,
         sessionId: `${namespace}${stem}`,
         namespace,
       });
@@ -262,19 +363,54 @@ export class AntigravityParser implements IParser {
     );
   }
 
+  private async queryTrajectoryMetadata(
+    dbPath: string,
+  ): Promise<TrajectoryMetadataRow[]> {
+    try {
+      return await this.queryRows<TrajectoryMetadataRow>(
+        dbPath,
+        "SELECT hex(data) AS data FROM trajectory_metadata_blob",
+      );
+    } catch (error) {
+      const message = (error as Error).message ?? "";
+      if (message.includes("no such table")) {
+        return [];
+      }
+      throw error;
+    }
+  }
+
   // Both channels are live WAL databases. A main-file mtime list would miss
   // committed rows, so this parser deliberately does not expose listSourceFiles.
   async parse(): Promise<ParseResult> {
     const { sources, incomplete: discoveryIncomplete } = discoverDatabases(
       this.homeDir,
     );
-    const selected = new Map<string, TokenUsageEntry>();
+    const knownStemsByNamespace = new Map<string, Set<string>>();
+    for (const source of sources) {
+      let stems = knownStemsByNamespace.get(source.namespace);
+      if (!stems) {
+        stems = new Set<string>();
+        knownStemsByNamespace.set(source.namespace, stems);
+      }
+      stems.add(source.stem);
+    }
+
+    const linksByNamespace = new Map<
+      string,
+      Map<string, TrajectoryParentLink>
+    >();
+    const parsedSources: Array<{
+      source: DatabaseSource;
+      entries: Map<string, TokenUsageEntry>;
+    }> = [];
     let incomplete = discoveryIncomplete;
     let partial = false;
 
     for (const source of sources) {
       let generators: GeneratorRow[];
       let steps: StepRow[];
+      let metadataRows: TrajectoryMetadataRow[];
       try {
         // Encode BLOB columns with hex() so the sqlite3 -json CLI fallback
         // never corrupts binary protobuf bytes when node:sqlite is unavailable.
@@ -286,6 +422,7 @@ export class AntigravityParser implements IParser {
           source.dbPath,
           "SELECT idx, hex(metadata) AS metadata FROM steps ORDER BY idx",
         );
+        metadataRows = await this.queryTrajectoryMetadata(source.dbPath);
       } catch (error) {
         incomplete = true;
         process.stderr.write(
@@ -301,10 +438,49 @@ export class AntigravityParser implements IParser {
         steps,
       );
       partial ||= result.partial;
-      for (const [key, entry] of result.entries) {
+      const link = parseTrajectoryLink(metadataRows, source.stem, () => {
+        partial = true;
+      });
+      if (link.parentStem || link.rootStem) {
+        let links = linksByNamespace.get(source.namespace);
+        if (!links) {
+          links = new Map<string, TrajectoryParentLink>();
+          linksByNamespace.set(source.namespace, links);
+        }
+        links.set(source.stem, link);
+      }
+      parsedSources.push({ source, entries: result.entries });
+    }
+
+    const rootCacheByNamespace = new Map<string, Map<string, string>>();
+    const resolveSessionId = (source: DatabaseSource) => {
+      const knownStems = knownStemsByNamespace.get(source.namespace);
+      const links = linksByNamespace.get(source.namespace);
+      if (!knownStems || !links || links.size === 0) {
+        return source.sessionId;
+      }
+      let cache = rootCacheByNamespace.get(source.namespace);
+      if (!cache) {
+        cache = new Map<string, string>();
+        rootCacheByNamespace.set(source.namespace, cache);
+      }
+      return `${source.namespace}${resolveRootStem(source.stem, knownStems, links, cache)}`;
+    };
+
+    const selected = new Map<string, TokenUsageEntry>();
+    for (const { source, entries: sourceEntries } of parsedSources) {
+      const rootSessionId = resolveSessionId(source);
+      for (const [key, entry] of sourceEntries) {
         // Per-database maps already retain the last step for a response. Across
         // databases the first response wins, with stable preceding Insiders.
-        if (!selected.has(key)) selected.set(key, entry);
+        if (!selected.has(key)) {
+          selected.set(
+            key,
+            rootSessionId === entry.sessionId
+              ? entry
+              : { ...entry, sessionId: rootSessionId },
+          );
+        }
       }
     }
 

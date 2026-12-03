@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import { type Dirent, existsSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
@@ -9,10 +8,7 @@ import type {
   SessionEvent,
   TokenUsageEntry,
 } from "../domain/types";
-import {
-  getSqliteCliCandidates,
-  withSuppressedSqliteWarning,
-} from "../infrastructure/sqlite";
+import { readSqliteRowsReadonly } from "../infrastructure/sqlite";
 import { registerParser } from "./registry";
 import type { IParser, ToolDefinition } from "./types";
 
@@ -50,6 +46,7 @@ interface OpenCodeMessage {
 interface SqliteRow {
   messageId?: string | null;
   sessionID: string;
+  parentSessionID?: string | null;
   role: string;
   created: string | number;
   modelID: string | null;
@@ -93,78 +90,71 @@ function getOpenCodeDataDirs(env: NodeJS.ProcessEnv = process.env): string[] {
   return Array.from(new Set(dirs));
 }
 
-async function readSqliteRowsWithBuiltin(
-  dbPath: string,
-  query: string,
-): Promise<SqliteRow[] | null> {
-  try {
-    return await withSuppressedSqliteWarning(async () => {
-      const sqliteModuleId = "node:sqlite";
-      const sqlite = (await import(sqliteModuleId)) as {
-        DatabaseSync: new (
-          location: string,
-        ) => {
-          close(): void;
-          prepare(sql: string): {
-            all(): SqliteRow[];
-          };
-        };
-      };
-      const db = new sqlite.DatabaseSync(dbPath);
+const SQLITE_MESSAGE_WITH_SESSION_QUERY = `SELECT
+  m.id as messageId,
+  m.session_id as sessionID,
+  s.parent_id as parentSessionID,
+  json_extract(m.data, '$.role') as role,
+  json_extract(m.data, '$.time.created') as created,
+  json_extract(m.data, '$.modelID') as modelID,
+  json_extract(m.data, '$.tokens') as tokens,
+  json_extract(m.data, '$.path.root') as rootPath
+  FROM message m
+  LEFT JOIN session s ON s.id = m.session_id`;
 
-      try {
-        return db.prepare(query).all() as SqliteRow[];
-      } finally {
-        db.close();
-      }
-    });
-  } catch (err) {
-    const error = err as NodeJS.ErrnoException;
-    const message = (err as Error).message;
-    if (
-      error.code === "ERR_UNKNOWN_BUILTIN_MODULE" ||
-      message.includes("node:sqlite")
-    ) {
-      return null;
+const SQLITE_LEGACY_MESSAGE_QUERY = `SELECT
+  id as messageId,
+  session_id as sessionID,
+  json_extract(data, '$.role') as role,
+  json_extract(data, '$.time.created') as created,
+  json_extract(data, '$.modelID') as modelID,
+  json_extract(data, '$.tokens') as tokens,
+  json_extract(data, '$.path.root') as rootPath
+  FROM message`;
+
+function resolveRootSessionId(
+  sessionId: string,
+  parentBySession: ReadonlyMap<string, string>,
+  cache: Map<string, string>,
+): string {
+  const cached = cache.get(sessionId);
+  if (cached) return cached;
+
+  const path: string[] = [];
+  const positions = new Map<string, number>();
+  let current = sessionId;
+  let root = current;
+
+  while (true) {
+    const cachedRoot = cache.get(current);
+    if (cachedRoot) {
+      root = cachedRoot;
+      break;
     }
 
-    throw err;
-  }
-}
-
-function readSqliteRowsWithCli(dbPath: string, query: string): SqliteRow[] {
-  const candidates = getSqliteCliCandidates();
-
-  let lastError: Error | null = null;
-
-  for (const command of candidates) {
-    try {
-      const output = execFileSync(command, ["-json", dbPath, query], {
-        encoding: "utf-8",
-        maxBuffer: 100 * 1024 * 1024,
-        timeout: 30000,
-        windowsHide: true,
-      }).trim();
-
-      if (!output || output === "[]") {
-        return [];
-      }
-
-      return JSON.parse(output) as SqliteRow[];
-    } catch (err) {
-      lastError = err as Error;
-      const nodeError = err as NodeJS.ErrnoException & { status?: number };
-      if (nodeError.status === 127 || nodeError.message?.includes("ENOENT")) {
-        continue;
-      }
-
-      throw err;
+    const position = positions.get(current);
+    if (position !== undefined) {
+      root = path.slice(position).sort()[0] ?? current;
+      break;
     }
+
+    positions.set(current, path.length);
+    path.push(current);
+
+    const parent = parentBySession.get(current);
+    if (!parent || parent === current) {
+      root = current;
+      break;
+    }
+
+    current = parent;
   }
 
-  throw new Error(
-    `sqlite3 CLI not found. Install sqlite3 or set TOKEN_ARENA_SQLITE3 to its full path. Last error: ${lastError?.message || "not found"}`,
-  );
+  for (const id of path) {
+    cache.set(id, root);
+  }
+
+  return root;
 }
 
 export class OpenCodeParser implements IParser {
@@ -223,28 +213,50 @@ export class OpenCodeParser implements IParser {
     return this.parseFromJson(messagesDir, seen);
   }
 
+  private async querySqliteMessages(dbPath: string): Promise<SqliteRow[]> {
+    const run = (query: string) =>
+      this.queryRows
+        ? this.queryRows(dbPath, query)
+        : readSqliteRowsReadonly<SqliteRow>(dbPath, query);
+
+    try {
+      return await run(SQLITE_MESSAGE_WITH_SESSION_QUERY);
+    } catch (error) {
+      const message = (error as Error).message ?? "";
+      if (
+        message.includes("no such table") ||
+        message.includes("no such column")
+      ) {
+        return run(SQLITE_LEGACY_MESSAGE_QUERY);
+      }
+      throw error;
+    }
+  }
+
   private async parseFromSqlite(
     dbPath: string,
     seen: Set<string>,
   ): Promise<ParseResult> {
-    const query = `SELECT
-      id as messageId,
-      session_id as sessionID,
-      json_extract(data, '$.role') as role,
-      json_extract(data, '$.time.created') as created,
-      json_extract(data, '$.modelID') as modelID,
-      json_extract(data, '$.tokens') as tokens,
-      json_extract(data, '$.path.root') as rootPath
-      FROM message`;
-
-    const builtinRows = this.queryRows
-      ? await this.queryRows(dbPath, query)
-      : await readSqliteRowsWithBuiltin(dbPath, query);
-    const rows = builtinRows ?? readSqliteRowsWithCli(dbPath, query);
+    const rows = await this.querySqliteMessages(dbPath);
 
     if (rows.length === 0) {
       return { buckets: [], sessions: [] };
     }
+
+    const parentBySession = new Map<string, string>();
+    for (const row of rows) {
+      const sessionId = row.sessionID?.trim();
+      const parentId =
+        typeof row.parentSessionID === "string"
+          ? row.parentSessionID.trim()
+          : "";
+      if (sessionId && parentId && parentId !== sessionId) {
+        parentBySession.set(sessionId, parentId);
+      }
+    }
+    const rootCache = new Map<string, string>();
+    const resolveRoot = (sessionId: string) =>
+      resolveRootSessionId(sessionId, parentBySession, rootCache);
 
     const entries: TokenUsageEntry[] = [];
     const sessionEvents: SessionEvent[] = [];
@@ -254,17 +266,23 @@ export class OpenCodeParser implements IParser {
       if (Number.isNaN(timestamp.getTime())) continue;
 
       const project = row.rootPath ? basename(row.rootPath) : "unknown";
-      const sessionId = row.sessionID || "unknown";
+      const rawSessionId = row.sessionID || "unknown";
+      const rootSessionId =
+        rawSessionId === "unknown" ? rawSessionId : resolveRoot(rawSessionId);
+      const isSubagent = rootSessionId !== rawSessionId;
       if (row.role !== "user" && row.role !== "assistant") continue;
       if (seenMessage(seen, row.sessionID, row.messageId)) continue;
 
-      sessionEvents.push({
-        sessionId,
-        source: "opencode",
-        project,
-        timestamp,
-        role: row.role === "user" ? "user" : "assistant",
-      });
+      // Subagent user messages are delegated tasks from the parent agent, not human prompts.
+      if (!(row.role === "user" && isSubagent)) {
+        sessionEvents.push({
+          sessionId: rootSessionId,
+          source: "opencode",
+          project,
+          timestamp,
+          role: row.role === "user" ? "user" : "assistant",
+        });
+      }
 
       if (row.role !== "assistant") continue;
 
@@ -278,7 +296,7 @@ export class OpenCodeParser implements IParser {
       if (!tokens || !hasTokens(tokens)) continue;
 
       entries.push({
-        sessionId,
+        sessionId: rootSessionId,
         source: "opencode",
         model: row.modelID || "unknown",
         project,

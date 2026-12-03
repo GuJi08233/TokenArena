@@ -11,7 +11,10 @@ import type {
   TokenUsageEntry,
 } from "../domain/types";
 import { trimTrailingSeparators } from "../infrastructure/fs/utils";
-import { readSqliteRows, type SqliteQueryRows } from "../infrastructure/sqlite";
+import {
+  readSqliteRowsReadonly,
+  type SqliteQueryRows,
+} from "../infrastructure/sqlite";
 import { registerParser } from "./registry";
 import type { IParser, ToolDefinition } from "./types";
 
@@ -38,6 +41,14 @@ const MODEL_USAGE_QUERY = `SELECT
     OR model_usage.cache_creation_input_tokens > 0`;
 
 const SESSION_QUERY = `SELECT
+  id,
+  parent_id as parentId,
+  directory,
+  time_created as timeCreated,
+  time_updated as timeUpdated
+  FROM session`;
+
+const LEGACY_SESSION_QUERY = `SELECT
   id,
   directory,
   time_created as timeCreated,
@@ -71,6 +82,7 @@ interface ZCodeModelUsageRow {
 
 interface ZCodeSessionRow {
   id?: unknown;
+  parentId?: unknown;
   directory?: unknown;
   timeCreated?: unknown;
   timeUpdated?: unknown;
@@ -194,7 +206,58 @@ function getOrCreateDraft(
   return next;
 }
 
-function buildSessionUsage(entries: TokenUsageEntry[]) {
+function resolveRootSessionId(
+  sessionId: string,
+  knownSessions: ReadonlySet<string>,
+  parentBySession: ReadonlyMap<string, string>,
+  cache: Map<string, string>,
+): string {
+  const cached = cache.get(sessionId);
+  if (cached) {
+    return cached;
+  }
+
+  const path: string[] = [];
+  const positions = new Map<string, number>();
+  let current = sessionId;
+  let root = current;
+
+  while (true) {
+    const cachedRoot = cache.get(current);
+    if (cachedRoot) {
+      root = cachedRoot;
+      break;
+    }
+
+    const position = positions.get(current);
+    if (position !== undefined) {
+      root = path.slice(position).sort()[0] ?? current;
+      break;
+    }
+
+    positions.set(current, path.length);
+    path.push(current);
+
+    const parent = parentBySession.get(current);
+    if (!parent || !knownSessions.has(parent)) {
+      root = current;
+      break;
+    }
+
+    current = parent;
+  }
+
+  for (const id of path) {
+    cache.set(id, root);
+  }
+
+  return root;
+}
+
+function buildSessionUsage(
+  entries: TokenUsageEntry[],
+  resolveRoot: (sessionId: string) => string,
+) {
   const usageBySession = new Map<string, Map<string, SessionModelUsage>>();
 
   for (const entry of entries) {
@@ -202,10 +265,11 @@ function buildSessionUsage(entries: TokenUsageEntry[]) {
       continue;
     }
 
-    let byModel = usageBySession.get(entry.sessionId);
+    const rootSessionId = resolveRoot(entry.sessionId);
+    let byModel = usageBySession.get(rootSessionId);
     if (!byModel) {
       byModel = new Map<string, SessionModelUsage>();
-      usageBySession.set(entry.sessionId, byModel);
+      usageBySession.set(rootSessionId, byModel);
     }
 
     const cacheCreationTokens = entry.cacheCreationTokens ?? 0;
@@ -248,6 +312,25 @@ function buildSessions(input: {
   turnRows: ZCodeTurnUsageRow[];
   entries: TokenUsageEntry[];
 }): SessionMetadata[] {
+  const knownSessions = new Set<string>();
+  const parentBySession = new Map<string, string>();
+
+  for (const row of input.sessionRows) {
+    const sessionId = getString(row.id);
+    if (!sessionId) {
+      continue;
+    }
+    knownSessions.add(sessionId);
+    const parentId = getString(row.parentId);
+    if (parentId) {
+      parentBySession.set(sessionId, parentId);
+    }
+  }
+
+  const rootCache = new Map<string, string>();
+  const resolveRoot = (sessionId: string) =>
+    resolveRootSessionId(sessionId, knownSessions, parentBySession, rootCache);
+
   const drafts = new Map<string, ZCodeSessionDraft>();
 
   for (const row of input.sessionRows) {
@@ -256,13 +339,28 @@ function buildSessions(input: {
       continue;
     }
 
-    const draft = getOrCreateDraft(
-      drafts,
-      sessionId,
-      getPathLeaf(getString(row.directory)),
-    );
-    draft.fallbackFirstAt = parseUnixMillis(row.timeCreated);
-    draft.fallbackLastAt = parseUnixMillis(row.timeUpdated);
+    const rootId = resolveRoot(sessionId);
+    const isRoot = rootId === sessionId;
+    const project = getPathLeaf(getString(row.directory));
+    const draft = getOrCreateDraft(drafts, rootId, project);
+    if (isRoot && project !== "unknown") {
+      draft.project = project;
+    }
+
+    const createdAt = parseUnixMillis(row.timeCreated);
+    const updatedAt = parseUnixMillis(row.timeUpdated);
+    if (
+      createdAt &&
+      (!draft.fallbackFirstAt || createdAt < draft.fallbackFirstAt)
+    ) {
+      draft.fallbackFirstAt = createdAt;
+    }
+    if (
+      updatedAt &&
+      (!draft.fallbackLastAt || updatedAt > draft.fallbackLastAt)
+    ) {
+      draft.fallbackLastAt = updatedAt;
+    }
   }
 
   for (const row of input.messageRows) {
@@ -284,8 +382,9 @@ function buildSessions(input: {
       continue;
     }
 
-    const draft = getOrCreateDraft(drafts, sessionId, "unknown");
-    draft.messageCount += 1;
+    const rootId = resolveRoot(sessionId);
+    const isSubagent = rootId !== sessionId;
+    const draft = getOrCreateDraft(drafts, rootId, "unknown");
 
     if (!draft.firstMessageAt || timestamp < draft.firstMessageAt) {
       draft.firstMessageAt = timestamp;
@@ -293,6 +392,14 @@ function buildSessions(input: {
     if (!draft.lastMessageAt || timestamp > draft.lastMessageAt) {
       draft.lastMessageAt = timestamp;
     }
+
+    // Subagent user messages are delegated prompts from the parent agent, not
+    // human prompts; fold only assistant replies and timing into the root.
+    if (role === "user" && isSubagent) {
+      continue;
+    }
+
+    draft.messageCount += 1;
 
     if (role === "user") {
       draft.userMessageCount += 1;
@@ -306,11 +413,11 @@ function buildSessions(input: {
       continue;
     }
 
-    const draft = getOrCreateDraft(drafts, sessionId, "unknown");
+    const draft = getOrCreateDraft(drafts, resolveRoot(sessionId), "unknown");
     draft.activeSeconds += Math.round(toSafeNumber(row.durationMs) / 1000);
   }
 
-  const usageBySession = buildSessionUsage(input.entries);
+  const usageBySession = buildSessionUsage(input.entries, resolveRoot);
   const host = hostname().replace(/\.local$/, "");
 
   return Array.from(drafts.values())
@@ -398,8 +505,23 @@ export class ZCodeParser implements IParser {
 
   constructor(options: ZCodeParserOptions = {}) {
     this.dbPath = options.dbPath || DEFAULT_DB_PATH;
-    this.queryRows = options.queryRows || readSqliteRows;
+    this.queryRows = options.queryRows || readSqliteRowsReadonly;
     this.tool = createToolDefinition(this.dbPath);
+  }
+
+  private async querySessionRows(): Promise<ZCodeSessionRow[]> {
+    try {
+      return await this.queryRows<ZCodeSessionRow>(this.dbPath, SESSION_QUERY);
+    } catch (error) {
+      const message = (error as Error).message ?? "";
+      if (message.includes("parent_id")) {
+        return this.queryRows<ZCodeSessionRow>(
+          this.dbPath,
+          LEGACY_SESSION_QUERY,
+        );
+      }
+      throw error;
+    }
   }
 
   async parse(): Promise<ParseResult> {
@@ -466,7 +588,7 @@ export class ZCodeParser implements IParser {
 
     try {
       [sessionRows, messageRows, turnRows] = await Promise.all([
-        this.queryRows<ZCodeSessionRow>(this.dbPath, SESSION_QUERY),
+        this.querySessionRows(),
         this.queryRows<ZCodeMessageRow>(this.dbPath, MESSAGE_QUERY),
         this.queryRows<ZCodeTurnUsageRow>(this.dbPath, TURN_USAGE_QUERY),
       ]);

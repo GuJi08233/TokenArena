@@ -339,4 +339,244 @@ describe("ZCodeParser", () => {
       totalTokens: 30,
     });
   });
+
+  it("folds single-level and nested subagent sessions into the root parent without counting delegated user prompts", async () => {
+    const dataDir = makeTempDir("tokenarena-zcode-subagents-");
+    const dbPath = join(dataDir, "db.sqlite");
+    writeFileSync(dbPath, "", "utf-8");
+
+    const parser = new ZCodeParser({
+      dbPath,
+      queryRows: async <TRow>(_targetDbPath: string, query: string) => {
+        if (query.includes("FROM model_usage")) {
+          return [
+            {
+              sessionId: "root-1",
+              directory: "C:\\work\\TokenArena",
+              model: "step-5",
+              startedAt: 1782022740000,
+              inputTokens: 1000,
+              outputTokens: 200,
+              reasoningTokens: 50,
+              cacheReadInputTokens: 400,
+              cacheCreationInputTokens: 0,
+            },
+            {
+              sessionId: "child-1",
+              directory: "C:\\work\\OtherWorktree",
+              model: "step-5",
+              startedAt: 1782022800000,
+              inputTokens: 500,
+              outputTokens: 100,
+              reasoningTokens: 20,
+              cacheReadInputTokens: 200,
+              cacheCreationInputTokens: 0,
+            },
+            {
+              sessionId: "grandchild-1",
+              directory: "C:\\work\\TokenArena",
+              model: "gpt-5.4",
+              startedAt: 1782022860000,
+              inputTokens: 300,
+              outputTokens: 60,
+              reasoningTokens: 0,
+              cacheReadInputTokens: 100,
+              cacheCreationInputTokens: 0,
+            },
+          ] as TRow[];
+        }
+
+        if (query.includes("FROM session")) {
+          return [
+            // Intentionally list children before parent to verify root project wins.
+            {
+              id: "child-1",
+              parentId: "root-1",
+              directory: "C:\\work\\OtherWorktree",
+              timeCreated: 1782022800000,
+              timeUpdated: 1782022850000,
+            },
+            {
+              id: "grandchild-1",
+              parentId: "child-1",
+              directory: "C:\\work\\TokenArena",
+              timeCreated: 1782022860000,
+              timeUpdated: 1782022920000,
+            },
+            {
+              id: "root-1",
+              parentId: null,
+              directory: "C:\\work\\TokenArena",
+              timeCreated: 1782022740000,
+              timeUpdated: 1782022900000,
+            },
+          ] as TRow[];
+        }
+
+        if (query.includes("FROM message")) {
+          return [
+            {
+              sessionId: "root-1",
+              timeCreated: 1782022740000,
+              data: JSON.stringify({
+                role: "user",
+                time: { created: 1782022740000 },
+              }),
+            },
+            {
+              sessionId: "root-1",
+              timeCreated: 1782022750000,
+              data: JSON.stringify({
+                role: "assistant",
+                time: { created: 1782022750000 },
+              }),
+            },
+            {
+              sessionId: "child-1",
+              timeCreated: 1782022800000,
+              data: JSON.stringify({
+                role: "user",
+                time: { created: 1782022800000 },
+              }),
+            },
+            {
+              sessionId: "child-1",
+              timeCreated: 1782022830000,
+              data: JSON.stringify({
+                role: "assistant",
+                time: { created: 1782022830000 },
+              }),
+            },
+            {
+              sessionId: "grandchild-1",
+              timeCreated: 1782022860000,
+              data: JSON.stringify({
+                role: "user",
+                time: { created: 1782022860000 },
+              }),
+            },
+            {
+              sessionId: "grandchild-1",
+              timeCreated: 1782022920000,
+              data: JSON.stringify({
+                role: "assistant",
+                time: { created: 1782022920000 },
+              }),
+            },
+          ] as TRow[];
+        }
+
+        if (query.includes("FROM turn_usage")) {
+          return [
+            { sessionId: "root-1", durationMs: 20_000 },
+            { sessionId: "child-1", durationMs: 15_000 },
+            { sessionId: "grandchild-1", durationMs: 10_000 },
+          ] as TRow[];
+        }
+
+        return [];
+      },
+    });
+
+    const result = await parser.parse();
+
+    // Buckets preserve each model_usage row's own project so historical bucket keys stay stable.
+    expect(result.buckets).toHaveLength(3);
+    expect(result.buckets.map((bucket) => bucket.project).sort()).toEqual([
+      "OtherWorktree",
+      "TokenArena",
+      "TokenArena",
+    ]);
+
+    expect(result.sessions).toHaveLength(1);
+    expect(result.sessions[0]).toMatchObject({
+      source: "zcode",
+      project: "TokenArena",
+      firstMessageAt: new Date(1782022740000).toISOString(),
+      lastMessageAt: new Date(1782022920000).toISOString(),
+      durationSeconds: 180,
+      activeSeconds: 45,
+      // 2 root messages + 2 subagent assistant replies (2 delegated user prompts excluded)
+      messageCount: 4,
+      userMessageCount: 1,
+      inputTokens: 1100,
+      outputTokens: 290,
+      reasoningTokens: 70,
+      cachedTokens: 700,
+      totalTokens: 2160,
+      primaryModel: "step-5",
+    });
+    expect(result.sessions[0]?.modelUsages).toHaveLength(2);
+  });
+
+  it("handles parent cycles, orphan parentIds, and legacy databases without parent_id", async () => {
+    const dataDir = makeTempDir("tokenarena-zcode-edge-");
+    const dbPath = join(dataDir, "db.sqlite");
+    writeFileSync(dbPath, "", "utf-8");
+
+    const cycleParser = new ZCodeParser({
+      dbPath,
+      queryRows: async <TRow>(_targetDbPath: string, query: string) => {
+        if (query.includes("FROM session")) {
+          return [
+            {
+              id: "cycle-b",
+              parentId: "cycle-a",
+              directory: "C:\\work\\Cycle",
+              timeCreated: 1782022740000,
+              timeUpdated: 1782022760000,
+            },
+            {
+              id: "cycle-a",
+              parentId: "cycle-b",
+              directory: "C:\\work\\Cycle",
+              timeCreated: 1782022750000,
+              timeUpdated: 1782022780000,
+            },
+            {
+              id: "orphan-1",
+              parentId: "missing-parent",
+              directory: "C:\\work\\Orphan",
+              timeCreated: 1782022800000,
+              timeUpdated: 1782022820000,
+            },
+          ] as TRow[];
+        }
+        return [];
+      },
+    });
+
+    const cycleResult = await cycleParser.parse();
+    expect(cycleResult.sessions).toHaveLength(2);
+    expect(
+      cycleResult.sessions.map((session) => session.project).sort(),
+    ).toEqual(["Cycle", "Orphan"]);
+
+    const legacyQueries: string[] = [];
+    const legacyParser = new ZCodeParser({
+      dbPath,
+      queryRows: async <TRow>(_targetDbPath: string, query: string) => {
+        legacyQueries.push(query);
+        if (query.includes("parent_id")) {
+          throw new Error("no such column: parent_id");
+        }
+        if (query.includes("FROM session")) {
+          return [
+            {
+              id: "legacy-1",
+              directory: "C:\\work\\Legacy",
+              timeCreated: 1782022740000,
+              timeUpdated: 1782022760000,
+            },
+          ] as TRow[];
+        }
+        return [];
+      },
+    });
+
+    const legacyResult = await legacyParser.parse();
+    expect(legacyResult.sessions).toHaveLength(1);
+    expect(legacyResult.sessions[0]?.project).toBe("Legacy");
+    expect(legacyQueries.some((q) => q.includes("parent_id"))).toBe(true);
+  });
 });

@@ -8,7 +8,10 @@ import type {
   SessionEvent,
   TokenUsageEntry,
 } from "../domain/types";
-import { readSqliteRows, type SqliteQueryRows } from "../infrastructure/sqlite";
+import {
+  readSqliteRowsReadonly,
+  type SqliteQueryRows,
+} from "../infrastructure/sqlite";
 import { registerParser } from "./registry";
 import type { IParser, ToolDefinition } from "./types";
 
@@ -158,7 +161,7 @@ export class CherryStudioParser implements IParser {
 
   constructor(options: CherryStudioParserOptions = {}) {
     this.dbPath = options.dbPath || resolveCherryStudioDbPath();
-    this.queryRows = options.queryRows || readSqliteRows;
+    this.queryRows = options.queryRows || readSqliteRowsReadonly;
     this.tool = createToolDefinition(this.dbPath);
   }
 
@@ -222,6 +225,20 @@ export class CherryStudioParser implements IParser {
       });
     }
 
+    const usageSessionIds = new Set<string>();
+    for (const entry of entries) {
+      if (entry.sessionId) {
+        usageSessionIds.add(entry.sessionId);
+      }
+    }
+
+    if (usageSessionIds.size === 0) {
+      return {
+        buckets: aggregateToBuckets(entries),
+        sessions: [],
+      };
+    }
+
     let messageRows: CherryStudioMessageRow[];
     try {
       messageRows = await this.queryRows<CherryStudioMessageRow>(
@@ -238,7 +255,9 @@ export class CherryStudioParser implements IParser {
     const sessionEvents: SessionEvent[] = [];
     for (const row of messageRows) {
       const sessionId = getNonEmptyString(row.sessionId);
-      if (!sessionId) continue;
+      // Topics without any non-zero usage (failed/cancelled/unmetered chats)
+      // must not create empty 0-token sessions.
+      if (!sessionId || !usageSessionIds.has(sessionId)) continue;
 
       const role =
         row.role === "user" || row.role === "assistant" ? row.role : null;
