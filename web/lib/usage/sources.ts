@@ -3,6 +3,14 @@ export function normalizeUsageSource(source: string): string {
   return source === "snow-app" ? "snow" : source;
 }
 
+/**
+ * Sources tracked via token buckets only. Incoming session rows for these
+ * sources (for example from an older CLI daemon) are ignored at ingest time.
+ */
+export function isTokenOnlyUsageSource(source: string): boolean {
+  return normalizeUsageSource(source) === "muse";
+}
+
 export function getUsageSourceLabel(source: string): string {
   const normalized = normalizeUsageSource(source);
   return normalized === "snow" ? "Snow" : normalized;

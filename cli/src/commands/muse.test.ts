@@ -205,8 +205,7 @@ describe("runMuseExportCommand", () => {
     expect(result.buckets).toHaveLength(1);
     expect(result.buckets[0]?.inputTokens).toBe(250);
     expect(result.buckets[0]?.outputTokens).toBe(22);
-    expect(result.sessions).toHaveLength(1);
-    expect(result.sessions[0]?.messageCount).toBe(2);
+    expect(result.sessions).toEqual([]);
   });
 });
 

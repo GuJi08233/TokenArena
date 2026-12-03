@@ -17,6 +17,7 @@ import { tokenCountToBigInt } from "@/lib/token-counts";
 import { getTransactionTimeoutMs } from "@/lib/transaction-timeout";
 import { Prisma } from "../../generated/prisma/client";
 import type { ingestRequestSchema } from "./contracts";
+import { isTokenOnlyUsageSource } from "./sources";
 
 type IngestPayload = ReturnType<typeof ingestRequestSchema.parse>;
 type UsageWriteClient = Pick<
@@ -458,6 +459,7 @@ async function upsertSessionGroup(
 async function upsertSessions(
   db: UsageWriteClient,
   input: IngestUsagePayloadInput,
+  inputSessions: IngestPayload["sessions"],
   catalog: Awaited<ReturnType<typeof getPricingCatalog>>,
 ) {
   const byKey = new Map<
@@ -468,7 +470,7 @@ async function upsertSessions(
     }
   >();
 
-  for (const session of input.payload.sessions) {
+  for (const session of inputSessions) {
     const key = `${session.source}\u0000${session.sessionHash}`;
     const normalizedUsage = normalizeSessionUsage(session, catalog);
     const usage =
@@ -596,6 +598,9 @@ export async function deleteUsageDeviceSnapshot(
 export async function ingestUsagePayload(input: IngestUsagePayloadInput) {
   const seenAt = new Date();
   const catalog = await getPricingCatalog();
+  const sessions = input.payload.sessions.filter(
+    (session) => !isTokenOnlyUsageSource(session.source),
+  );
 
   return prisma.$transaction(
     async (tx) => {
@@ -617,20 +622,18 @@ export async function ingestUsagePayload(input: IngestUsagePayloadInput) {
       const existingSessionStarts = await findExistingSessionStartDates(tx, {
         userId: input.userId,
         deviceId: input.payload.device.deviceId,
-        sessions: input.payload.sessions.map((session) => ({
+        sessions: sessions.map((session) => ({
           source: session.source,
           sessionHash: session.sessionHash,
         })),
       });
 
       await upsertBuckets(tx, input);
-      await upsertSessions(tx, input, catalog);
+      await upsertSessions(tx, input, sessions, catalog);
 
       const affectedDates = collectAffectedLeaderboardDates({
         bucketStarts: input.payload.buckets.map((bucket) => bucket.bucketStart),
-        sessionStarts: input.payload.sessions.map(
-          (session) => session.firstMessageAt,
-        ),
+        sessionStarts: sessions.map((session) => session.firstMessageAt),
         existingSessionStarts,
       });
 
@@ -645,7 +648,7 @@ export async function ingestUsagePayload(input: IngestUsagePayloadInput) {
       return {
         ok: true,
         bucketCount: input.payload.buckets.length,
-        sessionCount: input.payload.sessions.length,
+        sessionCount: sessions.length,
         deviceId: input.payload.device.deviceId,
       };
     },

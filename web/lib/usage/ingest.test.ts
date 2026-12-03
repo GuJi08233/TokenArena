@@ -405,4 +405,82 @@ describe("ingestUsagePayload", () => {
       deviceId: "device-1234",
     });
   });
+
+  it("persists muse buckets while ignoring incoming muse sessions", async () => {
+    const tx = buildTransactionClient();
+    mocks.prisma.$transaction.mockImplementation(async (callback) =>
+      callback(tx),
+    );
+    const payload = ingestRequestSchema.parse({
+      ...buildPayload(false),
+      buckets: [
+        {
+          source: "muse",
+          model: "muse-spark",
+          projectKey: "muse",
+          projectLabel: "Muse",
+          bucketStart: "2026-12-03T02:00:00.000Z",
+          inputTokens: 1000,
+          outputTokens: 200,
+          reasoningTokens: 0,
+          cachedTokens: 0,
+          cacheCreationTokens: 0,
+          totalTokens: 1200,
+        },
+      ],
+      sessions: [
+        {
+          source: "muse",
+          projectKey: "muse",
+          projectLabel: "Muse",
+          sessionHash: "muse-session-1",
+          firstMessageAt: "2026-12-03T02:01:00.000Z",
+          lastMessageAt: "2026-12-03T02:02:00.000Z",
+          durationSeconds: 60,
+          activeSeconds: 0,
+          messageCount: 3,
+          userMessageCount: 0,
+          primaryModel: "muse-spark",
+          totalTokens: 1200,
+        },
+        {
+          source: "codex",
+          projectKey: "proj-a",
+          projectLabel: "Project A",
+          sessionHash: "codex-session-1",
+          firstMessageAt: "2026-12-03T02:05:00.000Z",
+          lastMessageAt: "2026-12-03T02:10:00.000Z",
+          durationSeconds: 300,
+          activeSeconds: 120,
+          messageCount: 6,
+          userMessageCount: 2,
+          primaryModel: "gpt-5.4",
+          totalTokens: 500,
+        },
+      ],
+    });
+
+    const result = await ingestUsagePayload({
+      userId: "user-1",
+      apiKeyId: "key-1",
+      payload,
+    });
+
+    expect(mocks.findExistingSessionStartDates).toHaveBeenCalledWith(tx, {
+      userId: "user-1",
+      deviceId: "device-1234",
+      sessions: [{ source: "codex", sessionHash: "codex-session-1" }],
+    });
+    expect(tx.$executeRaw).toHaveBeenCalledTimes(2);
+    const values = boundValues(tx.$executeRaw);
+    expect(values).toContain("muse-spark");
+    expect(values).toContain("codex-session-1");
+    expect(values).not.toContain("muse-session-1");
+    expect(result).toEqual({
+      ok: true,
+      bucketCount: 1,
+      sessionCount: 1,
+      deviceId: "device-1234",
+    });
+  });
 });

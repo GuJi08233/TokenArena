@@ -3,6 +3,7 @@ import { dashboardQuerySchema, ingestRequestSchema } from "./contracts";
 import {
   getUsageSourceFilter,
   getUsageSourceLabel,
+  isTokenOnlyUsageSource,
   normalizeUsageSource,
 } from "./sources";
 import { schemaVersion } from "./types";
@@ -54,5 +55,12 @@ describe("Snow read-side grouping", () => {
   });
   it("keeps an absent dashboard filter absent", () => {
     expect(dashboardQuerySchema.parse({}).source).toBeUndefined();
+  });
+
+  it("marks muse as a token-only source without affecting other sources", () => {
+    expect(isTokenOnlyUsageSource("muse")).toBe(true);
+    expect(isTokenOnlyUsageSource("codex")).toBe(false);
+    expect(isTokenOnlyUsageSource("claude-code")).toBe(false);
+    expect(isTokenOnlyUsageSource("snow-app")).toBe(false);
   });
 });

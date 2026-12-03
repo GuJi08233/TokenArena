@@ -2,12 +2,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { aggregateToBuckets } from "../domain/aggregator";
-import { extractSessions } from "../domain/session-extractor";
-import type {
-  ParseResult,
-  SessionEvent,
-  TokenUsageEntry,
-} from "../domain/types";
+import type { ParseResult, TokenUsageEntry } from "../domain/types";
 import { readFileSafe } from "../infrastructure/fs/utils";
 import { registerParser } from "./registry";
 import type { IParser, ToolDefinition } from "./types";
@@ -210,20 +205,14 @@ export class MuseParser implements IParser {
     }
 
     const entries = museRecordsToEntries(records);
-    // Muse's records carry no message roles, so every event is an
-    // assistant generation record: session user counts and prompt hours
-    // stay 0 rather than being fabricated (see the reconciliation doc).
-    const events: SessionEvent[] = entries.map((entry) => ({
-      sessionId: entry.sessionId ?? "",
-      source: entry.source,
-      project: entry.project,
-      timestamp: entry.timestamp,
-      role: "assistant",
-    }));
 
+    // Muse is a hosted agent runtime that spawns high-volume automated runs
+    // with no user message roles or active duration. Track token buckets only
+    // (mirroring CursorParser) so Muse usage counts toward tokens and cost
+    // without flooding session totals or the recent sessions list.
     const result: ParseResult = {
       buckets: aggregateToBuckets(entries),
-      sessions: extractSessions(events, entries),
+      sessions: [],
     };
     if (partial) result.partial = true;
     return result;

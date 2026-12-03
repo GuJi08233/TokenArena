@@ -204,7 +204,7 @@ describe("MuseParser", () => {
     });
   });
 
-  it("aggregates buckets and sessions from a real export", async () => {
+  it("aggregates token buckets without emitting sessions from a real export", async () => {
     const dir = makeTempDir();
     const filePath = writeExport(dir, [
       record({
@@ -234,12 +234,7 @@ describe("MuseParser", () => {
     expect(bucket?.outputTokens).toBe(30);
     expect(bucket?.totalTokens).toBe(290);
 
-    expect(result.sessions).toHaveLength(1);
-    const session = result.sessions[0];
-    expect(session?.messageCount).toBe(2);
-    expect(session?.userMessageCount).toBe(0);
-    expect(session?.totalTokens).toBe(290);
-    expect(session?.primaryModel).toBe("muse-spark");
+    expect(result.sessions).toEqual([]);
   });
 
   it("flags partial when a line cannot be used, keeping the rest", async () => {
@@ -264,6 +259,6 @@ describe("MuseParser", () => {
     expect(result.partial).toBe(true);
     expect(result.buckets).toHaveLength(1);
     expect(result.buckets[0]?.inputTokens).toBe(100);
-    expect(result.sessions).toHaveLength(1);
+    expect(result.sessions).toEqual([]);
   });
 });

@@ -213,11 +213,12 @@ Web 只读统计将 `snow` 与 `snow-app` 汇总为 **Snow**，工具筛选同�
   报告缓存命中量，`cachedTokens` 按统一规则记 0（未提供该维度），
   不用重复携带量估算缓存读取——那会把推断写成供应商侧事实，
   并污染缓存占比类统计与成就。
-- **缺失维度**：Muse 不提供 reasoning 与缓存写入字段，按统一规则
-  记 0（表示未提供，不臆造）。用量记录不携带消息角色，会话的
-  `userMessageCount` 与 `userPromptHours` 恒为 0，会话消息数以生成
-  记录条数计；`activeSeconds` 因缺少用户事件恒为 0，
-  `durationSeconds` 按首末条生成记录计算。
+- **缺失维度与会话口径**：Muse 不提供 reasoning 与缓存写入字段，按统一规则
+  记 0（表示未提供，不臆造）。由于 Muse 作为托管 agent 运行时会高频产生大量
+  无用户角色、无活跃时长的后台运行会话，与 Cursor 一致按**仅统计 token 桶**处理：
+  解析器只聚合半小时 token 桶（`sessions: []`），`sessionId` 仍保留用于导出与解析的
+  `(sessionId, messageId)` 去重；Web 入库侧同时忽略历史旧版 CLI 上传的 `muse` 会话，
+  不计入会话数、消息数、总跨度与最近会话表。
 - **项目维度**：Muse 对话没有 cwd 项目概念，project 固定为 `Muse`。
 
 ## 新增本地来源（cc-switch / magpie 参考）
