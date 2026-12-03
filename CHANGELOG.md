@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.32.0](https://github.com/GuJi08233/TokenArena/compare/v0.31.0...v0.32.0) (2026-12-03)
+
+
+### Features
+
+* **cli:** optimize startup, incremental parse caching, and sync throughput ([491b230](https://github.com/GuJi08233/TokenArena/commit/491b230cb51e86f456392b63bdbc69c013a198ad))
+
+
+### Bug Fixes
+
+* **cli:** move lazy parser loader out of cli/src/parsers ([cf0c14c](https://github.com/GuJi08233/TokenArena/commit/cf0c14c8c32d2cb455c6d766ffa71622dba6dce2))
+
 ## [0.31.0](https://github.com/GuJi08233/TokenArena/compare/v0.30.2...v0.31.0) (2026-12-03)
 
 
