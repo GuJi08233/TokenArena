@@ -16,6 +16,7 @@ import { FiltersBar } from "@/components/usage/filters-bar";
 import { KpiGrid } from "@/components/usage/kpi-grid";
 import { UsagePageShell } from "@/components/usage/page-shell";
 import { SessionsSection } from "@/components/usage/sessions-section";
+import { ToolModelOverviewSection } from "@/components/usage/tool-model-overview-section";
 import { UsageShareMenu } from "@/components/usage/usage-share-menu";
 import { UsageVisualizationCard } from "@/components/usage/usage-visualization-card";
 import { Link } from "@/i18n/navigation";
@@ -234,6 +235,8 @@ export default async function UsagePage({
               />
               <UsageVisualizationCard
                 trendData={dashboard.tokenTrend}
+                toolTrend={dashboard.toolTrend}
+                modelTrend={dashboard.modelTrend}
                 heatmapData={dashboard.hourlyActivityHeatmap}
                 yearlyHeatmap={{
                   locale,
@@ -243,9 +246,16 @@ export default async function UsagePage({
                   markdown: heatmapMarkdown,
                 }}
               />
+              <ToolModelOverviewSection
+                tools={dashboard.breakdowns.tools}
+                models={dashboard.breakdowns.models}
+                modelPricingRows={dashboard.modelPricingRows}
+                activeFilters={dashboard.filters}
+              />
               <BreakdownGrid
                 breakdowns={dashboard.breakdowns}
                 activeFilters={dashboard.filters}
+                dimensions={["devices", "projects"]}
               />
               <SessionsSection
                 sessions={dashboard.sessions}

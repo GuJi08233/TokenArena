@@ -769,6 +769,98 @@ describe("getUsageDashboardSnapshot", () => {
     expect(snapshot.sessions).toHaveLength(1);
     expect(snapshot.sessionListTotalCount).toBe(1);
   });
+
+  it("builds toolTrend and modelTrend timelines from current buckets and sessions", async () => {
+    mocks.resolveOfficialPricingMatch.mockReturnValue({
+      providerId: "deepseek",
+      providerName: "DeepSeek",
+      modelId: "deepseek-flash",
+      modelName: "DeepSeek V4.1 Flash",
+      cost: { input: 0.15, output: 0.6 },
+    });
+    mocks.estimateCostUsd.mockReturnValue({
+      totalUsd: 0.75,
+      inputUsd: 0.15,
+      outputUsd: 0.6,
+      reasoningUsd: 0,
+      cacheUsd: 0,
+      cacheCreationUsd: 0,
+    });
+    mocks.usageBucketFindMany
+      .mockResolvedValueOnce([
+        {
+          id: "b1",
+          deviceId: "dev_1",
+          source: "zcode",
+          model: "deepseek-v4.1-flash-1017",
+          projectKey: "proj",
+          projectLabel: "Project",
+          bucketStart: new Date("2026-03-25T04:00:00.000Z"),
+          totalTokens: 1_000_000,
+          inputTokens: 500_000,
+          outputTokens: 500_000,
+          reasoningTokens: 0,
+          cachedTokens: 0,
+          cacheCreationTokens: 0,
+        },
+      ])
+      .mockResolvedValueOnce([]);
+    mocks.usageSessionFindMany
+      .mockResolvedValueOnce([
+        {
+          id: "s1",
+          deviceId: "dev_1",
+          source: "zcode",
+          projectKey: "proj",
+          projectLabel: "Project",
+          firstMessageAt: new Date("2026-03-25T04:00:00.000Z"),
+          durationSeconds: 300,
+          activeSeconds: 120,
+          totalTokens: 1_000_000,
+          messageCount: 6,
+          userMessageCount: 3,
+        },
+      ])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([]);
+
+    const snapshot = await getUsageDashboardSnapshot({
+      userId: "user_123",
+      range,
+      filters: {},
+    });
+
+    expect(snapshot.toolTrend.series).toEqual([
+      {
+        key: "zcode",
+        label: "zcode",
+        totalTokens: 1_000_000,
+        estimatedCostUsd: 0.75,
+        totalSeconds: 300,
+      },
+    ]);
+    expect(snapshot.toolTrend.points.at(-1)?.byKey.zcode).toEqual({
+      totalTokens: 1_000_000,
+      estimatedCostUsd: 0.75,
+      totalSeconds: 300,
+    });
+    expect(snapshot.modelTrend.series).toEqual([
+      {
+        key: "deepseek-v4.1-flash-1017",
+        label: "deepseek-v4.1-flash-1017",
+        totalTokens: 1_000_000,
+        estimatedCostUsd: 0.75,
+        totalSeconds: 0,
+      },
+    ]);
+    expect(
+      snapshot.modelTrend.points.at(-1)?.byKey["deepseek-v4.1-flash-1017"],
+    ).toEqual({
+      totalTokens: 1_000_000,
+      estimatedCostUsd: 0.75,
+      totalSeconds: 0,
+    });
+  });
 });
 
 describe("getTokenTrend", () => {

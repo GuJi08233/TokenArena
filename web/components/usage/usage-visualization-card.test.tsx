@@ -9,6 +9,10 @@ vi.mock("next-intl", () => ({
     (namespace?: string) => (key: string, values?: Record<string, number>) => {
       const trendMessages = {
         title: "Daily Trend",
+        toolTitle: "By Tool",
+        modelTitle: "By Model",
+        others: "Others",
+        emptySeries: "No usage data in this range.",
         total: "Total",
         cache: "Cache",
         input: "Input",
@@ -167,5 +171,105 @@ describe("UsageVisualizationCard", () => {
     );
 
     expect(markup).toContain("No priced usage in this range.");
+  });
+
+  it("renders tool and model trend tabs and interactive series legends", () => {
+    const toolTrend = {
+      series: [
+        {
+          key: "zcode",
+          label: "zcode",
+          totalTokens: 1_000_000,
+          estimatedCostUsd: 3.5,
+          totalSeconds: 1800,
+        },
+        {
+          key: "antigravity",
+          label: "Antigravity",
+          totalTokens: 500_000,
+          estimatedCostUsd: 2.0,
+          totalSeconds: 900,
+        },
+      ],
+      points: [
+        {
+          label: "2026-03-24",
+          start: "2026-03-24T00:00:00.000Z",
+          totalTokens: 1_500_000,
+          estimatedCostUsd: 5.5,
+          totalSeconds: 2700,
+          byKey: {
+            zcode: {
+              totalTokens: 1_000_000,
+              estimatedCostUsd: 3.5,
+              totalSeconds: 1800,
+            },
+            antigravity: {
+              totalTokens: 500_000,
+              estimatedCostUsd: 2.0,
+              totalSeconds: 900,
+            },
+          },
+        },
+      ],
+    };
+    const modelTrend = {
+      series: [
+        {
+          key: "deepseek-v4.1-flash-1017",
+          label: "deepseek-v4.1-flash-1017",
+          totalTokens: 1_500_000,
+          estimatedCostUsd: 1.2,
+          totalSeconds: 0,
+        },
+      ],
+      points: [
+        {
+          label: "2026-03-24",
+          start: "2026-03-24T00:00:00.000Z",
+          totalTokens: 1_500_000,
+          estimatedCostUsd: 1.2,
+          totalSeconds: 0,
+          byKey: {
+            "deepseek-v4.1-flash-1017": {
+              totalTokens: 1_500_000,
+              estimatedCostUsd: 1.2,
+              totalSeconds: 0,
+            },
+          },
+        },
+      ],
+    };
+
+    const toolMarkup = renderToStaticMarkup(
+      <UsageVisualizationCard
+        defaultMode="toolTrend"
+        trendData={trendData}
+        toolTrend={toolTrend}
+        modelTrend={modelTrend}
+        heatmapData={heatmapData}
+      />,
+    );
+
+    expect(toolMarkup).toContain("By Tool");
+    expect(toolMarkup).toContain("By Model");
+    expect(toolMarkup).toContain("zcode");
+    expect(toolMarkup).toContain("Antigravity");
+    expect(toolMarkup).toContain("66.7%");
+    expect(toolMarkup).toContain(">Time</button>");
+
+    const modelMarkup = renderToStaticMarkup(
+      <UsageVisualizationCard
+        defaultMode="modelTrend"
+        defaultMetricView="time"
+        trendData={trendData}
+        toolTrend={toolTrend}
+        modelTrend={modelTrend}
+        heatmapData={heatmapData}
+      />,
+    );
+
+    expect(modelMarkup).toContain("deepseek-v4.1-flash-1017");
+    expect(modelMarkup).not.toContain(">Time</button>");
   });
 });

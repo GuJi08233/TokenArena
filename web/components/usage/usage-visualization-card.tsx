@@ -1,6 +1,6 @@
 "use client";
 
-import { Activity, Calendar, CalendarRange } from "lucide-react";
+import { Activity, Calendar, CalendarRange, Cpu, Wrench } from "lucide-react";
 import dynamic from "next/dynamic";
 import { useLocale, useTranslations } from "next-intl";
 import { Fragment, useState } from "react";
@@ -12,18 +12,30 @@ import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import type { ProfileHeatmapDay } from "@/lib/social/queries";
 import {
   formatDuration,
+  formatPercentage,
   formatTokenCount,
   formatUsdAmount,
 } from "@/lib/usage/format";
 import type {
+  DimensionTrendData,
   HourlyActivityHeatmapCell,
   HourlyActivityHeatmapMetric,
   TokenTrendPoint,
 } from "@/lib/usage/types";
 import { cn } from "@/lib/utils";
+import {
+  buildDimensionTrendChartModel,
+  type DimensionTrendMetric,
+  type DimensionTrendSeriesItem,
+} from "./dimension-trend-series";
 import { TOKEN_TREND_SERIES } from "./token-trend-series";
 
-type VisualizationMode = "trend" | "heatmap" | "yearly";
+type VisualizationMode =
+  | "trend"
+  | "toolTrend"
+  | "modelTrend"
+  | "heatmap"
+  | "yearly";
 type VisualizationMetricView = "tokens" | "cost" | "time";
 type TrendMetricView = "tokens" | "cost" | "totalTime";
 
@@ -37,6 +49,8 @@ type YearlyHeatmapProps = {
 
 type UsageVisualizationCardProps = {
   trendData: TokenTrendPoint[];
+  toolTrend?: DimensionTrendData;
+  modelTrend?: DimensionTrendData;
   heatmapData: HourlyActivityHeatmapCell[];
   yearlyHeatmap?: YearlyHeatmapProps;
   defaultMode?: VisualizationMode;
@@ -59,6 +73,17 @@ const UsageVisualizationChart = dynamic(
     import("./usage-visualization-chart").then(
       (mod) => mod.UsageVisualizationChart,
     ),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="h-[21rem] w-full animate-pulse rounded-xl bg-muted/50" />
+    ),
+  },
+);
+
+const DimensionTrendChart = dynamic(
+  () =>
+    import("./dimension-trend-chart").then((mod) => mod.DimensionTrendChart),
   {
     ssr: false,
     loading: () => (
@@ -283,8 +308,211 @@ function TrendLegend({
   );
 }
 
+function formatDimensionLegendValue(
+  value: number,
+  metric: DimensionTrendMetric,
+  locale: string,
+) {
+  if (metric === "cost") {
+    return formatUsdAmount(value, locale, { compact: true });
+  }
+
+  if (metric === "time") {
+    return formatDuration(value, { compact: true });
+  }
+
+  return formatTokenCount(value);
+}
+
+function DimensionTrendLegend({
+  series,
+  metric,
+  locale,
+  highlightedKey,
+  pinnedKey,
+  onHover,
+  onTogglePin,
+}: {
+  series: DimensionTrendSeriesItem[];
+  metric: DimensionTrendMetric;
+  locale: string;
+  highlightedKey: string | null;
+  pinnedKey: string | null;
+  onHover: (key: string | null) => void;
+  onTogglePin: (key: string) => void;
+}) {
+  if (series.length === 0) {
+    return null;
+  }
+
+  return (
+    <div className="flex min-h-6 flex-wrap items-center justify-end gap-1.5 text-xs">
+      {series.map((item) => {
+        const isPinned = pinnedKey === item.key;
+        const isDimmed = highlightedKey !== null && highlightedKey !== item.key;
+
+        return (
+          <button
+            key={item.key}
+            type="button"
+            aria-pressed={isPinned}
+            onMouseEnter={() => onHover(item.key)}
+            onMouseLeave={() => onHover(null)}
+            onFocus={() => onHover(item.key)}
+            onBlur={() => onHover(null)}
+            onClick={() => onTogglePin(item.key)}
+            className={cn(
+              "inline-flex max-w-full items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs transition-all",
+              isPinned
+                ? "border-foreground/30 bg-muted text-foreground"
+                : "border-transparent bg-muted/40 text-muted-foreground hover:border-border/70 hover:text-foreground",
+              isDimmed && "opacity-45",
+            )}
+          >
+            <span
+              className="size-2.5 shrink-0 rounded-xs"
+              style={{ backgroundColor: item.color }}
+            />
+            <span className="max-w-40 truncate font-medium text-foreground">
+              {item.label}
+            </span>
+            <span className="shrink-0 tabular-nums text-muted-foreground">
+              {formatDimensionLegendValue(item.total, metric, locale)}
+            </span>
+            <span className="shrink-0 tabular-nums text-muted-foreground/80">
+              {formatPercentage(item.share, locale)}
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function HourlyHeatmapPanel({
+  heatmapData,
+  heatmapMetric,
+  metricView,
+  showEmptyCostState,
+  locale,
+}: {
+  heatmapData: HourlyActivityHeatmapCell[];
+  heatmapMetric: Extract<
+    HourlyActivityHeatmapMetric,
+    "totalTokens" | "estimatedCostUsd" | "activeSeconds"
+  >;
+  metricView: VisualizationMetricView;
+  showEmptyCostState: boolean;
+  locale: string;
+}) {
+  const tHeatmap = useTranslations("usage.hourlyHeatmap");
+
+  return (
+    <div
+      className={cn(
+        "flex flex-col justify-between",
+        VISUALIZATION_PANEL_HEIGHT_CLASS,
+      )}
+    >
+      <div className="flex min-h-0 flex-1 items-center">
+        <div className="mx-auto w-full max-w-[1000px]">
+          <div
+            className="grid w-full gap-x-0.5 gap-y-1"
+            style={{
+              gridTemplateColumns: "3rem repeat(24, minmax(0, 1fr))",
+            }}
+          >
+            {WEEKDAY_KEYS.map((weekdayKey, weekday) => (
+              <Fragment key={weekdayKey}>
+                <div className="flex items-center pr-2 text-xs font-medium text-muted-foreground">
+                  {tHeatmap(`weekdays.${weekdayKey}`)}
+                </div>
+
+                {HOURS.map((hour) => {
+                  const cell = heatmapData[weekday * 24 + hour];
+
+                  if (!cell) {
+                    return (
+                      <div
+                        key={`${weekdayKey}-${String(hour).padStart(2, "0")}`}
+                        aria-hidden="true"
+                        className="aspect-square w-full rounded-[6px] ring-1 ring-border/20"
+                        style={EMPTY_CELL_STYLE}
+                      />
+                    );
+                  }
+
+                  const level = getHeatmapLevel(
+                    cell[heatmapMetric],
+                    heatmapMetric,
+                    heatmapData,
+                  );
+                  const tooltipLabel = buildHeatmapTooltipLabel({
+                    cell,
+                    metric: heatmapMetric,
+                    locale,
+                    tHeatmap,
+                  });
+
+                  return (
+                    <div
+                      key={`${weekdayKey}-${String(hour).padStart(2, "0")}`}
+                      role="img"
+                      title={tooltipLabel}
+                      aria-label={tooltipLabel}
+                      className={cn(
+                        "aspect-square w-full rounded-[6px] ring-1 ring-border/20 transition-all duration-150 ease-out",
+                        "hover:z-10 hover:-translate-y-0.5 hover:scale-[1.07] hover:ring-foreground/40 hover:shadow-[0_12px_30px_-18px_rgba(0,0,0,0.45)]",
+                      )}
+                      style={getHeatmapStyle(level, heatmapMetric)}
+                    />
+                  );
+                })}
+              </Fragment>
+            ))}
+
+            <div aria-hidden="true" />
+            {HOURS.map((hour) => (
+              <div
+                key={hour}
+                className="pt-1 text-center text-[10px] leading-none text-muted-foreground"
+              >
+                {hour % 3 === 0 ? String(hour).padStart(2, "0") : ""}
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-3">
+        <div className="text-xs text-muted-foreground">
+          {metricView === "time" ? tHeatmap("activeTimeLegend") : null}
+        </div>
+
+        <div className="flex min-w-0 flex-wrap items-center justify-end gap-x-2 gap-y-2 text-xs text-muted-foreground">
+          <span>{tHeatmap("less")}</span>
+          {HEATMAP_LEVEL_MIXES.map((_, level) => (
+            <span
+              key={`legend-${HEATMAP_LEVEL_MIXES[level]}`}
+              className="size-3 rounded-[4px] ring-1 ring-border/30"
+              style={getHeatmapStyle(level, heatmapMetric)}
+            />
+          ))}
+          <span>{tHeatmap("more")}</span>
+        </div>
+      </div>
+
+      {showEmptyCostState ? (
+        <p className="text-xs text-muted-foreground">{tHeatmap("emptyCost")}</p>
+      ) : null}
+    </div>
+  );
+}
+
 export function UsageVisualizationCard({
   trendData,
+  toolTrend,
+  modelTrend,
   heatmapData,
   yearlyHeatmap,
   defaultMode = "trend",
@@ -298,19 +526,80 @@ export function UsageVisualizationCard({
   // react-doctor-disable-next-line react-doctor/no-derived-useState -- metricView toggle button, initial value from prop
   const [metricView, setMetricView] =
     useState<VisualizationMetricView>(defaultMetricView);
+  const [hoveredSeriesKey, setHoveredSeriesKey] = useState<string | null>(null);
+  const [pinnedSeriesKey, setPinnedSeriesKey] = useState<string | null>(null);
 
-  const effectiveMode = mode === "yearly" && !yearlyHeatmap ? "trend" : mode;
-  const trendMetricView = getTrendMetricView(metricView);
-  const heatmapMetric = getHeatmapMetric(metricView);
+  const effectiveMode: VisualizationMode =
+    mode === "yearly" && !yearlyHeatmap
+      ? "trend"
+      : mode === "toolTrend" && !toolTrend
+        ? "trend"
+        : mode === "modelTrend" && !modelTrend
+          ? "trend"
+          : mode;
+  const effectiveMetricView: VisualizationMetricView =
+    effectiveMode === "modelTrend" && metricView === "time"
+      ? "tokens"
+      : metricView;
+  const visibleMetricOptions =
+    effectiveMode === "modelTrend"
+      ? METRIC_OPTIONS.filter((option) => option.value !== "time")
+      : METRIC_OPTIONS;
+  const trendMetricView = getTrendMetricView(effectiveMetricView);
+  const heatmapMetric = getHeatmapMetric(effectiveMetricView);
   const showTrendEmptyCostState =
-    metricView === "cost" &&
+    effectiveMetricView === "cost" &&
     trendData.every((point) => point.estimatedCostUsd <= 0);
   const showHeatmapEmptyCostState =
-    metricView === "cost" &&
+    effectiveMetricView === "cost" &&
     heatmapData.every((cell) => cell.estimatedCostUsd <= 0);
+
+  const activeDimensionData =
+    effectiveMode === "toolTrend"
+      ? toolTrend
+      : effectiveMode === "modelTrend"
+        ? modelTrend
+        : undefined;
+  const dimensionModel = activeDimensionData
+    ? buildDimensionTrendChartModel(
+        activeDimensionData,
+        effectiveMetricView,
+        tTrend("others"),
+      )
+    : null;
+  const validSeriesKeys = new Set(
+    dimensionModel?.series.map((item) => item.key) ?? [],
+  );
+  const activePinnedKey =
+    pinnedSeriesKey && validSeriesKeys.has(pinnedSeriesKey)
+      ? pinnedSeriesKey
+      : null;
+  const activeHoveredKey =
+    hoveredSeriesKey && validSeriesKeys.has(hoveredSeriesKey)
+      ? hoveredSeriesKey
+      : null;
+  const highlightedSeriesKey = activeHoveredKey ?? activePinnedKey;
 
   const modeOptions = [
     { value: "trend" as const, label: tTrend("title"), icon: Activity },
+    ...(toolTrend
+      ? [
+          {
+            value: "toolTrend" as const,
+            label: tTrend("toolTitle"),
+            icon: Wrench,
+          },
+        ]
+      : []),
+    ...(modelTrend
+      ? [
+          {
+            value: "modelTrend" as const,
+            label: tTrend("modelTitle"),
+            icon: Cpu,
+          },
+        ]
+      : []),
     { value: "heatmap" as const, label: tHeatmap("title"), icon: Calendar },
     ...(yearlyHeatmap
       ? [
@@ -322,6 +611,16 @@ export function UsageVisualizationCard({
         ]
       : []),
   ];
+
+  const handleModeChange = (nextMode: VisualizationMode) => {
+    setMode(nextMode);
+    setHoveredSeriesKey(null);
+    setPinnedSeriesKey(null);
+  };
+
+  const handleTogglePinSeries = (key: string) => {
+    setPinnedSeriesKey((current) => (current === key ? null : key));
+  };
 
   return (
     <Card>
@@ -344,7 +643,7 @@ export function UsageVisualizationCard({
                       ? "bg-background text-foreground shadow-xs hover:bg-background"
                       : "text-muted-foreground hover:text-foreground",
                   )}
-                  onClick={() => setMode(option.value)}
+                  onClick={() => handleModeChange(option.value)}
                 >
                   <Icon className="size-3.5" />
                   <span className="truncate">{option.label}</span>
@@ -366,8 +665,8 @@ export function UsageVisualizationCard({
             </div>
           ) : (
             <div className="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-border/70 bg-muted/40 p-0.5">
-              {METRIC_OPTIONS.map((option) => {
-                const isActive = metricView === option.value;
+              {visibleMetricOptions.map((option) => {
+                const isActive = effectiveMetricView === option.value;
                 return (
                   <Button
                     key={option.value}
@@ -417,7 +716,50 @@ export function UsageVisualizationCard({
                 />
               </div>
             )}
-            <TrendLegend metricView={metricView} className="justify-end" />
+            <TrendLegend
+              metricView={effectiveMetricView}
+              className="justify-end"
+            />
+          </>
+        ) : (effectiveMode === "toolTrend" || effectiveMode === "modelTrend") &&
+          dimensionModel ? (
+          <>
+            {dimensionModel.series.length === 0 ? (
+              <div
+                className={cn(
+                  "flex items-center rounded-xl border border-dashed px-4 text-sm text-muted-foreground",
+                  VISUALIZATION_PANEL_HEIGHT_CLASS,
+                )}
+              >
+                {effectiveMetricView === "cost"
+                  ? tTrend("emptyCost")
+                  : tTrend("emptySeries")}
+              </div>
+            ) : (
+              <div
+                className={cn(
+                  "w-full min-w-0",
+                  VISUALIZATION_PANEL_HEIGHT_CLASS,
+                )}
+              >
+                <DimensionTrendChart
+                  rows={dimensionModel.rows}
+                  series={dimensionModel.series}
+                  metric={effectiveMetricView}
+                  locale={locale}
+                  highlightedKey={highlightedSeriesKey}
+                />
+              </div>
+            )}
+            <DimensionTrendLegend
+              series={dimensionModel.series}
+              metric={effectiveMetricView}
+              locale={locale}
+              highlightedKey={highlightedSeriesKey}
+              pinnedKey={activePinnedKey}
+              onHover={setHoveredSeriesKey}
+              onTogglePin={handleTogglePinSeries}
+            />
           </>
         ) : effectiveMode === "yearly" && yearlyHeatmap ? (
           <div className="flex min-h-[14rem] flex-col justify-center py-2">
@@ -429,106 +771,13 @@ export function UsageVisualizationCard({
             />
           </div>
         ) : (
-          <div
-            className={cn(
-              "flex flex-col justify-between",
-              VISUALIZATION_PANEL_HEIGHT_CLASS,
-            )}
-          >
-            <div className="flex min-h-0 flex-1 items-center">
-              <div className="mx-auto w-full max-w-[1000px]">
-                <div
-                  className="grid w-full gap-x-0.5 gap-y-1"
-                  style={{
-                    gridTemplateColumns: "3rem repeat(24, minmax(0, 1fr))",
-                  }}
-                >
-                  {WEEKDAY_KEYS.map((weekdayKey, weekday) => (
-                    <Fragment key={weekdayKey}>
-                      <div className="flex items-center pr-2 text-xs font-medium text-muted-foreground">
-                        {tHeatmap(`weekdays.${weekdayKey}`)}
-                      </div>
-
-                      {HOURS.map((hour) => {
-                        const cell = heatmapData[weekday * 24 + hour];
-
-                        if (!cell) {
-                          return (
-                            <div
-                              key={`${weekdayKey}-${String(hour).padStart(2, "0")}`}
-                              aria-hidden="true"
-                              className="aspect-square w-full rounded-[6px] ring-1 ring-border/20"
-                              style={EMPTY_CELL_STYLE}
-                            />
-                          );
-                        }
-
-                        const level = getHeatmapLevel(
-                          cell[heatmapMetric],
-                          heatmapMetric,
-                          heatmapData,
-                        );
-                        const tooltipLabel = buildHeatmapTooltipLabel({
-                          cell,
-                          metric: heatmapMetric,
-                          locale,
-                          tHeatmap,
-                        });
-
-                        return (
-                          <div
-                            key={`${weekdayKey}-${String(hour).padStart(2, "0")}`}
-                            role="img"
-                            title={tooltipLabel}
-                            aria-label={tooltipLabel}
-                            className={cn(
-                              "aspect-square w-full rounded-[6px] ring-1 ring-border/20 transition-all duration-150 ease-out",
-                              "hover:z-10 hover:-translate-y-0.5 hover:scale-[1.07] hover:ring-foreground/40 hover:shadow-[0_12px_30px_-18px_rgba(0,0,0,0.45)]",
-                            )}
-                            style={getHeatmapStyle(level, heatmapMetric)}
-                          />
-                        );
-                      })}
-                    </Fragment>
-                  ))}
-
-                  <div aria-hidden="true" />
-                  {HOURS.map((hour) => (
-                    <div
-                      key={hour}
-                      className="pt-1 text-center text-[10px] leading-none text-muted-foreground"
-                    >
-                      {hour % 3 === 0 ? String(hour).padStart(2, "0") : ""}
-                    </div>
-                  ))}
-                </div>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-3">
-              <div className="text-xs text-muted-foreground">
-                {metricView === "time" ? tHeatmap("activeTimeLegend") : null}
-              </div>
-
-              <div className="flex min-w-0 flex-wrap items-center justify-end gap-x-2 gap-y-2 text-xs text-muted-foreground">
-                <span>{tHeatmap("less")}</span>
-                {HEATMAP_LEVEL_MIXES.map((_, level) => (
-                  <span
-                    key={`legend-${HEATMAP_LEVEL_MIXES[level]}`}
-                    className="size-3 rounded-[4px] ring-1 ring-border/30"
-                    style={getHeatmapStyle(level, heatmapMetric)}
-                  />
-                ))}
-                <span>{tHeatmap("more")}</span>
-              </div>
-            </div>
-
-            {showHeatmapEmptyCostState ? (
-              <p className="text-xs text-muted-foreground">
-                {tHeatmap("emptyCost")}
-              </p>
-            ) : null}
-          </div>
+          <HourlyHeatmapPanel
+            heatmapData={heatmapData}
+            heatmapMetric={heatmapMetric}
+            metricView={effectiveMetricView}
+            showEmptyCostState={showHeatmapEmptyCostState}
+            locale={locale}
+          />
         )}
       </CardContent>
     </Card>

@@ -30,6 +30,9 @@ vi.mock("next-intl", () => ({
             title: "Breakdowns",
             description:
               "Break down usage by device, tool, model, and project.",
+            devicesProjectsTitle: "Devices & Projects",
+            devicesProjectsDescription:
+              "Break down usage by device and project.",
             filteredBadge: `${values?.count ?? 0} selected`,
             clickToFilter: "Click bar to filter",
             clickToRemoveFilter: "Click bar to remove filter",
@@ -201,5 +204,20 @@ describe("BreakdownGrid", () => {
       markup.match(/data-variant="secondary"[^>]*>Est\. Cost<\/button>/g) ?? [],
     ).toHaveLength(1);
     expect(markup).not.toContain("No priced usage in this range.");
+  });
+
+  it("can scope the breakdown grid to devices and projects only", () => {
+    const markup = renderToStaticMarkup(
+      <BreakdownGrid
+        breakdowns={breakdowns}
+        dimensions={["devices", "projects"]}
+      />,
+    );
+
+    expect(markup).toContain("Devices &amp; Projects");
+    expect(markup).toContain("Devices");
+    expect(markup).toContain("Projects");
+    expect(markup).not.toContain(">Tools<");
+    expect(markup).not.toContain(">Models<");
   });
 });

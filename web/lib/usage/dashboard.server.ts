@@ -11,6 +11,7 @@ import {
 import type {
   ActivityTrendPoint,
   DashboardRange,
+  DimensionTrendData,
   HourlyActivityHeatmapCell,
   ModelPricingRow,
   TokenTrendPoint,
@@ -29,6 +30,8 @@ export type UsageDashboardData = {
   truncated: boolean;
   overview: UsageOverviewMetrics;
   tokenTrend: TokenTrendPoint[];
+  toolTrend?: DimensionTrendData;
+  modelTrend?: DimensionTrendData;
   activityTrend: ActivityTrendPoint[];
   hourlyActivityHeatmap: HourlyActivityHeatmapCell[];
   breakdowns: UsageBreakdowns;
@@ -63,6 +66,8 @@ export async function getUsageDashboardData(input: {
       truncated,
       overview,
       tokenTrend,
+      toolTrend,
+      modelTrend,
       activityTrend,
       hourlyActivityHeatmap,
       breakdowns,
@@ -83,6 +88,8 @@ export async function getUsageDashboardData(input: {
     truncated,
     overview,
     tokenTrend,
+    toolTrend,
+    modelTrend,
     activityTrend,
     hourlyActivityHeatmap,
     breakdowns,

@@ -81,6 +81,34 @@ export type TokenTrendPoint = {
   totalSeconds: number;
 };
 
+export type DimensionTrendSeries = {
+  key: string;
+  label: string;
+  totalTokens: number;
+  estimatedCostUsd: number;
+  totalSeconds: number;
+};
+
+export type DimensionTrendValue = {
+  totalTokens: number;
+  estimatedCostUsd: number;
+  totalSeconds: number;
+};
+
+export type DimensionTrendPoint = {
+  label: string;
+  start: string;
+  totalTokens: number;
+  estimatedCostUsd: number;
+  totalSeconds: number;
+  byKey: Record<string, DimensionTrendValue>;
+};
+
+export type DimensionTrendData = {
+  series: DimensionTrendSeries[];
+  points: DimensionTrendPoint[];
+};
+
 export type ActivityTrendPoint = {
   label: string;
   start: string;

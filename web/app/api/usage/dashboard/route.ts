@@ -59,6 +59,8 @@ export async function GET(request: Request) {
     },
     overview: dashboard.overview,
     tokenTrend: dashboard.tokenTrend,
+    toolTrend: dashboard.toolTrend,
+    modelTrend: dashboard.modelTrend,
     activityTrend: dashboard.activityTrend,
     hourlyActivityHeatmap: dashboard.hourlyActivityHeatmap,
     breakdowns: dashboard.breakdowns,

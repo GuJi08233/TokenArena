@@ -52,6 +52,9 @@ const mocks = vi.hoisted(() => ({
   SessionsSection: vi.fn(() =>
     React.createElement("div", { "data-slot": "sessions-section" }),
   ),
+  ToolModelOverviewSection: vi.fn(() =>
+    React.createElement("div", { "data-slot": "tool-model-overview-section" }),
+  ),
   UsageShareMenu: vi.fn(() =>
     React.createElement("div", { "data-slot": "usage-share-menu" }),
   ),
@@ -107,6 +110,10 @@ vi.mock("@/components/usage/page-shell", () => ({
 
 vi.mock("@/components/usage/sessions-section", () => ({
   SessionsSection: mocks.SessionsSection,
+}));
+
+vi.mock("@/components/usage/tool-model-overview-section", () => ({
+  ToolModelOverviewSection: mocks.ToolModelOverviewSection,
 }));
 
 vi.mock("@/components/usage/usage-share-menu", () => ({
@@ -231,6 +238,8 @@ describe("UsagePage", () => {
         truncated: false,
         overview,
         tokenTrend,
+        toolTrend: { series: [], points: [] },
+        modelTrend: { series: [], points: [] },
         activityTrend: [],
         hourlyActivityHeatmap,
         breakdowns,
@@ -278,6 +287,8 @@ describe("UsagePage", () => {
     expect(mocks.UsageVisualizationCard).toHaveBeenCalledWith(
       expect.objectContaining({
         trendData: expect.any(Array),
+        toolTrend: expect.objectContaining({ series: [], points: [] }),
+        modelTrend: expect.objectContaining({ series: [], points: [] }),
         heatmapData: expect.any(Array),
         yearlyHeatmap: expect.objectContaining({
           locale: "en",
@@ -285,6 +296,20 @@ describe("UsagePage", () => {
           markdown:
             "![TokenArena Activity](https://token.yishiguji.com/en/u/test_user/activity.svg)",
         }),
+      }),
+      undefined,
+    );
+    expect(mocks.ToolModelOverviewSection).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tools: [],
+        models: [],
+        modelPricingRows: [],
+      }),
+      undefined,
+    );
+    expect(mocks.BreakdownGrid).toHaveBeenCalledWith(
+      expect.objectContaining({
+        dimensions: ["devices", "projects"],
       }),
       undefined,
     );

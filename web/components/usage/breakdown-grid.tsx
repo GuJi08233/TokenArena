@@ -38,6 +38,7 @@ const BreakdownChartInner = dynamic(
 type BreakdownGridProps = {
   breakdowns: UsageBreakdowns;
   activeFilters?: UsageFilters;
+  dimensions?: readonly BreakdownKey[];
   defaultOpen?: boolean;
   defaultMetricView?: BreakdownMetricView;
 };
@@ -244,6 +245,7 @@ function toChartData(
 function BreakdownGridInner({
   breakdowns,
   activeFilters,
+  dimensions,
   defaultOpen = true,
   defaultMetricView = "tokens",
 }: BreakdownGridProps) {
@@ -257,6 +259,14 @@ function BreakdownGridInner({
 
   const metric: BreakdownMetric =
     metricView === "cost" ? "estimatedCostUsd" : "totalTokens";
+  const visibleCards = dimensions
+    ? cards.filter((card) => dimensions.includes(card.key))
+    : cards;
+  const isDevicesAndProjectsOnly =
+    visibleCards.length === 2 &&
+    visibleCards.every(
+      (card) => card.key === "devices" || card.key === "projects",
+    );
 
   const handleSelectRow = (breakdownKey: BreakdownKey, rowKey: string) => {
     const filterKey = FILTER_KEY_BY_BREAKDOWN[breakdownKey];
@@ -268,8 +278,12 @@ function BreakdownGridInner({
 
   return (
     <CollapsibleSection
-      title={t("title")}
-      description={t("description")}
+      title={isDevicesAndProjectsOnly ? t("devicesProjectsTitle") : t("title")}
+      description={
+        isDevicesAndProjectsOnly
+          ? t("devicesProjectsDescription")
+          : t("description")
+      }
       defaultOpen={defaultOpen}
       headerAction={
         <div className="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-border/70 bg-muted/40 p-0.5">
@@ -298,7 +312,7 @@ function BreakdownGridInner({
       }
     >
       <div className="grid gap-3 md:grid-cols-2">
-        {cards.map((card) => {
+        {visibleCards.map((card) => {
           const rows = getDisplayRows(
             sortRowsByMetric(breakdowns[card.key], metric),
             t("others"),

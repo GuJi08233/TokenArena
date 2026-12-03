@@ -23,6 +23,9 @@ import type {
   ActivityTrendPoint,
   BreakdownRow,
   DashboardRange,
+  DimensionTrendData,
+  DimensionTrendPoint,
+  DimensionTrendSeries,
   FilterOption,
   HourlyActivityHeatmapCell,
   ModelPricingRow,
@@ -512,6 +515,168 @@ function buildTokenTrend(
   }
 
   return Array.from(seeded.values());
+}
+
+function buildDimensionTrend(input: {
+  range: DashboardRange;
+  catalog: Awaited<ReturnType<typeof getPricingCatalog>>;
+  buckets: UsageBucketRecord[];
+  sessions?: UsageSessionRecord[];
+  getBucketDimension: (bucket: UsageBucketRecord) => {
+    key: string;
+    label: string;
+  };
+  getSessionDimension?: (session: UsageSessionRecord) => {
+    key: string;
+    label: string;
+  };
+}): DimensionTrendData {
+  const seeded = new Map<string, DimensionTrendPoint>(
+    listRangeBuckets(input.range).map((bucket) => [
+      bucket.key,
+      {
+        label: bucket.label,
+        start: bucket.start.toISOString(),
+        totalTokens: 0,
+        estimatedCostUsd: 0,
+        totalSeconds: 0,
+        byKey: {},
+      },
+    ]),
+  );
+  const seriesMap = new Map<string, DimensionTrendSeries>();
+
+  const ensureSeries = (key: string, label: string) => {
+    let entry = seriesMap.get(key);
+    if (!entry) {
+      entry = {
+        key,
+        label,
+        totalTokens: 0,
+        estimatedCostUsd: 0,
+        totalSeconds: 0,
+      };
+      seriesMap.set(key, entry);
+    }
+    return entry;
+  };
+
+  const ensurePointEntry = (point: DimensionTrendPoint, key: string) => {
+    let entry = point.byKey[key];
+    if (!entry) {
+      entry = {
+        totalTokens: 0,
+        estimatedCostUsd: 0,
+        totalSeconds: 0,
+      };
+      point.byKey[key] = entry;
+    }
+    return entry;
+  };
+
+  for (const bucket of input.buckets) {
+    const timeKey = groupByHourOrDay(input.range, bucket.bucketStart);
+    const point = seeded.get(timeKey);
+    if (!point) {
+      continue;
+    }
+
+    const { key, label } = input.getBucketDimension(bucket);
+    if (!key) {
+      continue;
+    }
+
+    const cost = estimateBucketCostUsd(bucket, input.catalog);
+    point.totalTokens += bucket.totalTokens;
+    point.estimatedCostUsd += cost;
+
+    const pointEntry = ensurePointEntry(point, key);
+    pointEntry.totalTokens += bucket.totalTokens;
+    pointEntry.estimatedCostUsd += cost;
+
+    const series = ensureSeries(key, label);
+    series.totalTokens += bucket.totalTokens;
+    series.estimatedCostUsd += cost;
+  }
+
+  if (input.sessions && input.getSessionDimension) {
+    for (const session of input.sessions) {
+      const timeKey = groupByHourOrDay(input.range, session.firstMessageAt);
+      const point = seeded.get(timeKey);
+      if (!point) {
+        continue;
+      }
+
+      const { key, label } = input.getSessionDimension(session);
+      if (!key) {
+        continue;
+      }
+
+      point.totalSeconds += session.durationSeconds;
+
+      const pointEntry = ensurePointEntry(point, key);
+      pointEntry.totalSeconds += session.durationSeconds;
+
+      const series = ensureSeries(key, label);
+      series.totalSeconds += session.durationSeconds;
+    }
+  }
+
+  const series = Array.from(seriesMap.values()).sort((left, right) => {
+    if (right.totalTokens !== left.totalTokens) {
+      return right.totalTokens - left.totalTokens;
+    }
+    if (right.estimatedCostUsd !== left.estimatedCostUsd) {
+      return right.estimatedCostUsd - left.estimatedCostUsd;
+    }
+    if (right.totalSeconds !== left.totalSeconds) {
+      return right.totalSeconds - left.totalSeconds;
+    }
+    return left.label.localeCompare(right.label);
+  });
+
+  return {
+    series,
+    points: Array.from(seeded.values()),
+  };
+}
+
+function buildToolTrend(
+  input: UsageQueryInput,
+  catalog: Awaited<ReturnType<typeof getPricingCatalog>>,
+  buckets: UsageBucketRecord[],
+  sessions: UsageSessionRecord[],
+): DimensionTrendData {
+  return buildDimensionTrend({
+    range: input.range,
+    catalog,
+    buckets,
+    sessions,
+    getBucketDimension: (bucket) => ({
+      key: normalizeUsageSource(bucket.source),
+      label: getUsageSourceLabel(bucket.source),
+    }),
+    getSessionDimension: (session) => ({
+      key: normalizeUsageSource(session.source),
+      label: getUsageSourceLabel(session.source),
+    }),
+  });
+}
+
+function buildModelTrend(
+  input: UsageQueryInput,
+  catalog: Awaited<ReturnType<typeof getPricingCatalog>>,
+  buckets: UsageBucketRecord[],
+): DimensionTrendData {
+  return buildDimensionTrend({
+    range: input.range,
+    catalog,
+    buckets,
+    getBucketDimension: (bucket) => ({
+      key: bucket.model,
+      label: bucket.model,
+    }),
+  });
 }
 
 export async function getActivityTrend(input: UsageQueryInput) {
@@ -1161,6 +1326,8 @@ export async function getUsageDashboardSnapshot(input: UsageQueryInput) {
       currentBuckets,
       currentSessions,
     ),
+    toolTrend: buildToolTrend(input, catalog, currentBuckets, currentSessions),
+    modelTrend: buildModelTrend(input, catalog, currentBuckets),
     activityTrend: buildActivityTrend(input, currentSessions),
     hourlyActivityHeatmap: buildHourlyActivityHeatmap(
       input,
