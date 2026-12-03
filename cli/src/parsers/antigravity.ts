@@ -9,9 +9,10 @@ import type {
   TokenUsageEntry,
 } from "../domain/types";
 import {
-  readSqliteRowsReadonly,
   type SqliteQueryRows,
+  withSqliteReadonlySession,
 } from "../infrastructure/sqlite";
+import { computeWalDbFingerprint } from "../services/parse-cache";
 import { registerParser } from "./registry";
 import {
   decodeProtobuf,
@@ -22,7 +23,12 @@ import {
   ProtobufDecodeError,
   type ProtobufField,
 } from "./shared/protobuf";
-import type { IParser, ToolDefinition } from "./types";
+import type {
+  FileParseCache,
+  IParser,
+  ParseCacheInputs,
+  ToolDefinition,
+} from "./types";
 
 const TOOL_ID = "antigravity";
 const TOOL_NAME = "Antigravity";
@@ -93,7 +99,7 @@ function toBytes(value: unknown): Uint8Array | null {
     if (trimmed.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(trimmed)) {
       return null;
     }
-    return Uint8Array.from(Buffer.from(trimmed, "hex"));
+    return Buffer.from(trimmed, "hex");
   }
   return null;
 }
@@ -342,14 +348,31 @@ function discoverDatabases(homeDir: string): DiscoveryResult {
   return { sources, incomplete };
 }
 
+interface CachedAntigravityEntry {
+  key: string;
+  sessionId: string;
+  model: string;
+  project: string;
+  timestampMs: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  cacheCreationTokens: number;
+}
+
+interface CachedAntigravityDbData {
+  entries: CachedAntigravityEntry[];
+  link: TrajectoryParentLink;
+}
+
 export class AntigravityParser implements IParser {
   readonly tool: ToolDefinition;
   private readonly homeDir: string;
-  private readonly queryRows: SqliteQueryRows;
+  private readonly customQueryRows?: SqliteQueryRows;
 
   constructor(options: AntigravityParserOptions = {}) {
     this.homeDir = options.homeDir ?? homedir();
-    this.queryRows = options.queryRows ?? readSqliteRowsReadonly;
+    this.customQueryRows = options.queryRows;
     this.tool = {
       id: TOOL_ID,
       name: TOOL_NAME,
@@ -363,26 +386,86 @@ export class AntigravityParser implements IParser {
     );
   }
 
-  private async queryTrajectoryMetadata(
-    dbPath: string,
-  ): Promise<TrajectoryMetadataRow[]> {
-    try {
-      return await this.queryRows<TrajectoryMetadataRow>(
+  listCacheInputs(): ParseCacheInputs | null {
+    const { sources, incomplete } = discoverDatabases(this.homeDir);
+    if (incomplete) return null;
+    return { sqliteDbs: sources.map((source) => source.dbPath) };
+  }
+
+  private async queryDatabase(dbPath: string): Promise<{
+    generators: GeneratorRow[];
+    steps: StepRow[];
+    metadataRows: TrajectoryMetadataRow[];
+  }> {
+    if (this.customQueryRows) {
+      const queryRows = this.customQueryRows;
+      // Keep hex() on the custom/CLI query path so binary BLOBs stay intact.
+      const generators = await queryRows<GeneratorRow>(
         dbPath,
-        "SELECT hex(data) AS data FROM trajectory_metadata_blob",
+        "SELECT idx, hex(data) AS data FROM gen_metadata ORDER BY idx",
       );
-    } catch (error) {
-      const message = (error as Error).message ?? "";
-      if (message.includes("no such table")) {
-        return [];
+      const steps = await queryRows<StepRow>(
+        dbPath,
+        "SELECT idx, hex(metadata) AS metadata FROM steps ORDER BY idx",
+      );
+      let metadataRows: TrajectoryMetadataRow[];
+      try {
+        metadataRows = await queryRows<TrajectoryMetadataRow>(
+          dbPath,
+          "SELECT hex(data) AS data FROM trajectory_metadata_blob",
+        );
+      } catch (error) {
+        const message = (error as Error).message ?? "";
+        if (message.includes("no such table")) {
+          metadataRows = [];
+        } else {
+          throw error;
+        }
       }
-      throw error;
+      return { generators, steps, metadataRows };
     }
+
+    return withSqliteReadonlySession(dbPath, (session) => {
+      // Native node:sqlite returns BLOB columns directly as Uint8Array,
+      // avoiding SQLite hex() expansion and JS hex-decoding overhead.
+      const generatorsSql = session.nativeBlobs
+        ? "SELECT idx, data FROM gen_metadata ORDER BY idx"
+        : "SELECT idx, hex(data) AS data FROM gen_metadata ORDER BY idx";
+      const stepsSql = session.nativeBlobs
+        ? "SELECT idx, metadata FROM steps ORDER BY idx"
+        : "SELECT idx, hex(metadata) AS metadata FROM steps ORDER BY idx";
+      const metadataSql = session.nativeBlobs
+        ? "SELECT data FROM trajectory_metadata_blob"
+        : "SELECT hex(data) AS data FROM trajectory_metadata_blob";
+
+      const generators = session.query<GeneratorRow>(generatorsSql);
+      const steps = session.query<StepRow>(stepsSql);
+      let metadataRows: TrajectoryMetadataRow[];
+      try {
+        metadataRows = session.query<TrajectoryMetadataRow>(metadataSql);
+      } catch (error) {
+        const message = (error as Error).message ?? "";
+        if (message.includes("no such table")) {
+          metadataRows = [];
+        } else {
+          throw error;
+        }
+      }
+      return { generators, steps, metadataRows };
+    });
   }
 
   // Both channels are live WAL databases. A main-file mtime list would miss
   // committed rows, so this parser deliberately does not expose listSourceFiles.
   async parse(): Promise<ParseResult> {
+    return this.runParse();
+  }
+
+  async parseWithFileCache(fileCache: FileParseCache): Promise<ParseResult> {
+    return this.runParse(fileCache);
+  }
+
+  private async runParse(fileCache?: FileParseCache): Promise<ParseResult> {
     const { sources, incomplete: discoveryIncomplete } = discoverDatabases(
       this.homeDir,
     );
@@ -404,25 +487,60 @@ export class AntigravityParser implements IParser {
       source: DatabaseSource;
       entries: Map<string, TokenUsageEntry>;
     }> = [];
+    const activeCacheKeys =
+      fileCache && !this.customQueryRows ? new Set<string>() : null;
     let incomplete = discoveryIncomplete;
     let partial = false;
 
     for (const source of sources) {
+      let cached: CachedAntigravityDbData | undefined;
+      let dbFingerprint: string | null = null;
+      const cacheKey = `${source.dbPath}\u0000${source.sessionId}`;
+
+      if (fileCache && !this.customQueryRows) {
+        activeCacheKeys?.add(cacheKey);
+        dbFingerprint = computeWalDbFingerprint(source.dbPath);
+        cached = fileCache.get<CachedAntigravityDbData>(
+          cacheKey,
+          dbFingerprint,
+        );
+      }
+
+      if (cached) {
+        const sourceEntries = new Map<string, TokenUsageEntry>();
+        for (const item of cached.entries) {
+          sourceEntries.set(item.key, {
+            sessionId: item.sessionId,
+            source: TOOL_ID,
+            model: item.model,
+            project: item.project,
+            timestamp: new Date(item.timestampMs),
+            inputTokens: item.inputTokens,
+            outputTokens: item.outputTokens,
+            reasoningTokens: 0,
+            cachedTokens: item.cachedTokens,
+            cacheCreationTokens: item.cacheCreationTokens,
+          });
+        }
+        if (cached.link.parentStem || cached.link.rootStem) {
+          let links = linksByNamespace.get(source.namespace);
+          if (!links) {
+            links = new Map<string, TrajectoryParentLink>();
+            linksByNamespace.set(source.namespace, links);
+          }
+          links.set(source.stem, cached.link);
+        }
+        parsedSources.push({ source, entries: sourceEntries });
+        continue;
+      }
+
       let generators: GeneratorRow[];
       let steps: StepRow[];
       let metadataRows: TrajectoryMetadataRow[];
       try {
-        // Encode BLOB columns with hex() so the sqlite3 -json CLI fallback
-        // never corrupts binary protobuf bytes when node:sqlite is unavailable.
-        generators = await this.queryRows<GeneratorRow>(
+        ({ generators, steps, metadataRows } = await this.queryDatabase(
           source.dbPath,
-          "SELECT idx, hex(data) AS data FROM gen_metadata ORDER BY idx",
-        );
-        steps = await this.queryRows<StepRow>(
-          source.dbPath,
-          "SELECT idx, hex(metadata) AS metadata FROM steps ORDER BY idx",
-        );
-        metadataRows = await this.queryTrajectoryMetadata(source.dbPath);
+        ));
       } catch (error) {
         incomplete = true;
         process.stderr.write(
@@ -437,10 +555,11 @@ export class AntigravityParser implements IParser {
         generators,
         steps,
       );
-      partial ||= result.partial;
+      let sourcePartial = result.partial;
       const link = parseTrajectoryLink(metadataRows, source.stem, () => {
-        partial = true;
+        sourcePartial = true;
       });
+      partial ||= sourcePartial;
       if (link.parentStem || link.rootStem) {
         let links = linksByNamespace.get(source.namespace);
         if (!links) {
@@ -449,7 +568,31 @@ export class AntigravityParser implements IParser {
         }
         links.set(source.stem, link);
       }
+      if (fileCache && !this.customQueryRows && !sourcePartial) {
+        const serializedEntries: CachedAntigravityEntry[] = [];
+        for (const [key, entry] of result.entries) {
+          serializedEntries.push({
+            key,
+            sessionId: entry.sessionId ?? source.sessionId,
+            model: entry.model,
+            project: entry.project,
+            timestampMs: entry.timestamp.getTime(),
+            inputTokens: entry.inputTokens,
+            outputTokens: entry.outputTokens,
+            cachedTokens: entry.cachedTokens,
+            cacheCreationTokens: entry.cacheCreationTokens ?? 0,
+          });
+        }
+        fileCache.set<CachedAntigravityDbData>(cacheKey, dbFingerprint, {
+          entries: serializedEntries,
+          link,
+        });
+      }
       parsedSources.push({ source, entries: result.entries });
+    }
+
+    if (fileCache && activeCacheKeys) {
+      fileCache.prune(activeCacheKeys);
     }
 
     const rootCacheByNamespace = new Map<string, Map<string, string>>();
@@ -515,9 +658,18 @@ export class AntigravityParser implements IParser {
   ): { entries: Map<string, TokenUsageEntry>; partial: boolean } {
     const entries = new Map<string, TokenUsageEntry>();
     const generatorData = new Map<number, unknown>();
+    const decodedModels = new Map<number, string>();
     let partial = false;
     const markPartial = () => {
       partial = true;
+    };
+    const resolveModel = (index: number | undefined): string => {
+      if (index === undefined) return "unknown";
+      const cached = decodedModels.get(index);
+      if (cached !== undefined) return cached;
+      const model = readModel(generatorData, index, markPartial);
+      decodedModels.set(index, model);
+      return model;
     };
 
     for (const row of generators) {
@@ -599,7 +751,7 @@ export class AntigravityParser implements IParser {
       const entry: TokenUsageEntry = {
         sessionId,
         source: TOOL_ID,
-        model: readModel(generatorData, modelIndex, markPartial),
+        model: resolveModel(modelIndex),
         project: "unknown",
         timestamp,
         inputTokens: usage.inputTokens,

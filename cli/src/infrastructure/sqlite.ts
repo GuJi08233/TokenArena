@@ -4,12 +4,18 @@ import { pathToFileURL } from "node:url";
 import { resolveCommandPath } from "../utils/command";
 import { logger } from "../utils/logger";
 
-type SqliteDatabaseSync<TRow> = {
+type SqliteDatabaseSync<TRow = unknown> = {
   close(): void;
   prepare(sql: string): {
     all(): TRow[];
   };
 };
+
+export interface SqliteReadonlySession {
+  /** True when backed by `node:sqlite`, which returns BLOB columns natively as `Uint8Array`. */
+  readonly nativeBlobs: boolean;
+  query<TRow>(sql: string): TRow[];
+}
 
 export type SqliteQueryRows = <TRow>(
   dbPath: string,
@@ -93,63 +99,76 @@ export function warnWhenWalSkipped(dbPath: string): void {
   }
 }
 
+async function loadBuiltinSqlite(): Promise<{
+  DatabaseSync: new (
+    location: string,
+    options?: { readOnly: boolean },
+  ) => SqliteDatabaseSync;
+} | null> {
+  return withSuppressedSqliteWarning(async () => {
+    const sqliteModuleId = "node:sqlite";
+    try {
+      return (await import(sqliteModuleId)) as {
+        DatabaseSync: new (
+          location: string,
+          options?: { readOnly: boolean },
+        ) => SqliteDatabaseSync;
+      };
+    } catch (err) {
+      const error = err as NodeJS.ErrnoException;
+      const message = (err as Error).message;
+      if (
+        error.code === "ERR_UNKNOWN_BUILTIN_MODULE" ||
+        message.includes("node:sqlite")
+      ) {
+        return null;
+      }
+
+      throw err;
+    }
+  });
+}
+
 async function readSqliteRowsWithBuiltin<TRow>(
   dbPath: string,
   query: string,
 ): Promise<TRow[] | null> {
-  try {
-    return await withSuppressedSqliteWarning(async () => {
-      const sqliteModuleId = "node:sqlite";
-      const sqlite = (await import(sqliteModuleId)) as {
-        DatabaseSync: new (location: string) => SqliteDatabaseSync<TRow>;
-      };
+  const sqlite = await loadBuiltinSqlite();
+  if (!sqlite) {
+    return null;
+  }
 
-      const immutableLocation = `${
-        pathToFileURL(dbPath).href
-      }?mode=ro&immutable=1`;
-      const locations = [dbPath, immutableLocation];
-      let lastError: unknown = null;
+  const immutableLocation = `${pathToFileURL(dbPath).href}?mode=ro&immutable=1`;
+  const locations = [dbPath, immutableLocation];
+  let lastError: unknown = null;
 
-      for (const location of locations) {
-        let db: SqliteDatabaseSync<TRow> | null = null;
-        try {
-          db = new sqlite.DatabaseSync(location);
-          const rows = db.prepare(query).all() as TRow[];
-          if (location === immutableLocation) {
-            warnWhenWalSkipped(dbPath);
-          }
-          return rows;
-        } catch (err) {
-          lastError = err;
-          const error = err as NodeJS.ErrnoException;
-          const message = (err as Error).message;
-          if (
-            error.code === "ERR_SQLITE_ERROR" &&
-            message.includes("unable to open database file")
-          ) {
-            continue;
-          }
-
-          throw err;
-        } finally {
-          db?.close();
-        }
+  for (const location of locations) {
+    let db: SqliteDatabaseSync | null = null;
+    try {
+      db = new sqlite.DatabaseSync(location);
+      const rows = db.prepare(query).all() as TRow[];
+      if (location === immutableLocation) {
+        warnWhenWalSkipped(dbPath);
+      }
+      return rows;
+    } catch (err) {
+      lastError = err;
+      const error = err as NodeJS.ErrnoException;
+      const message = (err as Error).message;
+      if (
+        error.code === "ERR_SQLITE_ERROR" &&
+        message.includes("unable to open database file")
+      ) {
+        continue;
       }
 
-      throw lastError;
-    });
-  } catch (err) {
-    const error = err as NodeJS.ErrnoException;
-    const message = (err as Error).message;
-    if (
-      error.code === "ERR_UNKNOWN_BUILTIN_MODULE" ||
-      message.includes("node:sqlite")
-    ) {
-      return null;
+      throw err;
+    } finally {
+      db?.close();
     }
-
-    throw err;
   }
+
+  throw lastError;
 }
 
 /**
@@ -208,18 +227,24 @@ export function readSqliteRowsWithCli<TRow>(
   );
 }
 
-/** Read a live database without writes or an immutable fallback that loses WAL. */
-export async function readSqliteRowsReadonly<TRow>(
+/**
+ * Open a live SQLite database read-only once and run multiple queries against
+ * the same handle, without writes or an immutable fallback that loses WAL.
+ *
+ * Warning suppression is scoped only to loading `node:sqlite` and probing its
+ * `readOnly` support, so concurrent parsers do not serialize on disk queries.
+ */
+export async function withSqliteReadonlySession<T>(
   dbPath: string,
-  query: string,
-): Promise<TRow[]> {
-  return withSuppressedSqliteWarning(async () => {
+  run: (session: SqliteReadonlySession) => T | Promise<T>,
+): Promise<T> {
+  const builtin = await withSuppressedSqliteWarning(async () => {
     const sqliteModuleId = "node:sqlite";
     let sqlite: {
       DatabaseSync: new (
         location: string,
         options: { readOnly: boolean },
-      ) => SqliteDatabaseSync<TRow>;
+      ) => SqliteDatabaseSync;
     };
     try {
       sqlite = await import(sqliteModuleId);
@@ -229,7 +254,7 @@ export async function readSqliteRowsReadonly<TRow>(
       ) {
         throw error;
       }
-      return readSqliteRowsWithCli<TRow>(dbPath, query, true);
+      return null;
     }
 
     // Early node:sqlite versions (e.g. Node 22.11 with --experimental-sqlite)
@@ -244,16 +269,91 @@ export async function readSqliteRowsReadonly<TRow>(
     });
     probe.close();
     if (!supportsReadOnly) {
-      return readSqliteRowsWithCli<TRow>(dbPath, query, true);
+      return null;
     }
 
-    const db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
-    try {
-      return db.prepare(query).all();
-    } finally {
-      db.close();
-    }
+    return sqlite;
   });
+
+  if (!builtin) {
+    return run({
+      nativeBlobs: false,
+      query: <TRow>(sql: string) =>
+        readSqliteRowsWithCli<TRow>(dbPath, sql, true),
+    });
+  }
+
+  const db = new builtin.DatabaseSync(dbPath, { readOnly: true });
+  try {
+    return await run({
+      nativeBlobs: true,
+      query: <TRow>(sql: string) => db.prepare(sql).all() as TRow[],
+    });
+  } finally {
+    db.close();
+  }
+}
+
+/** Read a live database without writes or an immutable fallback that loses WAL. */
+export async function readSqliteRowsReadonly<TRow>(
+  dbPath: string,
+  query: string,
+): Promise<TRow[]> {
+  return withSqliteReadonlySession(dbPath, (session) =>
+    session.query<TRow>(query),
+  );
+}
+
+/**
+ * Open a SQLite database once for multiple queries (matching `readSqliteRows`
+ * semantics with immutable fallback when the directory is unwritable).
+ */
+export async function withSqliteSession<T>(
+  dbPath: string,
+  run: (session: SqliteReadonlySession) => T | Promise<T>,
+): Promise<T> {
+  const sqlite = await loadBuiltinSqlite();
+  if (!sqlite) {
+    return run({
+      nativeBlobs: false,
+      query: <TRow>(sql: string) => readSqliteRowsWithCli<TRow>(dbPath, sql),
+    });
+  }
+
+  const immutableLocation = `${pathToFileURL(dbPath).href}?mode=ro&immutable=1`;
+  const locations = [dbPath, immutableLocation];
+  let lastError: unknown = null;
+
+  for (const location of locations) {
+    let db: SqliteDatabaseSync | null = null;
+    try {
+      const openDb = new sqlite.DatabaseSync(location);
+      db = openDb;
+      const result = await run({
+        nativeBlobs: true,
+        query: <TRow>(sql: string) => openDb.prepare(sql).all() as TRow[],
+      });
+      if (location === immutableLocation) {
+        warnWhenWalSkipped(dbPath);
+      }
+      return result;
+    } catch (err) {
+      lastError = err;
+      const error = err as NodeJS.ErrnoException;
+      const message = (err as Error).message;
+      if (
+        error.code === "ERR_SQLITE_ERROR" &&
+        message.includes("unable to open database file")
+      ) {
+        continue;
+      }
+      throw err;
+    } finally {
+      db?.close();
+    }
+  }
+
+  throw lastError;
 }
 
 export async function readSqliteRows<TRow>(

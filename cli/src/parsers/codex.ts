@@ -13,9 +13,10 @@ import {
   readFileSafe,
   trimTrailingSeparators,
 } from "../infrastructure/fs/utils";
+import { computeFileFingerprint } from "../services/parse-cache";
 import { logger } from "../utils/logger";
 import { registerParser } from "./registry";
-import type { IParser, ToolDefinition } from "./types";
+import type { FileParseCache, IParser, ToolDefinition } from "./types";
 
 const TOOL_ID = "codex";
 const DEFAULT_DATA_DIR = join(homedir(), ".codex", "sessions");
@@ -96,19 +97,23 @@ function safeCount(value: unknown): number {
     : 0;
 }
 
+const USAGE_FIELD_NAMES = [
+  "input_tokens",
+  "output_tokens",
+  "cached_input_tokens",
+  "cache_read_input_tokens",
+  "reasoning_output_tokens",
+  "total_tokens",
+] as const;
+
+const TIMESTAMP_FRACTION_RE = /\.(\d+)(?:z|[+-]\d{2}:?\d{2})?$/i;
+
 function readUsage(value: unknown): Usage | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const fields = value as Record<string, unknown>;
-  const names = [
-    "input_tokens",
-    "output_tokens",
-    "cached_input_tokens",
-    "cache_read_input_tokens",
-    "reasoning_output_tokens",
-    "total_tokens",
-  ];
   // 空对象不能遮蔽有效累计值，也不能被当成全零快照参与去重。
-  if (!names.some((name) => Object.hasOwn(fields, name))) return null;
+  if (!USAGE_FIELD_NAMES.some((name) => Object.hasOwn(fields, name)))
+    return null;
   return {
     input: safeCount(fields.input_tokens),
     output: safeCount(fields.output_tokens),
@@ -134,7 +139,7 @@ function timestampOrder(value: unknown, timestamp: Date | null): bigint | null {
   // Date 截断到毫秒；fork 截止点必须保留 Codex 日志中的纳秒精度。
   const fraction =
     typeof value === "string"
-      ? (value.match(/\.(\d+)(?:z|[+-]\d{2}:?\d{2})?$/i)?.[1] ?? "")
+      ? (value.match(TIMESTAMP_FRACTION_RE)?.[1] ?? "")
       : "";
   const remainder = fraction.slice(3, 9).padEnd(6, "0");
   return BigInt(timestamp.getTime()) * 1_000_000n + BigInt(remainder);
@@ -203,7 +208,13 @@ function readRollout(path: string): Rollout | null {
   let minLineTimestampOrder: bigint | null = null;
   let line = 0;
   let maxOrdinal: number | null = null;
-  for (const text of content.split("\n")) {
+  let start = 0;
+  const contentLength = content.length;
+  while (start <= contentLength) {
+    const newlineIndex = content.indexOf("\n", start);
+    const end = newlineIndex === -1 ? contentLength : newlineIndex;
+    const text = content.slice(start, end);
+    start = newlineIndex === -1 ? contentLength + 1 : newlineIndex + 1;
     line++;
     if (!text.trim()) continue;
     try {
@@ -337,6 +348,110 @@ function highWater(previous: Usage | null, current: Usage): Usage {
   };
 }
 
+interface CachedCodexTokenEvent {
+  line: number;
+  timestampMs: number | null;
+  timestampOrder: string | null;
+  model: string;
+  signature: string;
+  snapshotSource: string;
+  total: Usage | null;
+  last: Usage | null;
+}
+
+interface CachedCodexRollout {
+  path: string;
+  sessionId: string;
+  threadId: string | null;
+  project: string;
+  parentId: string | null;
+  parentConflict: boolean;
+  forkOrdinalExclusive: number | null;
+  maxOrdinal: number | null;
+  rootTimestampOrder: string | null;
+  latestTimestampOrder: string;
+  minLineTimestampOrder: string | null;
+  tokens: CachedCodexTokenEvent[];
+  prompts: Array<{ line: number; timestampMs: number; timestampOrder: string }>;
+}
+
+function serializeRollout(rollout: Rollout): CachedCodexRollout {
+  return {
+    path: rollout.path,
+    sessionId: rollout.sessionId,
+    threadId: rollout.threadId,
+    project: rollout.project,
+    parentId: rollout.parentId,
+    parentConflict: rollout.parentConflict,
+    forkOrdinalExclusive: rollout.forkOrdinalExclusive,
+    maxOrdinal: rollout.maxOrdinal,
+    rootTimestampOrder:
+      rollout.rootTimestampOrder !== null
+        ? rollout.rootTimestampOrder.toString()
+        : null,
+    latestTimestampOrder: rollout.latestTimestampOrder.toString(),
+    minLineTimestampOrder:
+      rollout.minLineTimestampOrder !== null
+        ? rollout.minLineTimestampOrder.toString()
+        : null,
+    tokens: rollout.tokens.map((token) => ({
+      line: token.line,
+      timestampMs: token.timestamp ? token.timestamp.getTime() : null,
+      timestampOrder:
+        token.timestampOrder !== null ? token.timestampOrder.toString() : null,
+      model: token.model,
+      signature: token.signature,
+      snapshotSource: token.snapshotSource,
+      total: token.total,
+      last: token.last,
+    })),
+    prompts: rollout.prompts.map((prompt) => ({
+      line: prompt.line,
+      timestampMs: prompt.timestamp.getTime(),
+      timestampOrder: prompt.timestampOrder.toString(),
+    })),
+  };
+}
+
+function deserializeRollout(cached: CachedCodexRollout): Rollout {
+  return {
+    path: cached.path,
+    sessionId: cached.sessionId,
+    threadId: cached.threadId,
+    project: cached.project,
+    parentId: cached.parentId,
+    parentConflict: cached.parentConflict,
+    forkOrdinalExclusive: cached.forkOrdinalExclusive,
+    maxOrdinal: cached.maxOrdinal,
+    rootTimestampOrder:
+      cached.rootTimestampOrder !== null
+        ? BigInt(cached.rootTimestampOrder)
+        : null,
+    latestTimestampOrder: BigInt(cached.latestTimestampOrder),
+    minLineTimestampOrder:
+      cached.minLineTimestampOrder !== null
+        ? BigInt(cached.minLineTimestampOrder)
+        : null,
+    tokens: cached.tokens.map((token) => ({
+      line: token.line,
+      timestamp:
+        token.timestampMs !== null ? new Date(token.timestampMs) : null,
+      timestampOrder:
+        token.timestampOrder !== null ? BigInt(token.timestampOrder) : null,
+      model: token.model,
+      signature: token.signature,
+      snapshotSource: token.snapshotSource,
+      total: token.total,
+      last: token.last,
+    })),
+    prompts: cached.prompts.map((prompt) => ({
+      line: prompt.line,
+      timestamp: new Date(prompt.timestampMs),
+      timestampOrder: BigInt(prompt.timestampOrder),
+    })),
+  };
+}
+
 export class CodexParser implements IParser {
   readonly tool: ToolDefinition;
   private readonly dataDirs: string[];
@@ -359,13 +474,37 @@ export class CodexParser implements IParser {
   }
 
   async parse(): Promise<ParseResult> {
+    return this.runParse();
+  }
+
+  async parseWithFileCache(fileCache: FileParseCache): Promise<ParseResult> {
+    return this.runParse(fileCache);
+  }
+
+  private async runParse(fileCache?: FileParseCache): Promise<ParseResult> {
     const entries: TokenUsageEntry[] = [];
     const sessionEvents: SessionEvent[] = [];
     const threads = new Map<string, Thread>();
     const threadIndex = new Map<string, Thread>();
     const files = this.listSourceFiles();
+    const activeCacheKeys = fileCache ? new Set<string>(files) : null;
+
     for (const path of files) {
-      const file = readRollout(path);
+      let file: Rollout | null = null;
+      if (fileCache) {
+        const fingerprint = computeFileFingerprint(path);
+        const cached = fileCache.get<CachedCodexRollout>(path, fingerprint);
+        if (cached) {
+          file = deserializeRollout(cached);
+        } else {
+          file = readRollout(path);
+          if (file) {
+            fileCache.set(path, fingerprint, serializeRollout(file));
+          }
+        }
+      } else {
+        file = readRollout(path);
+      }
       if (!file) continue;
       let thread = threads.get(file.sessionId);
       if (!thread) {
@@ -394,6 +533,10 @@ export class CodexParser implements IParser {
       if (file.threadId) threadIndex.set(file.threadId, thread);
       const rolloutId = filenameThreadId(path);
       if (rolloutId) threadIndex.set(rolloutId, thread);
+    }
+
+    if (fileCache && activeCacheKeys) {
+      fileCache.prune(activeCacheKeys);
     }
 
     const processThread = (thread: Thread): boolean => {

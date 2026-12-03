@@ -1,4 +1,4 @@
-import { readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { aggregateToBuckets } from "../domain/aggregator";
@@ -80,6 +80,25 @@ class ClineParser implements IParser {
 
   isInstalled(): boolean {
     return findClineExtensionDirs().length > 0;
+  }
+
+  listSourceFiles(): string[] {
+    const files: string[] = [];
+    for (const extDir of findClineExtensionDirs()) {
+      const historyPath = join(extDir, "state", "taskHistory.json");
+      if (existsSync(historyPath)) files.push(historyPath);
+      const tasksDir = join(extDir, "tasks");
+      try {
+        for (const entry of readdirSync(tasksDir, { withFileTypes: true })) {
+          if (!entry.isDirectory()) continue;
+          const uiPath = join(tasksDir, entry.name, "ui_messages.json");
+          if (existsSync(uiPath)) files.push(uiPath);
+        }
+      } catch {
+        // Tasks directory may not exist yet.
+      }
+    }
+    return files;
   }
 
   async parse(): Promise<ParseResult> {

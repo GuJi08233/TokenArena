@@ -217,6 +217,20 @@ export class AtomCodeParser implements IParser {
     };
   }
 
+  listSourceFiles(): string[] {
+    const files: string[] = [];
+    for (const sessionsDir of this.sessionsDirs) {
+      for (const filePath of findJsonlFiles(sessionsDir)) {
+        files.push(filePath);
+        const metaPath = filePath.replace(/\.jsonl$/, ".meta");
+        if (existsSync(metaPath)) {
+          files.push(metaPath);
+        }
+      }
+    }
+    return files;
+  }
+
   isInstalled(): boolean {
     return this.sessionsDirs.some((dir) => existsSync(dir));
   }

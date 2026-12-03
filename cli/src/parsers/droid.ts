@@ -187,6 +187,21 @@ export class DroidParser implements IParser {
     };
   }
 
+  listSourceFiles(): string[] {
+    const files: string[] = [];
+    for (const filePath of findSessionFiles(this.dataDir)) {
+      files.push(filePath);
+      const settingsPath = join(
+        dirname(filePath),
+        `${basename(filePath, ".jsonl")}.settings.json`,
+      );
+      if (existsSync(settingsPath)) {
+        files.push(settingsPath);
+      }
+    }
+    return files;
+  }
+
   isInstalled(): boolean {
     return existsSync(this.dataDir);
   }

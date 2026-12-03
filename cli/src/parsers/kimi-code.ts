@@ -407,6 +407,14 @@ export class KimiCodeParser implements IParser {
     };
   }
 
+  listSourceFiles(): string[] {
+    const files = findWireFiles(this.sessionsDir).map((file) => file.filePath);
+    if (existsSync(this.configPath)) {
+      files.push(this.configPath);
+    }
+    return files;
+  }
+
   isInstalled(): boolean {
     return existsSync(this.sessionsDir);
   }

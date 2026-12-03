@@ -63,7 +63,14 @@ vi.mock("../utils/logger", () => ({
 }));
 
 const cacheMocks = vi.hoisted(() => ({
+  computeCompositeFingerprint: vi.fn((): string | null => "composite-fp"),
   computeScanFingerprint: vi.fn((): string | null => "fingerprint"),
+  createFileParseCache: vi.fn(() => ({
+    get: vi.fn(),
+    set: vi.fn(),
+    prune: vi.fn(),
+    flush: vi.fn(),
+  })),
   loadCachedParseResult: vi.fn(
     (): { buckets: unknown[]; sessions: unknown[] } | null => null,
   ),
@@ -325,6 +332,57 @@ describe("parser-service", () => {
         null,
         expect.anything(),
       );
+    });
+
+    it("caches parsers exposing WAL-aware listCacheInputs", async () => {
+      const parser = {
+        tool: { id: "sqlite-tool", name: "SQLite Tool", dataDir: "/tmp/s" },
+        listCacheInputs: vi.fn(() => ({ sqliteDbs: ["/tmp/s/usage.db"] })),
+        parse: vi.fn().mockResolvedValue({ buckets: [bucket], sessions: [] }),
+      };
+      cacheMocks.computeCompositeFingerprint.mockReturnValueOnce("sqlite-fp");
+      cacheMocks.loadCachedParseResult.mockReturnValueOnce({
+        buckets: [bucket],
+        sessions: [],
+      });
+      vi.mocked(getAllParsers).mockReturnValueOnce([parser]);
+
+      const result = await runAllParsers();
+
+      expect(cacheMocks.computeCompositeFingerprint).toHaveBeenCalledWith({
+        sqliteDbs: ["/tmp/s/usage.db"],
+      });
+      expect(parser.parse).not.toHaveBeenCalled();
+      expect(result.parserResults[0]).toMatchObject({
+        source: "sqlite-tool",
+        cached: true,
+      });
+    });
+
+    it("uses parseWithFileCache and flushes the file cache on a tool cache miss", async () => {
+      const flush = vi.fn();
+      cacheMocks.createFileParseCache.mockReturnValueOnce({
+        get: vi.fn(),
+        set: vi.fn(),
+        prune: vi.fn(),
+        flush,
+      });
+      const parser = {
+        tool: { id: "incremental", name: "Incremental", dataDir: "/tmp/i" },
+        listSourceFiles: vi.fn(() => ["/tmp/i/a.jsonl"]),
+        parse: vi.fn(),
+        parseWithFileCache: vi
+          .fn()
+          .mockResolvedValue({ buckets: [bucket], sessions: [] }),
+      };
+      vi.mocked(getAllParsers).mockReturnValueOnce([parser]);
+
+      const result = await runAllParsers();
+
+      expect(parser.parse).not.toHaveBeenCalled();
+      expect(parser.parseWithFileCache).toHaveBeenCalledOnce();
+      expect(flush).toHaveBeenCalledOnce();
+      expect(result.buckets).toEqual([bucket]);
     });
   });
 

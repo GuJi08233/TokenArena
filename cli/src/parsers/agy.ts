@@ -18,12 +18,12 @@ import type {
   TokenUsageEntry,
 } from "../domain/types";
 import {
-  findJsonlFiles,
   readFileSafe,
   trimTrailingSeparators,
 } from "../infrastructure/fs/utils";
+import { computeFileFingerprint } from "../services/parse-cache";
 import { registerParser } from "./registry";
-import type { IParser, ToolDefinition } from "./types";
+import type { FileParseCache, IParser, ToolDefinition } from "./types";
 
 const TOOL_ID = "agy";
 const TOOL_NAME = "Antigravity CLI";
@@ -103,10 +103,12 @@ function t3BrainRoots(base: string): string[] {
 
 function canonicalPathKey(value: string): string {
   let key = value;
-  try {
-    key = realpathSync(value);
-  } catch {
-    // Missing paths still need a stable key for deduplication and root checks.
+  if (existsSync(value)) {
+    try {
+      key = realpathSync(value);
+    } catch {
+      // Missing paths still need a stable key for deduplication and root checks.
+    }
   }
   return process.platform === "win32" ? key.toLowerCase() : key;
 }
@@ -231,6 +233,226 @@ function sessionIdFromTranscript(filePath: string, brainRoot: string): string {
   return parts[0] || basename(filePath, ".jsonl");
 }
 
+interface CachedAgyEntry {
+  sessionId: string;
+  model: string;
+  project: string;
+  timestampMs: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  cacheCreationTokens: number;
+}
+
+interface CachedAgyEvent {
+  sessionId: string;
+  project: string;
+  timestampMs: number;
+  role: "user" | "assistant";
+}
+
+interface CachedAgyFileData {
+  entries: CachedAgyEntry[];
+  sessionEvents: CachedAgyEvent[];
+}
+
+const SKIP_TRANSCRIPT_SUBDIRS = new Set([
+  "steps",
+  "tasks",
+  "scratch",
+  "browser_sandbox",
+  "artifacts",
+]);
+
+function findTranscriptFilesInSessionDir(sessionDir: string): string[] {
+  const canonical = join(
+    sessionDir,
+    ".system_generated",
+    "logs",
+    TRANSCRIPT_FILENAME,
+  );
+  if (existsSync(canonical)) {
+    return [canonical];
+  }
+  const results: string[] = [];
+  const walk = (dir: string): void => {
+    let entries: import("node:fs").Dirent[];
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        if (!SKIP_TRANSCRIPT_SUBDIRS.has(entry.name)) {
+          walk(join(dir, entry.name));
+        }
+      } else if (entry.name === TRANSCRIPT_FILENAME) {
+        results.push(join(dir, entry.name));
+      }
+    }
+  };
+  walk(sessionDir);
+  return results;
+}
+
+function parseAgyTranscriptFile(
+  filePath: string,
+  sessionId: string,
+): {
+  entries: CachedAgyEntry[];
+  sessionEvents: CachedAgyEvent[];
+  partial: boolean;
+  incomplete: boolean;
+} {
+  const content = readFileSafe(filePath);
+  if (content === null) {
+    return {
+      entries: [],
+      sessionEvents: [],
+      partial: false,
+      incomplete: existsSync(filePath),
+    };
+  }
+
+  let partial = false;
+  const latestByStep = new Map<number, AgyRecord>();
+  let start = 0;
+  const contentLength = content.length;
+  while (start <= contentLength) {
+    const newlineIndex = content.indexOf("\n", start);
+    const end = newlineIndex === -1 ? contentLength : newlineIndex;
+    const line = content.slice(start, end);
+    start = newlineIndex === -1 ? contentLength + 1 : newlineIndex + 1;
+
+    if (!line.trim()) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      partial = true;
+      continue;
+    }
+    const record = asRecord(parsed) as AgyRecord | null;
+    if (!record) {
+      partial = true;
+      continue;
+    }
+    const step = record.step_index;
+    if (typeof step !== "number" || !Number.isSafeInteger(step) || step < 0) {
+      if (record.type === "PLANNER_RESPONSE" && record.status === "DONE") {
+        partial = true;
+      }
+      continue;
+    }
+    // The exporter rewrites a step as it progresses. Only the last row for
+    // a step is authoritative, including its final DONE status/counters.
+    latestByStep.set(step, record);
+  }
+
+  const ordered = Array.from(latestByStep.entries()).sort(
+    ([left], [right]) => left - right,
+  );
+  const entries: CachedAgyEntry[] = [];
+  const sessionEvents: CachedAgyEvent[] = [];
+  let currentModel: string | null = null;
+  let project = "unknown";
+
+  for (const [, record] of ordered) {
+    if (record.type === "USER_INPUT") {
+      const cwd = getString(record.cwd);
+      if (cwd) project = pathLeaf(cwd) || project;
+      const textContent = getString(record.content);
+      const selected = textContent
+        ? modelFromSettingsChange(textContent)
+        : null;
+      if (selected) currentModel = selected;
+      const hasUserRequest = textContent
+        ? textContent.includes("<USER_REQUEST>")
+        : false;
+      const timestamp = parseTimestamp(record.created_at);
+      if (timestamp && (!selected || hasUserRequest)) {
+        sessionEvents.push({
+          sessionId,
+          project,
+          timestampMs: timestamp.getTime(),
+          role: "user",
+        });
+      }
+      continue;
+    }
+    if (record.type !== "PLANNER_RESPONSE" || record.status !== "DONE") {
+      continue;
+    }
+
+    const inputTokens = tokenCount(record.input_tokens);
+    // agy's output count already includes thinking; reasoning stays 0.
+    const outputTokens = tokenCount(record.output_tokens);
+    const cachedTokens = tokenCount(record.cache_read_tokens);
+    const cacheCreationTokens = tokenCount(record.cache_write_tokens);
+    const timestamp = parseTimestamp(record.created_at);
+    if (!timestamp) {
+      const invalidOrNonzero =
+        Number.isNaN(inputTokens) ||
+        Number.isNaN(outputTokens) ||
+        Number.isNaN(cachedTokens) ||
+        Number.isNaN(cacheCreationTokens) ||
+        inputTokens + outputTokens + cachedTokens + cacheCreationTokens > 0;
+      if (invalidOrNonzero) partial = true;
+      continue;
+    }
+    sessionEvents.push({
+      sessionId,
+      project,
+      timestampMs: timestamp.getTime(),
+      role: "assistant",
+    });
+    const explicitModel = getString(record.model);
+    const model = normalizeAgyModel(
+      explicitModel && explicitModel.toLowerCase() !== "unknown"
+        ? explicitModel
+        : (currentModel ?? "unknown"),
+    );
+    const entry: TokenUsageEntry = {
+      sessionId,
+      source: TOOL_ID,
+      model,
+      project,
+      timestamp,
+      inputTokens,
+      outputTokens,
+      reasoningTokens: 0,
+      cachedTokens,
+      cacheCreationTokens,
+    };
+    if (hasInvalidTokenCounts(entry)) {
+      partial = true;
+      continue;
+    }
+    if (
+      entry.inputTokens +
+        entry.outputTokens +
+        entry.cachedTokens +
+        (entry.cacheCreationTokens ?? 0) ===
+      0
+    ) {
+      continue;
+    }
+    entries.push({
+      sessionId,
+      model,
+      project,
+      timestampMs: timestamp.getTime(),
+      inputTokens,
+      outputTokens,
+      cachedTokens,
+      cacheCreationTokens,
+    });
+  }
+
+  return { entries, sessionEvents, partial, incomplete: false };
+}
+
 interface SourceFile {
   filePath: string;
   brainRoot: string;
@@ -257,7 +479,7 @@ export class AgyParser implements IParser {
       id: TOOL_ID,
       name: TOOL_NAME,
       dataDir:
-        this.brainRoots[0] ??
+        options.brainRoots?.[0] ??
         join(
           options.homeDir ?? homedir(),
           ".gemini",
@@ -287,38 +509,159 @@ export class AgyParser implements IParser {
     );
   }
 
-  private isDesktopOwnedConversation(
-    brainRoot: string,
+  // Antigravity Desktop owns ~/.gemini/antigravity/conversations/<id>.db via
+  // the `antigravity` parser. Listing the `.db` files once per brain root lets
+  // us skip Desktop-owned conversations without repeated `existsSync` calls.
+  private listDesktopConversationDbIds(
+    desktopConversationsDir: string,
+  ): Set<string> | null {
+    try {
+      const ids = new Set<string>();
+      const caseInsensitive = process.platform === "win32";
+      for (const name of readdirSync(desktopConversationsDir)) {
+        if (name.endsWith(".db")) {
+          const id = name.slice(0, -3);
+          ids.add(caseInsensitive ? id.toLowerCase() : id);
+        }
+      }
+      return ids;
+    } catch {
+      return null;
+    }
+  }
+
+  private hasDesktopConversationDb(
+    desktopDbIds: Set<string> | null,
+    desktopConversationsDir: string | null,
     sessionId: string,
   ): boolean {
-    if (canonicalPathKey(brainRoot) !== this.desktopBrainRootKey) return false;
-    // Antigravity Desktop owns ~/.gemini/antigravity/conversations/<id>.db via
-    // the `antigravity` parser. Skip its exported brain transcript to avoid
-    // double-counting the same conversation under both `agy` and `antigravity`.
-    return existsSync(
-      join(dirname(brainRoot), "conversations", `${sessionId}.db`),
-    );
+    if (!desktopConversationsDir) return false;
+    if (desktopDbIds !== null) {
+      return desktopDbIds.has(
+        process.platform === "win32" ? sessionId.toLowerCase() : sessionId,
+      );
+    }
+    return existsSync(join(desktopConversationsDir, `${sessionId}.db`));
   }
 
   isInstalled(): boolean {
     const desktopKey = this.desktopBrainRootKey;
+    const existingDesktopRoots: string[] = [];
     for (const root of this.brainRoots) {
-      if (canonicalPathKey(root) === desktopKey) continue;
-      if (existsSync(root)) return true;
+      if (!existsSync(root)) continue;
+      if (canonicalPathKey(root) === desktopKey) {
+        existingDesktopRoots.push(root);
+        continue;
+      }
+      return true;
     }
-    return this.sourceFiles().length > 0;
+    for (const brainRoot of existingDesktopRoots) {
+      const desktopConversationsDir = join(dirname(brainRoot), "conversations");
+      const desktopDbIds = this.listDesktopConversationDbIds(
+        desktopConversationsDir,
+      );
+      let topEntries: import("node:fs").Dirent[];
+      try {
+        topEntries = readdirSync(brainRoot, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const entry of topEntries) {
+        const fullPath = join(brainRoot, entry.name);
+        if (entry.isDirectory()) {
+          if (
+            this.hasDesktopConversationDb(
+              desktopDbIds,
+              desktopConversationsDir,
+              entry.name,
+            )
+          ) {
+            continue;
+          }
+          for (const filePath of findTranscriptFilesInSessionDir(fullPath)) {
+            const sessionId = sessionIdFromTranscript(filePath, brainRoot);
+            if (
+              !this.hasDesktopConversationDb(
+                desktopDbIds,
+                desktopConversationsDir,
+                sessionId,
+              )
+            ) {
+              return true;
+            }
+          }
+        } else if (entry.name === TRANSCRIPT_FILENAME) {
+          const sessionId = sessionIdFromTranscript(fullPath, brainRoot);
+          if (
+            !this.hasDesktopConversationDb(
+              desktopDbIds,
+              desktopConversationsDir,
+              sessionId,
+            )
+          ) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
   }
 
   private sourceFiles(): SourceFile[] {
     const files: SourceFile[] = [];
     const seenSessions = new Set<string>();
+    const desktopKey = this.desktopBrainRootKey;
+
     for (const brainRoot of this.brainRoots) {
-      const transcripts = findJsonlFiles(brainRoot)
-        .filter((filePath) => basename(filePath) === TRANSCRIPT_FILENAME)
-        .sort();
+      if (!existsSync(brainRoot)) continue;
+      const isDesktopRoot = canonicalPathKey(brainRoot) === desktopKey;
+      const desktopConversationsDir = isDesktopRoot
+        ? join(dirname(brainRoot), "conversations")
+        : null;
+      const desktopDbIds = desktopConversationsDir
+        ? this.listDesktopConversationDbIds(desktopConversationsDir)
+        : null;
+
+      let topEntries: import("node:fs").Dirent[];
+      try {
+        topEntries = readdirSync(brainRoot, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+
+      const transcripts: string[] = [];
+      for (const entry of topEntries) {
+        const fullPath = join(brainRoot, entry.name);
+        if (entry.isDirectory()) {
+          // Skip Desktop-owned conversation subtrees before descending into
+          // artifacts, logs, scratch or browser_sandbox directories.
+          if (
+            this.hasDesktopConversationDb(
+              desktopDbIds,
+              desktopConversationsDir,
+              entry.name,
+            )
+          ) {
+            continue;
+          }
+          transcripts.push(...findTranscriptFilesInSessionDir(fullPath));
+        } else if (entry.name === TRANSCRIPT_FILENAME) {
+          transcripts.push(fullPath);
+        }
+      }
+
+      transcripts.sort();
       for (const filePath of transcripts) {
         const sessionId = sessionIdFromTranscript(filePath, brainRoot);
-        if (this.isDesktopOwnedConversation(brainRoot, sessionId)) continue;
+        if (
+          this.hasDesktopConversationDb(
+            desktopDbIds,
+            desktopConversationsDir,
+            sessionId,
+          )
+        ) {
+          continue;
+        }
         // The same conversation can be visible through more than one profile.
         // Root order is the precedence order, matching agy's own session list.
         if (seenSessions.has(sessionId)) continue;
@@ -334,137 +677,96 @@ export class AgyParser implements IParser {
   }
 
   async parse(): Promise<ParseResult> {
+    return this.runParse();
+  }
+
+  async parseWithFileCache(fileCache: FileParseCache): Promise<ParseResult> {
+    return this.runParse(fileCache);
+  }
+
+  private async runParse(fileCache?: FileParseCache): Promise<ParseResult> {
     const entries: TokenUsageEntry[] = [];
     const sessionEvents: SessionEvent[] = [];
+    const activeCacheKeys = fileCache ? new Set<string>() : null;
     let partial = false;
     let incomplete = false;
 
     for (const { filePath, sessionId } of this.sourceFiles()) {
-      const content = readFileSafe(filePath);
-      if (content === null) {
-        if (existsSync(filePath)) incomplete = true;
+      let cached: CachedAgyFileData | undefined;
+      let fingerprint: string | null = null;
+      const cacheKey = `${filePath}\u0000${sessionId}`;
+
+      if (fileCache) {
+        activeCacheKeys?.add(cacheKey);
+        fingerprint = computeFileFingerprint(filePath);
+        cached = fileCache.get<CachedAgyFileData>(cacheKey, fingerprint);
+      }
+
+      if (cached) {
+        for (const item of cached.entries) {
+          entries.push({
+            sessionId: item.sessionId,
+            source: TOOL_ID,
+            model: item.model,
+            project: item.project,
+            timestamp: new Date(item.timestampMs),
+            inputTokens: item.inputTokens,
+            outputTokens: item.outputTokens,
+            reasoningTokens: 0,
+            cachedTokens: item.cachedTokens,
+            cacheCreationTokens: item.cacheCreationTokens,
+          });
+        }
+        for (const event of cached.sessionEvents) {
+          sessionEvents.push({
+            sessionId: event.sessionId,
+            source: TOOL_ID,
+            project: event.project,
+            timestamp: new Date(event.timestampMs),
+            role: event.role,
+          });
+        }
         continue;
       }
 
-      const latestByStep = new Map<number, AgyRecord>();
-      for (const line of content.split("\n")) {
-        if (!line.trim()) continue;
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(line);
-        } catch {
-          partial = true;
-          continue;
-        }
-        const record = asRecord(parsed) as AgyRecord | null;
-        if (!record) {
-          partial = true;
-          continue;
-        }
-        const step = record.step_index;
-        if (
-          typeof step !== "number" ||
-          !Number.isSafeInteger(step) ||
-          step < 0
-        ) {
-          if (record.type === "PLANNER_RESPONSE" && record.status === "DONE") {
-            partial = true;
-          }
-          continue;
-        }
-        // The exporter rewrites a step as it progresses. Only the last row for
-        // a step is authoritative, including its final DONE status/counters.
-        latestByStep.set(step, record);
-      }
+      const parsed = parseAgyTranscriptFile(filePath, sessionId);
+      if (parsed.incomplete) incomplete = true;
+      if (parsed.partial) partial = true;
 
-      const ordered = Array.from(latestByStep.entries()).sort(
-        ([left], [right]) => left - right,
-      );
-      let currentModel: string | null = null;
-      let project = "unknown";
-
-      for (const [, record] of ordered) {
-        if (record.type === "USER_INPUT") {
-          const cwd = getString(record.cwd);
-          if (cwd) project = pathLeaf(cwd) || project;
-          const content = getString(record.content);
-          const selected = content ? modelFromSettingsChange(content) : null;
-          if (selected) currentModel = selected;
-          const hasUserRequest = content
-            ? content.includes("<USER_REQUEST>")
-            : false;
-          const timestamp = parseTimestamp(record.created_at);
-          if (timestamp && (!selected || hasUserRequest)) {
-            sessionEvents.push({
-              sessionId,
-              source: TOOL_ID,
-              project,
-              timestamp,
-              role: "user",
-            });
-          }
-          continue;
-        }
-        if (record.type !== "PLANNER_RESPONSE" || record.status !== "DONE") {
-          continue;
-        }
-
-        const inputTokens = tokenCount(record.input_tokens);
-        // agy's output count already includes thinking; reasoning stays 0.
-        const outputTokens = tokenCount(record.output_tokens);
-        const cachedTokens = tokenCount(record.cache_read_tokens);
-        const cacheCreationTokens = tokenCount(record.cache_write_tokens);
-        const timestamp = parseTimestamp(record.created_at);
-        if (!timestamp) {
-          const invalidOrNonzero =
-            Number.isNaN(inputTokens) ||
-            Number.isNaN(outputTokens) ||
-            Number.isNaN(cachedTokens) ||
-            Number.isNaN(cacheCreationTokens) ||
-            inputTokens + outputTokens + cachedTokens + cacheCreationTokens > 0;
-          if (invalidOrNonzero) partial = true;
-          continue;
-        }
-        sessionEvents.push({
-          sessionId,
-          source: TOOL_ID,
-          project,
-          timestamp,
-          role: "assistant",
+      if (fileCache && !parsed.incomplete && !parsed.partial) {
+        fileCache.set<CachedAgyFileData>(cacheKey, fingerprint, {
+          entries: parsed.entries,
+          sessionEvents: parsed.sessionEvents,
         });
-        const explicitModel = getString(record.model);
-        const model = normalizeAgyModel(
-          explicitModel && explicitModel.toLowerCase() !== "unknown"
-            ? explicitModel
-            : (currentModel ?? "unknown"),
-        );
-        const entry: TokenUsageEntry = {
-          sessionId,
-          source: TOOL_ID,
-          model,
-          project,
-          timestamp,
-          inputTokens,
-          outputTokens,
-          reasoningTokens: 0,
-          cachedTokens,
-          cacheCreationTokens,
-        };
-        if (hasInvalidTokenCounts(entry)) {
-          partial = true;
-          continue;
-        }
-        if (
-          entry.inputTokens +
-            entry.outputTokens +
-            entry.cachedTokens +
-            (entry.cacheCreationTokens ?? 0) ===
-          0
-        ) {
-          continue;
-        }
-        entries.push(entry);
       }
+
+      for (const item of parsed.entries) {
+        entries.push({
+          sessionId: item.sessionId,
+          source: TOOL_ID,
+          model: item.model,
+          project: item.project,
+          timestamp: new Date(item.timestampMs),
+          inputTokens: item.inputTokens,
+          outputTokens: item.outputTokens,
+          reasoningTokens: 0,
+          cachedTokens: item.cachedTokens,
+          cacheCreationTokens: item.cacheCreationTokens,
+        });
+      }
+      for (const event of parsed.sessionEvents) {
+        sessionEvents.push({
+          sessionId: event.sessionId,
+          source: TOOL_ID,
+          project: event.project,
+          timestamp: new Date(event.timestampMs),
+          role: event.role,
+        });
+      }
+    }
+
+    if (fileCache && activeCacheKeys) {
+      fileCache.prune(activeCacheKeys);
     }
 
     const result: ParseResult = {

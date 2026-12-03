@@ -360,6 +360,22 @@ export class GrokBuildParser implements IParser {
     };
   }
 
+  listSourceFiles(): string[] {
+    const files: string[] = [];
+    const sessions = [
+      ...(this.archiveDir ? findSessionDirs(this.archiveDir) : []),
+      ...findSessionDirs(this.dataDir),
+    ];
+    for (const { sessionDir } of sessions) {
+      files.push(join(sessionDir, "updates.jsonl"));
+      const summaryPath = join(sessionDir, "summary.json");
+      if (existsSync(summaryPath)) {
+        files.push(summaryPath);
+      }
+    }
+    return files;
+  }
+
   isInstalled(): boolean {
     return (
       existsSync(this.dataDir) ||

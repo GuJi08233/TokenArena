@@ -14,7 +14,12 @@ vi.mock("../infrastructure/runtime/cli-version", () => ({
 }));
 
 import {
+  computeCompositeFingerprint,
+  computeFileFingerprint,
   computeScanFingerprint,
+  computeWalDbFingerprint,
+  createFileParseCache,
+  getFileParseCachePath,
   getParseCachePath,
   loadCachedParseResult,
   saveCachedParseResult,
@@ -185,5 +190,251 @@ describe("parse cache round trip", () => {
     saveCachedParseResult("claude-code", fingerprint, buildResult(7));
 
     expect(loadCachedParseResult("codex", fingerprint)).toBeNull();
+  });
+});
+
+describe("WAL-aware composite fingerprinting", () => {
+  function backdate(path: string, ageMs = 60_000) {
+    const old = new Date(Date.now() - ageMs);
+    utimesSync(path, old, old);
+  }
+
+  it("is stable for settled SQLite databases and invalidates on WAL changes", () => {
+    const dbPath = writeSettled(
+      "usage.db",
+      "SQLite format 3\0".padEnd(100, "a"),
+    );
+    const first = computeCompositeFingerprint({ sqliteDbs: [dbPath] });
+    expect(first).not.toBeNull();
+    expect(computeCompositeFingerprint({ sqliteDbs: [dbPath] })).toBe(first);
+
+    // Adding an uncheckpointed WAL file invalidates the fingerprint.
+    const walPath = `${dbPath}-wal`;
+    writeFileSync(walPath, "wal-header-v1".padEnd(128, "1"));
+    // Fresh WAL within SETTLE_MS refuses caching.
+    expect(computeCompositeFingerprint({ sqliteDbs: [dbPath] })).toBeNull();
+
+    backdate(walPath);
+    const withWal1 = computeCompositeFingerprint({ sqliteDbs: [dbPath] });
+    expect(withWal1).not.toBeNull();
+    expect(withWal1).not.toBe(first);
+
+    // In-place WAL overwrite with identical size and identical mtime still
+    // invalidates via WAL header/tail bytes.
+    const walMtime = new Date(Date.now() - 60_000);
+    utimesSync(walPath, walMtime, walMtime);
+    const beforeOverwrite = computeCompositeFingerprint({
+      sqliteDbs: [dbPath],
+    });
+    writeFileSync(walPath, "wal-header-v2".padEnd(128, "2"));
+    utimesSync(walPath, walMtime, walMtime);
+    const afterOverwrite = computeCompositeFingerprint({
+      sqliteDbs: [dbPath],
+    });
+    expect(afterOverwrite).not.toBeNull();
+    expect(afterOverwrite).not.toBe(beforeOverwrite);
+  });
+
+  it("refuses to cache when a non-empty rollback journal is present", () => {
+    const dbPath = writeSettled(
+      "usage.db",
+      "SQLite format 3\0".padEnd(100, "a"),
+    );
+    const journalPath = `${dbPath}-journal`;
+    writeFileSync(journalPath, "active-journal");
+    backdate(journalPath);
+
+    expect(computeCompositeFingerprint({ sqliteDbs: [dbPath] })).toBeNull();
+    expect(computeWalDbFingerprint(dbPath)).toBeNull();
+  });
+
+  it("combines plain files and SQLite databases", () => {
+    const dbPath = writeSettled(
+      "usage.db",
+      "SQLite format 3\0".padEnd(100, "a"),
+    );
+    const auxFile = writeSettled("bots.json", "[]");
+    const before = computeCompositeFingerprint({
+      files: [auxFile],
+      sqliteDbs: [dbPath],
+    });
+    writeSettled("bots.json", '[{"id":1}]');
+    const after = computeCompositeFingerprint({
+      files: [auxFile],
+      sqliteDbs: [dbPath],
+    });
+
+    expect(before).not.toBeNull();
+    expect(after).not.toBeNull();
+    expect(after).not.toBe(before);
+  });
+});
+
+describe("per-file incremental cache", () => {
+  it("persists settled entries, prunes removed keys, and invalidates on CLI version change", () => {
+    const a = writeSettled("a.jsonl", "line-a");
+    const b = writeSettled("b.jsonl", "line-b");
+    const fpA = computeFileFingerprint(a);
+    const fpB = computeFileFingerprint(b);
+    expect(fpA).not.toBeNull();
+    expect(fpB).not.toBeNull();
+
+    const writer = createFileParseCache("codex");
+    writer.set(a, fpA, { tokens: 10 });
+    writer.set(b, fpB, { tokens: 20 });
+    writer.flush();
+
+    const reader = createFileParseCache("codex");
+    expect(reader.get(a, fpA)).toEqual({ tokens: 10 });
+    expect(reader.get(b, fpB)).toEqual({ tokens: 20 });
+
+    reader.prune(new Set([a]));
+    reader.flush();
+
+    const afterPrune = createFileParseCache("codex");
+    expect(afterPrune.get(a, fpA)).toEqual({ tokens: 10 });
+    expect(afterPrune.get(b, fpB)).toBeUndefined();
+
+    // Corrupt file degrades gracefully to cache miss.
+    writeFileSync(getFileParseCachePath("codex"), "{bad-json");
+    expect(createFileParseCache("codex").get(a, fpA)).toBeUndefined();
+
+    // Version bump invalidates cached entries.
+    const v1Writer = createFileParseCache("codex");
+    v1Writer.set(a, fpA, { tokens: 10 });
+    v1Writer.flush();
+    mocks.version = "2.0.0";
+    expect(createFileParseCache("codex").get(a, fpA)).toBeUndefined();
+  });
+
+  it("refuses to fingerprint fresh or missing files", () => {
+    const fresh = join(sourceDir, "fresh.jsonl");
+    writeFileSync(fresh, "active");
+    expect(computeFileFingerprint(fresh)).toBeNull();
+    expect(computeFileFingerprint(join(sourceDir, "absent.jsonl"))).toBeNull();
+  });
+
+  it("replays unchanged settled files in ClaudeCodeParser, CodexParser, and AgyParser", async () => {
+    const backdate = (path: string) => {
+      const old = new Date(Date.now() - 60_000);
+      utimesSync(path, old, old);
+    };
+
+    // 1. CodexParser incremental file cache
+    const codexDir = join(sourceDir, "codex");
+    mkdirSync(codexDir, { recursive: true });
+    const rolloutA = join(codexDir, "rollout-a.jsonl");
+    const rolloutB = join(codexDir, "rollout-b.jsonl");
+    const makeRollout = (id: string, input: number) =>
+      [
+        JSON.stringify({
+          type: "session_meta",
+          timestamp: "2026-12-01T10:00:00.000Z",
+          payload: { id, cwd: "/work/demo" },
+        }),
+        JSON.stringify({
+          type: "turn_context",
+          timestamp: "2026-12-01T10:00:01.000Z",
+          payload: { model: "gpt-5" },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: "2026-12-01T10:00:02.000Z",
+          payload: {
+            type: "token_count",
+            info: {
+              last_token_usage: { input_tokens: input, output_tokens: 10 },
+            },
+          },
+        }),
+      ].join("\n");
+
+    writeFileSync(rolloutA, makeRollout("t-a", 100));
+    backdate(rolloutA);
+    writeFileSync(rolloutB, makeRollout("t-b", 200));
+
+    const { CodexParser } = await import("../parsers/codex");
+    const codexParser = new CodexParser(codexDir);
+    const codexCache1 = createFileParseCache("codex");
+    const firstCodex = await codexParser.parseWithFileCache(codexCache1);
+    codexCache1.flush();
+
+    // Update only the active rollout; settled rolloutA comes from file cache.
+    writeFileSync(rolloutB, makeRollout("t-b", 500));
+    const codexCache2 = createFileParseCache("codex");
+    const secondCodex = await codexParser.parseWithFileCache(codexCache2);
+    const fullCodex = await codexParser.parse();
+
+    expect(firstCodex.buckets[0]?.inputTokens).toBe(300);
+    expect(secondCodex).toEqual(fullCodex);
+    expect(secondCodex.buckets[0]?.inputTokens).toBe(600);
+
+    // 2. ClaudeCodeParser incremental file cache
+    const claudeRoot = join(sourceDir, "claude");
+    const claudeProj = join(claudeRoot, "projects", "-work-demo");
+    mkdirSync(claudeProj, { recursive: true });
+    const claudeFile = join(claudeProj, "s1.jsonl");
+    writeFileSync(
+      claudeFile,
+      JSON.stringify({
+        type: "assistant",
+        uuid: "u1",
+        timestamp: "2026-12-01T10:00:01.000Z",
+        requestId: "r1",
+        message: {
+          id: "m1",
+          model: "claude-sonnet-4",
+          stop_reason: "end_turn",
+          usage: { input_tokens: 40, output_tokens: 20 },
+        },
+      }),
+    );
+    backdate(claudeFile);
+
+    const { ClaudeCodeParser } = await import("../parsers/claude-code");
+    const claudeParser = new ClaudeCodeParser(() => [claudeRoot]);
+    const claudeCache1 = createFileParseCache("claude-code");
+    const firstClaude = await claudeParser.parseWithFileCache(claudeCache1);
+    claudeCache1.flush();
+    const claudeCache2 = createFileParseCache("claude-code");
+    const secondClaude = await claudeParser.parseWithFileCache(claudeCache2);
+    expect(secondClaude).toEqual(firstClaude);
+    expect(secondClaude.buckets[0]?.totalTokens).toBe(60);
+
+    // 3. AgyParser incremental file cache
+    const agyBrain = join(sourceDir, "agy-brain");
+    const agyLog = join(
+      agyBrain,
+      "s1",
+      ".system_generated",
+      "logs",
+      "transcript_full.jsonl",
+    );
+    mkdirSync(join(agyBrain, "s1", ".system_generated", "logs"), {
+      recursive: true,
+    });
+    writeFileSync(
+      agyLog,
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-01T10:00:01Z",
+        model: "gemini-4-neon",
+        input_tokens: 80,
+        output_tokens: 20,
+      }),
+    );
+    backdate(agyLog);
+
+    const { AgyParser } = await import("../parsers/agy");
+    const agyParser = new AgyParser({ brainRoots: [agyBrain] });
+    const agyCache1 = createFileParseCache("agy");
+    const firstAgy = await agyParser.parseWithFileCache(agyCache1);
+    agyCache1.flush();
+    const agyCache2 = createFileParseCache("agy");
+    const secondAgy = await agyParser.parseWithFileCache(agyCache2);
+    expect(secondAgy).toEqual(firstAgy);
+    expect(secondAgy.buckets[0]?.totalTokens).toBe(100);
   });
 });

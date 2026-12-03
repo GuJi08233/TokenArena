@@ -1,4 +1,19 @@
-import { confirm, input, password, select } from "@inquirer/prompts";
+let promptsModulePromise: Promise<typeof import("@inquirer/prompts")> | null =
+  null;
+
+/**
+ * Load `@inquirer/prompts` on demand so non-interactive commands (`--version`,
+ * `--help`, `sync`, `status`, `daemon`) do not pay its startup import cost.
+ */
+function loadPrompts(): Promise<typeof import("@inquirer/prompts")> {
+  if (!promptsModulePromise) {
+    promptsModulePromise = import("@inquirer/prompts").catch((error) => {
+      promptsModulePromise = null;
+      throw error;
+    });
+  }
+  return promptsModulePromise;
+}
 
 type Choice<T> = {
   value: T;
@@ -15,6 +30,7 @@ export async function promptConfirm(options: {
   message: string;
   defaultValue?: boolean;
 }): Promise<boolean> {
+  const { confirm } = await loadPrompts();
   return confirm({
     message: options.message,
     default: options.defaultValue,
@@ -26,6 +42,7 @@ export async function promptText(options: {
   defaultValue?: string;
   validate?: (value: string) => boolean | string;
 }): Promise<string> {
+  const { input } = await loadPrompts();
   return input({
     message: options.message,
     default: options.defaultValue,
@@ -38,6 +55,7 @@ export async function promptPassword(options: {
   mask?: string;
   validate?: (value: string) => boolean | string;
 }): Promise<string> {
+  const { password } = await loadPrompts();
   return password({
     message: options.message,
     mask: options.mask ?? "*",
@@ -49,6 +67,7 @@ export async function promptSelect<T>(options: {
   message: string;
   choices: ReadonlyArray<Choice<T>>;
 }): Promise<T> {
+  const { select } = await loadPrompts();
   return select({
     message: options.message,
     choices: [...options.choices],

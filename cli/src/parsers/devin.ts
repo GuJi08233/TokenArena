@@ -16,11 +16,11 @@ import type {
 } from "../domain/types";
 import { trimTrailingSeparators } from "../infrastructure/fs/utils";
 import {
-  readSqliteRowsReadonly,
   type SqliteQueryRows,
+  withSqliteReadonlySession,
 } from "../infrastructure/sqlite";
 import { registerParser } from "./registry";
-import type { IParser, ToolDefinition } from "./types";
+import type { IParser, ParseCacheInputs, ToolDefinition } from "./types";
 
 const TOOL_ID = "devin";
 const TOOL_NAME = "Devin CLI";
@@ -174,11 +174,11 @@ function usageTotal(entry: TokenUsageEntry): number {
 export class DevinParser implements IParser {
   readonly tool: ToolDefinition;
   private readonly sessionsDir: string;
-  private readonly queryRows: SqliteQueryRows;
+  private readonly customQueryRows?: SqliteQueryRows;
 
   constructor(options: DevinParserOptions = {}) {
     this.sessionsDir = options.sessionsDir ?? getDevinSessionsDir();
-    this.queryRows = options.queryRows ?? readSqliteRowsReadonly;
+    this.customQueryRows = options.queryRows;
     this.tool = {
       id: TOOL_ID,
       name: TOOL_NAME,
@@ -191,6 +191,41 @@ export class DevinParser implements IParser {
       existsSync(join(this.sessionsDir, "sessions.db")) ||
       existsSync(join(this.sessionsDir, "sessions"))
     );
+  }
+
+  listCacheInputs(): ParseCacheInputs | null {
+    const dbPath = join(this.sessionsDir, "sessions.db");
+    const sqliteDbs = existsSync(dbPath) ? [dbPath] : [];
+    const files: string[] = [];
+    const sessionsPath = join(this.sessionsDir, "sessions");
+    if (existsSync(sessionsPath)) {
+      let entries: Dirent[];
+      try {
+        entries = readdirSync(sessionsPath, { withFileTypes: true });
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== "ENOENT" && code !== "ENOTDIR") {
+          return null;
+        }
+        entries = [];
+      }
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const logPath = join(sessionsPath, entry.name, "log.jsonl");
+        try {
+          if (statSync(logPath).isFile()) {
+            files.push(logPath);
+            const metaPath = join(sessionsPath, entry.name, "meta.json");
+            if (existsSync(metaPath)) files.push(metaPath);
+          }
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+            return null;
+          }
+        }
+      }
+    }
+    return { sqliteDbs, files };
   }
 
   // Active SQLite and WAL inputs deliberately have no listSourceFiles().
@@ -305,14 +340,23 @@ export class DevinParser implements IParser {
     }
 
     try {
-      const sessionRows = await this.queryRows<DevinSessionRow>(
-        dbPath,
-        "SELECT id, working_directory, last_activity_at FROM sessions",
-      );
-      const nodeRows = await this.queryRows<DevinNodeRow>(
-        dbPath,
-        "SELECT session_id, chat_message, created_at FROM message_nodes ORDER BY row_id",
-      );
+      const sessionsSql =
+        "SELECT id, working_directory, last_activity_at FROM sessions";
+      const nodesSql =
+        "SELECT session_id, chat_message, created_at FROM message_nodes ORDER BY row_id";
+      const customQueryRows = this.customQueryRows;
+      const { sessionRows, nodeRows } = customQueryRows
+        ? {
+            sessionRows: await customQueryRows<DevinSessionRow>(
+              dbPath,
+              sessionsSql,
+            ),
+            nodeRows: await customQueryRows<DevinNodeRow>(dbPath, nodesSql),
+          }
+        : await withSqliteReadonlySession(dbPath, (session) => ({
+            sessionRows: session.query<DevinSessionRow>(sessionsSql),
+            nodeRows: session.query<DevinNodeRow>(nodesSql),
+          }));
       const sources = new Map<string, DevinSource>();
       for (const row of sessionRows) {
         const id = text(row.id);

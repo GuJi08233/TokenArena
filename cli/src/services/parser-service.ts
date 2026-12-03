@@ -7,7 +7,9 @@ import { detectInstalledTools, getAllParsers } from "../parsers/registry";
 import type { IParser } from "../parsers/types";
 import { logger } from "../utils/logger";
 import {
+  computeCompositeFingerprint,
   computeScanFingerprint,
+  createFileParseCache,
   loadCachedParseResult,
   saveCachedParseResult,
 } from "./parse-cache";
@@ -49,14 +51,28 @@ type SettledParse =
  */
 async function parseWithCache(parser: IParser): Promise<SettledParse> {
   try {
-    const files = parser.listSourceFiles?.();
-    const fingerprint = files ? computeScanFingerprint(files) : null;
+    let fingerprint: string | null = null;
+    if (parser.listSourceFiles) {
+      const files = parser.listSourceFiles();
+      fingerprint = computeScanFingerprint(files);
+    } else if (parser.listCacheInputs) {
+      const inputs = parser.listCacheInputs();
+      fingerprint = inputs ? computeCompositeFingerprint(inputs) : null;
+    }
+
     const cached = loadCachedParseResult(parser.tool.id, fingerprint);
     if (cached) {
       return { status: "ok", result: cached, cached: true };
     }
 
-    const result = await parser.parse();
+    let result: ParseResult;
+    if (parser.parseWithFileCache) {
+      const fileCache = createFileParseCache(parser.tool.id);
+      result = await parser.parseWithFileCache(fileCache);
+      fileCache.flush();
+    } else {
+      result = await parser.parse();
+    }
     saveCachedParseResult(parser.tool.id, fingerprint, result);
 
     return { status: "ok", result, cached: false };

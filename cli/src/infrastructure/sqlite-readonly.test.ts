@@ -2,7 +2,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { useTempDirs } from "../testing/temp-dir";
-import { readSqliteRowsReadonly } from "./sqlite";
+import { readSqliteRowsReadonly, withSqliteReadonlySession } from "./sqlite";
 
 let sqlite: typeof import("node:sqlite") | null = null;
 try {
@@ -59,5 +59,31 @@ describe.skipIf(!sqlite)("readSqliteRowsReadonly", () => {
     const path = join(temp(), "missing.db");
     await expect(readSqliteRowsReadonly(path, "SELECT 1")).rejects.toThrow();
     expect(existsSync(path)).toBe(false);
+  });
+
+  it("reuses one read-only connection and returns native Uint8Array BLOBs via withSqliteReadonlySession", async () => {
+    if (!sqlite) return;
+    const path = join(temp(), "session.db");
+    const writer = new sqlite.DatabaseSync(path);
+    try {
+      writer.exec(
+        "PRAGMA journal_mode=WAL; CREATE TABLE a(id INT); CREATE TABLE b(payload BLOB);",
+      );
+      writer.exec("INSERT INTO a VALUES (1); PRAGMA wal_checkpoint(TRUNCATE);");
+      writer.prepare("INSERT INTO b VALUES (?)").run(Uint8Array.of(1, 2, 3, 4));
+
+      const result = await withSqliteReadonlySession(path, (session) => ({
+        nativeBlobs: session.nativeBlobs,
+        a: session.query<{ id: number }>("SELECT id FROM a"),
+        b: session.query<{ payload: Uint8Array }>("SELECT payload FROM b"),
+      }));
+
+      expect(result.nativeBlobs).toBe(true);
+      expect(result.a).toEqual([{ id: 1 }]);
+      expect(result.b[0]?.payload).toBeInstanceOf(Uint8Array);
+      expect(Array.from(result.b[0]?.payload ?? [])).toEqual([1, 2, 3, 4]);
+    } finally {
+      writer.close();
+    }
   });
 });

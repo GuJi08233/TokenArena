@@ -10,7 +10,7 @@ import type {
 } from "../domain/types";
 import { readSqliteRows } from "../infrastructure/sqlite";
 import { registerParser } from "./registry";
-import type { IParser, ToolDefinition } from "./types";
+import type { IParser, ParseCacheInputs, ToolDefinition } from "./types";
 
 const TOOL_ID = "mimocode";
 const TOOL_NAME = "MiMoCode";
@@ -139,6 +139,12 @@ export class MimocodeParser implements IParser {
 
   isInstalled(): boolean {
     return this.resolveDbPaths().some((p) => existsSync(p));
+  }
+
+  listCacheInputs(): ParseCacheInputs {
+    return {
+      sqliteDbs: this.resolveDbPaths().filter((p) => existsSync(p)),
+    };
   }
 
   private async parseDb(

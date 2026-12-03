@@ -230,6 +230,13 @@ export class QwenCodeParser implements IParser {
     };
   }
 
+  listSourceFiles(): string[] {
+    return [
+      ...findSessionFiles(this.dataDir),
+      ...findSessionFiles(this.projectsDir),
+    ];
+  }
+
   isInstalled(): boolean {
     return existsSync(this.dataDir) || existsSync(this.projectsDir);
   }

@@ -139,30 +139,20 @@ export function extractSessions(
 
       return left.model.localeCompare(right.model);
     });
-    const inputTokens = modelUsages.reduce(
-      (sum, usage) => sum + usage.inputTokens,
-      0,
-    );
-    const outputTokens = modelUsages.reduce(
-      (sum, usage) => sum + usage.outputTokens,
-      0,
-    );
-    const reasoningTokens = modelUsages.reduce(
-      (sum, usage) => sum + usage.reasoningTokens,
-      0,
-    );
-    const cachedTokens = modelUsages.reduce(
-      (sum, usage) => sum + usage.cachedTokens,
-      0,
-    );
-    const cacheCreationTokens = modelUsages.reduce(
-      (sum, usage) => sum + (usage.cacheCreationTokens ?? 0),
-      0,
-    );
-    const totalTokens = modelUsages.reduce(
-      (sum, usage) => sum + usage.totalTokens,
-      0,
-    );
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let reasoningTokens = 0;
+    let cachedTokens = 0;
+    let cacheCreationTokens = 0;
+    let totalTokens = 0;
+    for (const usage of modelUsages) {
+      inputTokens += usage.inputTokens;
+      outputTokens += usage.outputTokens;
+      reasoningTokens += usage.reasoningTokens;
+      cachedTokens += usage.cachedTokens;
+      cacheCreationTokens += usage.cacheCreationTokens ?? 0;
+      totalTokens += usage.totalTokens;
+    }
     const primaryModel = modelUsages[0]?.model ?? "";
 
     const sessionHash = createHash("sha256")

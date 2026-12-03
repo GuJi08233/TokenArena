@@ -781,4 +781,97 @@ describe("runSync rebuild safeguards", () => {
     expect(Object.keys(manifest?.sessions ?? {})).toHaveLength(501);
     expect(markSyncSucceeded).toHaveBeenCalledOnce();
   });
+
+  it("uploads intermediate batches concurrently before syncing achievements on the final batch", async () => {
+    snapshot.buckets = Array.from({ length: 350 }, (_, index) => bucket(index));
+    snapshot.sessions = [];
+
+    let inFlight = 0;
+    let peakInFlight = 0;
+    const finalBatchStartedWhileInFlight: number[] = [];
+
+    syncApi.ingest.mockImplementation(
+      async (_device, batch, _sessions, _onProgress, ingestOpts) => {
+        if (ingestOpts?.syncAchievements) {
+          finalBatchStartedWhileInFlight.push(inFlight);
+        }
+        inFlight += 1;
+        peakInFlight = Math.max(peakInFlight, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        inFlight -= 1;
+        return { ingested: batch.length, sessions: 0 };
+      },
+    );
+
+    const result = await runSync(config, options);
+
+    expect(result).toEqual({ buckets: 350, sessions: 0 });
+    expect(syncApi.ingest).toHaveBeenCalledTimes(4);
+    expect(peakInFlight).toBeGreaterThan(1);
+    // The final batch (syncAchievements: true) must start only after all
+    // intermediate batches have settled.
+    expect(finalBatchStartedWhileInFlight).toEqual([0]);
+  });
+
+  it("overlaps fetchSettings with runAllParsers on normal syncs", async () => {
+    let settingsStartedBeforeParsersFinished = false;
+    let releaseParsers: () => void = () => {};
+    const parsersGate = new Promise<void>((resolve) => {
+      releaseParsers = resolve;
+    });
+
+    vi.mocked(runAllParsers).mockImplementationOnce(async () => {
+      await parsersGate;
+      return snapshot;
+    });
+    syncApi.fetchSettings.mockImplementationOnce(async () => {
+      settingsStartedBeforeParsersFinished = true;
+      releaseParsers();
+      return settings;
+    });
+
+    const result = await runSync(config, options);
+
+    expect(result).toEqual({ buckets: 1, sessions: 1 });
+    expect(settingsStartedBeforeParsersFinished).toBe(true);
+  });
+
+  it("aborts prefetched settings when the local scan is empty", async () => {
+    let observedSignal: AbortSignal | undefined;
+    snapshot.buckets = [];
+    snapshot.sessions = [];
+    syncApi.fetchSettings.mockImplementationOnce(
+      async (signal?: AbortSignal) => {
+        observedSignal = signal;
+        return null;
+      },
+    );
+
+    const result = await runSync(config, options);
+
+    expect(result).toEqual({ buckets: 0, sessions: 0 });
+    expect(observedSignal?.aborted).toBe(true);
+  });
+
+  it("prioritizes UNAUTHORIZED over transient errors across concurrent batches", async () => {
+    snapshot.buckets = Array.from({ length: 350 }, (_, index) => bucket(index));
+    snapshot.sessions = [];
+
+    let callCount = 0;
+    syncApi.ingest.mockImplementation(async () => {
+      const current = ++callCount;
+      if (current === 1) {
+        throw new Error("socket hang up");
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      throw new Error("UNAUTHORIZED");
+    });
+
+    await expect(runSync(config, options)).rejects.toThrow("UNAUTHORIZED");
+    expect(markSyncFailed).toHaveBeenCalledWith(
+      "manual",
+      "Invalid API key. Run `tokenarena init` to reconfigure.",
+      "auth_error",
+    );
+  });
 });

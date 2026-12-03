@@ -10,7 +10,7 @@ import type {
 } from "../domain/types";
 import { readSqliteRowsReadonly } from "../infrastructure/sqlite";
 import { registerParser } from "./registry";
-import type { IParser, ToolDefinition } from "./types";
+import type { IParser, ParseCacheInputs, ToolDefinition } from "./types";
 
 const DEFAULT_DATA_DIR = join(homedir(), ".local", "share", "opencode");
 
@@ -190,6 +190,41 @@ export class OpenCodeParser implements IParser {
 
   isInstalled(): boolean {
     return this.resolveRoots().some((dir) => existsSync(dir));
+  }
+
+  listCacheInputs(): ParseCacheInputs {
+    const sqliteDbs: string[] = [];
+    const files: string[] = [];
+    for (const rootDir of new Set(this.resolveRoots())) {
+      const dbPath = join(rootDir, "opencode.db");
+      if (existsSync(dbPath)) {
+        sqliteDbs.push(dbPath);
+        continue;
+      }
+      const messagesDir = join(rootDir, "storage", "message");
+      if (!existsSync(messagesDir)) continue;
+      try {
+        for (const sessionDir of readdirSync(messagesDir, {
+          withFileTypes: true,
+        })) {
+          if (!sessionDir.isDirectory() || !sessionDir.name.startsWith("ses_"))
+            continue;
+          const sessionPath = join(messagesDir, sessionDir.name);
+          try {
+            for (const file of readdirSync(sessionPath)) {
+              if (file.endsWith(".json")) {
+                files.push(join(sessionPath, file));
+              }
+            }
+          } catch {
+            // Ignore unreadable session directories.
+          }
+        }
+      } catch {
+        // Ignore unreadable messages directories.
+      }
+    }
+    return { sqliteDbs, files };
   }
 
   private async parseRoot(

@@ -42,6 +42,9 @@ const SESSION_BATCH_SIZE = 500;
 // Keep this in sync with web/lib/usage/contracts.ts. The server rejects a
 // larger body before parsing it, so the CLI must split by serialized size too.
 export const MAX_INGEST_PAYLOAD_BYTES = 8 * 1024 * 1024;
+/** Bounded parallelism for intermediate (non-achievement) upload batches. */
+const UPLOAD_CONCURRENCY = 3;
+const PROGRESS_THROTTLE_MS = 50;
 const PROGRESS_BAR_WIDTH = 28;
 
 export function formatBytes(bytes: number): string {
@@ -266,17 +269,24 @@ export type UploadBatch = {
   sessions: UploadSessionMetadata[];
 };
 
+type PlannedUploadBatch = UploadBatch & {
+  /** Serialized byte size with `syncAchievements: false` (upper bound). */
+  sizeBytes: number;
+};
+
 function splitOversizedUploadBatch(
   device: DeviceMetadata,
   buckets: UploadTokenBucket[],
   sessions: UploadSessionMetadata[],
-): UploadBatch[] {
+): PlannedUploadBatch[] {
+  // Measure with `syncAchievements: false` (1 byte larger than `true`), so a
+  // single measurement validates the payload cap and gives exact batch sizes.
   const payloadSize = getIngestPayloadSize(device, buckets, sessions, {
-    syncAchievements: true,
+    syncAchievements: false,
   });
 
   if (payloadSize <= MAX_INGEST_PAYLOAD_BYTES) {
-    return [{ buckets, sessions }];
+    return [{ buckets, sessions, sizeBytes: payloadSize }];
   }
 
   if (buckets.length + sessions.length <= 1) {
@@ -318,12 +328,12 @@ function splitOversizedUploadBatch(
   ];
 }
 
-export function buildUploadBatches(
+function planUploadBatches(
   device: DeviceMetadata,
   buckets: UploadTokenBucket[],
   sessions: UploadSessionMetadata[],
-): UploadBatch[] {
-  const batches: UploadBatch[] = [];
+): PlannedUploadBatch[] {
+  const batches: PlannedUploadBatch[] = [];
   let bucketOffset = 0;
   let sessionOffset = 0;
 
@@ -342,6 +352,19 @@ export function buildUploadBatches(
   }
 
   return batches;
+}
+
+export function buildUploadBatches(
+  device: DeviceMetadata,
+  buckets: UploadTokenBucket[],
+  sessions: UploadSessionMetadata[],
+): UploadBatch[] {
+  return planUploadBatches(device, buckets, sessions).map(
+    ({ buckets: batchBuckets, sessions: batchSessions }) => ({
+      buckets: batchBuckets,
+      sessions: batchSessions,
+    }),
+  );
 }
 
 export async function runSync(
@@ -377,8 +400,30 @@ export async function runSync(
   let totalSessionsSynced = 0;
   let caughtError: SyncFailure | null = null;
   let snapshotResetAttempted = false;
+  let settingsAbortController: AbortController | null = null;
 
   try {
+    const apiUrl = config.apiUrl || "https://token.yishiguji.com";
+    const insecureUrlReason = getInsecureApiUrlReason(apiUrl);
+    const apiClient = new ApiClient(apiUrl, config.apiKey);
+
+    type SettingsFetchResult =
+      | { ok: true; value: ApiSettings | null }
+      | { ok: false; error: unknown };
+
+    // Overlap the settings RTT with local parser scans on normal syncs.
+    // Rebuilds wait for parsers first so a failed scan never touches the API.
+    let prefetchedSettings: Promise<SettingsFetchResult> | null = null;
+    if (!rebuild && !insecureUrlReason) {
+      settingsAbortController = new AbortController();
+      prefetchedSettings = apiClient
+        .fetchSettings(settingsAbortController.signal)
+        .then(
+          (value): SettingsFetchResult => ({ ok: true, value }),
+          (error): SettingsFetchResult => ({ ok: false, error }),
+        );
+    }
+
     const {
       buckets: allBuckets,
       sessions: allSessions,
@@ -418,17 +463,21 @@ export async function runSync(
       }
     }
 
-    const apiUrl = config.apiUrl || "https://token.yishiguji.com";
-    const insecureUrlReason = getInsecureApiUrlReason(apiUrl);
     if (insecureUrlReason) {
       throw new SyncFailure(insecureUrlReason, "error");
     }
 
-    const apiClient = new ApiClient(apiUrl, config.apiKey);
-
     let settings: ApiSettings | null;
     try {
-      settings = await apiClient.fetchSettings();
+      if (prefetchedSettings) {
+        const settled = await prefetchedSettings;
+        if (!settled.ok) {
+          throw settled.error;
+        }
+        settings = settled.value;
+      } else {
+        settings = await apiClient.fetchSettings();
+      }
     } catch (error) {
       if ((error as Error).message === "UNAUTHORIZED") {
         throw new SyncFailure(
@@ -550,19 +599,18 @@ export async function runSync(
       return { buckets: 0, sessions: 0 };
     }
 
-    const uploadBatches = buildUploadBatches(
+    const uploadBatches = planUploadBatches(
       device,
       changedBuckets,
       changedSessions,
     );
     const totalBatches = uploadBatches.length;
+    // `sizeBytes` was measured with `syncAchievements: false`; the final batch
+    // uses `true`, which is 1 byte shorter ("true" vs "false").
     const batchPayloadSizes = uploadBatches.map((batch, batchIdx) =>
-      getIngestPayloadSize(device, batch.buckets, batch.sessions, {
-        syncAchievements: shouldSyncAchievementsForBatch(
-          batchIdx,
-          totalBatches,
-        ),
-      }),
+      shouldSyncAchievementsForBatch(batchIdx, totalBatches)
+        ? Math.max(0, batch.sizeBytes - 1)
+        : batch.sizeBytes,
     );
     const totalPayloadBytes = batchPayloadSizes.reduce(
       (sum, size) => sum + size,
@@ -588,8 +636,6 @@ export async function runSync(
       }
     }
 
-    let uploadedBytesBeforeBatch = 0;
-
     if (!quiet) {
       const parts: string[] = [];
       if (changedBuckets.length > 0) {
@@ -610,28 +656,46 @@ export async function runSync(
       );
     }
 
-    for (let batchIdx = 0; batchIdx < totalBatches; batchIdx++) {
+    const batchSentBytes = new Array<number>(totalBatches).fill(0);
+    let completedBatches = 0;
+    let lastProgressWriteAt = 0;
+
+    const reportProgress = (
+      batchIdx: number,
+      sent: number,
+      batchTotal: number,
+    ) => {
+      batchSentBytes[batchIdx] = sent;
+      const now = Date.now();
+      if (
+        sent < batchTotal &&
+        now - lastProgressWriteAt < PROGRESS_THROTTLE_MS
+      ) {
+        return;
+      }
+      lastProgressWriteAt = now;
+      const displayTotal = totalPayloadBytes || batchTotal;
+      const totalSent = Math.min(
+        batchSentBytes.reduce((sum, n) => sum + n, 0),
+        displayTotal,
+      );
+      const displayBatch = Math.min(totalBatches, completedBatches + 1);
+      writeUploadProgress(totalSent, displayTotal, displayBatch, totalBatches);
+    };
+
+    const uploadSingleBatch = async (batchIdx: number) => {
       const uploadBatch = uploadBatches[batchIdx];
       if (!uploadBatch) {
         throw new SyncFailure("Upload batch planning failed.", "error");
       }
       const { buckets: batch, sessions: batchSessions } = uploadBatch;
-      const batchNum = batchIdx + 1;
-
       const result = await apiClient.ingest(
         device,
         batch,
         batchSessions.length > 0 ? batchSessions : undefined,
         quiet
           ? undefined
-          : (sent, total) => {
-              writeUploadProgress(
-                uploadedBytesBeforeBatch + sent,
-                totalPayloadBytes || total,
-                batchNum,
-                totalBatches,
-              );
-            },
+          : (sent, total) => reportProgress(batchIdx, sent, total),
         {
           syncAchievements: shouldSyncAchievementsForBatch(
             batchIdx,
@@ -642,7 +706,46 @@ export async function runSync(
 
       totalIngested += result.ingested ?? batch.length;
       totalSessionsSynced += result.sessions ?? batchSessions.length;
-      uploadedBytesBeforeBatch += batchPayloadSizes[batchIdx] ?? 0;
+      batchSentBytes[batchIdx] = batchPayloadSizes[batchIdx] ?? 0;
+      completedBatches += 1;
+    };
+
+    // Upload intermediate batches (syncAchievements: false) with bounded
+    // concurrency, then upload the final batch after they all succeed so
+    // achievement synchronization sees the complete snapshot.
+    const intermediateCount = Math.max(0, totalBatches - 1);
+    if (intermediateCount > 0) {
+      let nextIdx = 0;
+      let firstError: unknown = null;
+      let failed = false;
+
+      const worker = async () => {
+        while (!failed) {
+          const batchIdx = nextIdx++;
+          if (batchIdx >= intermediateCount) break;
+          try {
+            await uploadSingleBatch(batchIdx);
+          } catch (error) {
+            const isAuthError =
+              error instanceof Error && error.message === "UNAUTHORIZED";
+            if (!failed || isAuthError) {
+              failed = true;
+              firstError = error;
+            }
+            break;
+          }
+        }
+      };
+
+      const workerCount = Math.min(UPLOAD_CONCURRENCY, intermediateCount);
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
+      if (failed) {
+        throw firstError;
+      }
+    }
+
+    if (totalBatches > 0) {
+      await uploadSingleBatch(totalBatches - 1);
     }
 
     if (!quiet && (totalBatches > 1 || changedBuckets.length > 0)) {
@@ -711,6 +814,7 @@ export async function runSync(
     }
     markSyncFailed(source, caughtError.message, caughtError.kind);
   } finally {
+    settingsAbortController?.abort();
     lock.release();
   }
 

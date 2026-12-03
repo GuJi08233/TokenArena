@@ -264,25 +264,33 @@ function createToolDefinition(dbPath: string): ToolDefinition {
 
 export class CursorParser implements IParser {
   readonly tool: ToolDefinition;
-  private readonly dbPath: string;
+  private readonly explicitDbPath?: string;
   private readonly readToken: (dbPath: string) => string | null;
   private readonly fetchCsv: (token: string) => Promise<string>;
 
   constructor(options: CursorParserOptions = {}) {
-    this.dbPath = options.dbPath || getCursorStateDbPath() || "";
+    this.explicitDbPath = options.dbPath;
     this.readToken = options.readToken || readAccessToken;
     this.fetchCsv = options.fetchCsv || fetchUsageCsv;
-    this.tool = createToolDefinition(this.dbPath);
+    this.tool = createToolDefinition(options.dbPath ?? getDefaultStateDbPath());
+  }
+
+  private resolveDbPath(): string {
+    if (this.explicitDbPath !== undefined) {
+      return this.explicitDbPath;
+    }
+    return getCursorStateDbPath() || "";
   }
 
   async parse(): Promise<ParseResult> {
-    if (!this.dbPath || !existsSync(this.dbPath)) {
+    const dbPath = this.resolveDbPath();
+    if (!dbPath || !existsSync(dbPath)) {
       return { buckets: [], sessions: [] };
     }
 
     let token: string | null;
     try {
-      token = this.readToken(this.dbPath);
+      token = this.readToken(dbPath);
     } catch (err) {
       if (err instanceof Error && err.message.includes("ENOENT")) {
         throw new Error(
@@ -367,7 +375,8 @@ export class CursorParser implements IParser {
   }
 
   isInstalled(): boolean {
-    return existsSync(this.dbPath);
+    const dbPath = this.resolveDbPath();
+    return Boolean(dbPath) && existsSync(dbPath);
   }
 }
 

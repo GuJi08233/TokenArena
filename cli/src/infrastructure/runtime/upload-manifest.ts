@@ -70,8 +70,5 @@ export function loadUploadManifest(): UploadManifest | null {
 
 export function saveUploadManifest(manifest: UploadManifest): void {
   ensureAppDirs();
-  writePrivateFile(
-    getUploadManifestPath(),
-    `${JSON.stringify(manifest, null, 2)}\n`,
-  );
+  writePrivateFile(getUploadManifestPath(), JSON.stringify(manifest));
 }

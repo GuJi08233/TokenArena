@@ -432,4 +432,205 @@ describe("listSourceFiles covers everything parse reads", () => {
     const { AgyParser } = await import("../parsers/agy");
     await expectParseCacheCoverage(new AgyParser({ brainRoots: [brain] }));
   });
+
+  it("gsd", async () => {
+    const sessions = join(mocks.home, ".gsd", "sessions");
+    writeJsonl(join(sessions, "proj", "s1.jsonl"), [
+      { type: "session", id: "s1", cwd: "/work/gsd" },
+      {
+        type: "message",
+        id: "m1",
+        timestamp: "2026-12-01T12:00:01Z",
+        message: {
+          role: "assistant",
+          model: "gsd-model",
+          usage: { input: 10, output: 5 },
+        },
+      },
+    ]);
+    const { GsdParser } = await import("../parsers/gsd");
+    await expectParseCacheCoverage(new GsdParser(sessions));
+  });
+
+  it("oh-my-pi", async () => {
+    const sessions = join(mocks.home, ".omp", "agent", "sessions");
+    writeJsonl(join(sessions, "proj", "s1.jsonl"), [
+      { type: "session", id: "s1", cwd: "/work/omp" },
+      {
+        type: "message",
+        id: "m1",
+        timestamp: "2026-12-01T12:00:01Z",
+        message: {
+          role: "assistant",
+          model: "omp-model",
+          usage: { input: 10, output: 5 },
+        },
+      },
+    ]);
+    const { OhMyPiParser } = await import("../parsers/oh-my-pi");
+    await expectParseCacheCoverage(new OhMyPiParser(sessions));
+  });
+
+  it("kimi-code", async () => {
+    const sessionsDir = join(mocks.home, ".kimi-code", "sessions");
+    const configPath = join(mocks.home, ".kimi-code", "workspaces.json");
+    mkdirSync(join(sessionsDir, "hash1", "s1", "agents", "main"), {
+      recursive: true,
+    });
+    writeFileSync(
+      configPath,
+      JSON.stringify({ workspaces: { hash1: { name: "demo" } } }),
+    );
+    writeJsonl(
+      join(sessionsDir, "hash1", "s1", "agents", "main", "wire.jsonl"),
+      [
+        {
+          type: "usage.record",
+          time: Date.parse("2026-12-01T12:00:01Z"),
+          model: "kimi-k2",
+          usage: { input_other: 10, output: 5 },
+        },
+      ],
+    );
+    const { KimiCodeParser } = await import("../parsers/kimi-code");
+    await expectParseCacheCoverage(
+      new KimiCodeParser({ sessionsDir, configPath }),
+    );
+  });
+
+  it("qwen-code", async () => {
+    const dataDir = join(mocks.home, ".qwen", "tmp");
+    writeJsonl(join(dataDir, "proj", "chats", "s1.jsonl"), [
+      {
+        type: "assistant",
+        timestamp: "2026-12-01T12:00:01Z",
+        model: "qwen3",
+        usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 },
+      },
+    ]);
+    const { QwenCodeParser } = await import("../parsers/qwen-code");
+    await expectParseCacheCoverage(new QwenCodeParser(dataDir));
+  });
+
+  it("droid", async () => {
+    const dataDir = join(mocks.home, ".factory", "sessions");
+    const sessionFile = join(dataDir, "-work-demo", "s1.jsonl");
+    writeJsonl(sessionFile, [
+      {
+        type: "message",
+        timestamp: "2026-12-01T12:00:01Z",
+        message: { role: "assistant" },
+      },
+    ]);
+    writeFileSync(
+      join(dataDir, "-work-demo", "s1.settings.json"),
+      JSON.stringify({
+        model: "droid-1",
+        tokenUsage: { inputTokens: 10, outputTokens: 5 },
+      }),
+    );
+    const { DroidParser } = await import("../parsers/droid");
+    await expectParseCacheCoverage(new DroidParser(dataDir));
+  });
+
+  it("grok-build", async () => {
+    const dataDir = join(mocks.home, ".grok", "sessions");
+    const sessionDir = join(dataDir, "work%2Fdemo", "s1");
+    writeJsonl(join(sessionDir, "updates.jsonl"), [
+      {
+        method: "session/update",
+        timestamp: 1796126401,
+        params: {
+          update: {
+            sessionUpdate: "turn_completed",
+            usage: { inputTokens: 10, outputTokens: 5 },
+          },
+        },
+      },
+    ]);
+    writeFileSync(
+      join(sessionDir, "summary.json"),
+      JSON.stringify({ current_model_id: "grok-4" }),
+    );
+    const { GrokBuildParser } = await import("../parsers/grok-build");
+    await expectParseCacheCoverage(new GrokBuildParser(dataDir));
+  });
+
+  it("letcode", async () => {
+    const sessionsDir = join(mocks.home, ".config", "letcode", "sessions");
+    writeJsonl(join(sessionsDir, "s1.jsonl"), [
+      {
+        kind: "llm_request_telemetry",
+        phase: "completed",
+        timestamp_ms: Date.parse("2026-12-01T12:00:01Z"),
+        model: "let-1",
+        provider_input_tokens: 10,
+        provider_output_tokens: 5,
+      },
+    ]);
+    const { LetcodeParser } = await import("../parsers/letcode");
+    await expectParseCacheCoverage(new LetcodeParser(sessionsDir));
+  });
+
+  it("atomcode", async () => {
+    const sessionsDir = join(mocks.home, ".atomcode", "sessions");
+    writeJsonl(join(sessionsDir, "s1.jsonl"), [
+      {
+        ts: Date.parse("2026-12-01T12:00:01Z"),
+        assistant: true,
+        usage: { prompt: 10, completion: 5 },
+      },
+    ]);
+    writeFileSync(
+      join(sessionsDir, "s1.meta"),
+      JSON.stringify({
+        working_dir: "/work/atom",
+        turn_stats: [{ model_usage: [{ model_id: "atom-1" }] }],
+      }),
+    );
+    const { AtomCodeParser } = await import("../parsers/atomcode");
+    await expectParseCacheCoverage(new AtomCodeParser(sessionsDir));
+  });
+
+  it("qwenpaw", async () => {
+    const usagePath = join(mocks.home, ".qwenpaw", "token_usage.json");
+    const workspacePath = join(mocks.home, ".qwenpaw", "workspace");
+    mkdirSync(join(workspacePath, "demo", "sessions"), { recursive: true });
+    writeFileSync(
+      usagePath,
+      JSON.stringify({
+        "2026-12-01": {
+          "qwen-1": { prompt_tokens: 10, completion_tokens: 5 },
+        },
+      }),
+    );
+    writeFileSync(
+      join(workspacePath, "demo", "chats.json"),
+      JSON.stringify({ version: 1, chats: [{ session_id: "s1" }] }),
+    );
+    writeFileSync(
+      join(workspacePath, "demo", "sessions", "web_s1.json"),
+      JSON.stringify({
+        agent: {
+          memory: {
+            content: [
+              [
+                {
+                  id: "m1",
+                  role: "user",
+                  timestamp: "2026-12-01T12:00:00Z",
+                  content: [],
+                },
+                {},
+              ],
+            ],
+          },
+        },
+      }),
+    );
+    const { QwenPawParser } = await import("../parsers/qwenpaw");
+    await expectParseCacheCoverage(
+      new QwenPawParser({ usagePath, workspacePath }),
+    );
+  });
 });

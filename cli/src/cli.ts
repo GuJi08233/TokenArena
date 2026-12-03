@@ -13,6 +13,11 @@ import { isInteractiveTerminal } from "./infrastructure/ui/prompts";
 
 const CLI_VERSION = getCliVersion();
 
+async function loadParsers(): Promise<void> {
+  const { ensureParsersRegistered } = await import("./parsers/register-all.js");
+  ensureParsersRegistered();
+}
+
 export function createCli(): Command {
   const program = new Command();
 
@@ -31,6 +36,7 @@ export function createCli(): Command {
       program.error(`unknown command '${userArgs[0]}'`);
     }
     if (isInteractiveTerminal()) {
+      await loadParsers();
       await runHome(program);
       return;
     }
@@ -43,6 +49,7 @@ export function createCli(): Command {
     .description("Initialize configuration with API key")
     .option("--api-url <url>", "Custom API server URL")
     .action(async (opts) => {
+      await loadParsers();
       await runInit(opts);
     });
 
@@ -56,6 +63,7 @@ export function createCli(): Command {
     )
     .addOption(new Option("--quiet").hideHelp())
     .action(async (opts) => {
+      await loadParsers();
       await runSyncCommand(opts);
     });
 
@@ -66,6 +74,7 @@ export function createCli(): Command {
     .option("--interval <ms>", "Sync interval in milliseconds", parseInt)
     .addOption(new Option("--service").hideHelp())
     .action(async (opts) => {
+      await loadParsers();
       await runDaemon(opts);
     });
 
@@ -85,6 +94,7 @@ export function createCli(): Command {
     .description("Show configuration and detected tools")
     .option("--show", "Show interactive local usage dashboard")
     .action(async (opts) => {
+      await loadParsers();
       await runStatus(opts);
     });
 
@@ -113,8 +123,8 @@ export function createCli(): Command {
     .command("query")
     .description("Print the canonical SQL that reads Muse usage")
     .option("--totals", "Print the totals cross-check query instead")
-    .action(async (opts) => {
-      await runMuseQueryCommand(opts);
+    .action((opts) => {
+      runMuseQueryCommand(opts);
     });
   muse
     .command("export")

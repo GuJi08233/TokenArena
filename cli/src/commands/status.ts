@@ -11,11 +11,7 @@ import {
   maskSecret,
 } from "../infrastructure/ui/format";
 import { showLocalUsageDashboard } from "../infrastructure/ui/local-usage-dashboard";
-import {
-  detectInstalledTools,
-  getAllTools,
-  isToolInstalled,
-} from "../parsers/registry";
+import { detectInstalledTools, getAllTools } from "../parsers/registry";
 import { runAllParsers } from "../services/parser-service";
 import { logger } from "../utils/logger";
 
@@ -90,6 +86,7 @@ export async function runStatus(
 
   logger.info(formatSection("已检测工具"));
   const detected = detectInstalledTools();
+  const detectedIds = new Set(detected.map((tool) => tool.id));
   if (detected.length === 0) {
     logger.info(formatBullet("未检测到已安装的 AI CLI。", "warning"));
   } else {
@@ -100,7 +97,7 @@ export async function runStatus(
 
   logger.info(formatSection("支持的工具"));
   for (const tool of getAllTools()) {
-    const installed = isToolInstalled(tool.id);
+    const installed = detectedIds.has(tool.id);
     logger.info(
       formatBullet(
         `${tool.name} · ${installed ? "已安装" : "未发现"}`,

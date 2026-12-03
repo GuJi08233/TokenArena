@@ -390,6 +390,37 @@ export class QwenPawParser implements IParser {
     });
   }
 
+  listSourceFiles(): string[] {
+    const files: string[] = [];
+    if (existsSync(this.usagePath)) {
+      files.push(this.usagePath);
+    }
+    if (existsSync(this.workspacePath)) {
+      try {
+        for (const workspaceDir of readdirSync(this.workspacePath)) {
+          const wsPath = join(this.workspacePath, workspaceDir);
+          const chatsPath = join(wsPath, "chats.json");
+          if (!existsSync(chatsPath)) continue;
+          files.push(chatsPath);
+          const sessionsPath = join(wsPath, "sessions");
+          if (!existsSync(sessionsPath)) continue;
+          try {
+            for (const fileName of readdirSync(sessionsPath)) {
+              if (fileName.endsWith(".json")) {
+                files.push(join(sessionsPath, fileName));
+              }
+            }
+          } catch {
+            // Ignore unreadable session directories.
+          }
+        }
+      } catch {
+        // Ignore unreadable workspace directory.
+      }
+    }
+    return files;
+  }
+
   isInstalled(): boolean {
     return existsSync(this.usagePath) || existsSync(this.workspacePath);
   }

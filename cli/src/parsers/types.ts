@@ -14,11 +14,39 @@ export interface ToolDefinition {
 }
 
 /**
+ * Inputs fingerprinted by the parse cache for parsers that read SQLite
+ * databases (which may have live WAL/journal companion files) alongside plain
+ * files.
+ */
+export interface ParseCacheInputs {
+  files?: string[];
+  sqliteDbs?: string[];
+}
+
+/**
+ * Per-file / per-database incremental cache store passed by `parser-service`
+ * when a tool-level cache misses (e.g. one active session changed among
+ * hundreds of settled historical sessions).
+ */
+export interface FileParseCache {
+  get<T>(key: string, fingerprint: string | null): T | undefined;
+  set<T>(key: string, fingerprint: string | null, value: T): void;
+  prune(activeKeys: ReadonlySet<string>): void;
+  flush(): void;
+}
+
+/**
  * Parser interface - all parsers must implement this
  */
 export interface IParser {
   readonly tool: ToolDefinition;
   parse(): Promise<ParseResult>;
+  /**
+   * Optional incremental parse entry point invoked by `runAllParsers()` on a
+   * tool-level cache miss so unchanged historical files/databases can reuse
+   * previously extracted intermediate records.
+   */
+  parseWithFileCache?(cache: FileParseCache): Promise<ParseResult>;
   isInstalled?(): boolean;
   /**
    * Every file `parse()` would read, for change detection.
@@ -31,6 +59,14 @@ export interface IParser {
    * time, as before.
    */
   listSourceFiles?(): string[];
+  /**
+   * Exhaustive WAL-aware cache inputs for SQLite-backed parsers.
+   *
+   * Each database path is fingerprinted together with its `-wal` and `-journal`
+   * companions and SQLite/WAL file headers so uncheckpointed WAL writes
+   * invalidate the cache instead of replaying stale results.
+   */
+  listCacheInputs?(): ParseCacheInputs | null;
 }
 
 /**

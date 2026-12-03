@@ -165,4 +165,18 @@ describe("ApiClient transport", () => {
       new ApiClient(baseUrl, "ta_secret").deleteDeviceData("device-1234"),
     ).rejects.toThrow("Response too large");
   });
+
+  it("aborts fetchSettings promptly when the abort signal fires", async () => {
+    respond = () => {
+      // Intentionally leave the response open until the client aborts.
+    };
+
+    const controller = new AbortController();
+    const promise = new ApiClient(baseUrl, "ta_secret").fetchSettings(
+      controller.signal,
+    );
+    setTimeout(() => controller.abort(), 20);
+
+    await expect(promise).resolves.toBeNull();
+  }, 1_000);
 });

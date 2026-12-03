@@ -88,9 +88,8 @@ export class OpenClawParser implements IParser {
     private readonly resolveRoots: () => string[] = getOpenClawRoots,
   ) {}
 
-  async parse(): Promise<ParseResult> {
-    const entries: TokenUsageEntry[] = [];
-    const sessionEvents: SessionEvent[] = [];
+  private discoverSessionFiles(): Array<{ filePath: string; project: string }> {
+    const discovered: Array<{ filePath: string; project: string }> = [];
 
     for (const root of this.resolveRoots()) {
       const agentsDir = join(root, "agents");
@@ -118,77 +117,90 @@ export class OpenClawParser implements IParser {
         }
 
         for (const file of files) {
-          const filePath = join(sessionsDir, file);
-
-          let content: string;
-          try {
-            content = readFileSync(filePath, "utf-8");
-          } catch {
-            continue;
-          }
-
-          for (const line of content.split("\n")) {
-            if (!line.trim()) continue;
-            try {
-              const obj = JSON.parse(line) as OpenClawMessage;
-
-              if (obj.type !== "message") continue;
-              const msg = obj.message;
-              if (!msg) continue;
-
-              const timestamp = obj.timestamp || msg.timestamp;
-              if (!timestamp) continue;
-              const ts = new Date(
-                typeof timestamp === "number" ? timestamp : timestamp,
-              );
-              if (Number.isNaN(ts.getTime())) continue;
-              if (msg.role !== "user" && msg.role !== "assistant") continue;
-
-              sessionEvents.push({
-                sessionId: filePath,
-                source: TOOL_ID,
-                project,
-                timestamp: ts,
-                role: msg.role === "user" ? "user" : "assistant",
-              });
-
-              if (msg.role !== "assistant") continue;
-              const usage = msg.usage;
-              if (!usage) continue;
-
-              entries.push({
-                sessionId: filePath,
-                source: TOOL_ID,
-                model: msg.model || obj.model || "unknown",
-                project,
-                timestamp: ts,
-                inputTokens: getTokens(
-                  usage,
-                  "input",
-                  "inputTokens",
-                  "input_tokens",
-                  "promptTokens",
-                  "prompt_tokens",
-                ),
-                outputTokens: getTokens(
-                  usage,
-                  "output",
-                  "outputTokens",
-                  "output_tokens",
-                  "completionTokens",
-                  "completion_tokens",
-                ),
-                reasoningTokens: 0,
-                cachedTokens: getTokens(
-                  usage,
-                  "cacheRead",
-                  "cache_read",
-                  "cache_read_input_tokens",
-                ),
-              });
-            } catch {}
-          }
+          discovered.push({ filePath: join(sessionsDir, file), project });
         }
+      }
+    }
+
+    return discovered;
+  }
+
+  listSourceFiles(): string[] {
+    return this.discoverSessionFiles().map((file) => file.filePath);
+  }
+
+  async parse(): Promise<ParseResult> {
+    const entries: TokenUsageEntry[] = [];
+    const sessionEvents: SessionEvent[] = [];
+
+    for (const { filePath, project } of this.discoverSessionFiles()) {
+      let content: string;
+      try {
+        content = readFileSync(filePath, "utf-8");
+      } catch {
+        continue;
+      }
+
+      for (const line of content.split("\n")) {
+        if (!line.trim()) continue;
+        try {
+          const obj = JSON.parse(line) as OpenClawMessage;
+
+          if (obj.type !== "message") continue;
+          const msg = obj.message;
+          if (!msg) continue;
+
+          const timestamp = obj.timestamp || msg.timestamp;
+          if (!timestamp) continue;
+          const ts = new Date(
+            typeof timestamp === "number" ? timestamp : timestamp,
+          );
+          if (Number.isNaN(ts.getTime())) continue;
+          if (msg.role !== "user" && msg.role !== "assistant") continue;
+
+          sessionEvents.push({
+            sessionId: filePath,
+            source: TOOL_ID,
+            project,
+            timestamp: ts,
+            role: msg.role === "user" ? "user" : "assistant",
+          });
+
+          if (msg.role !== "assistant") continue;
+          const usage = msg.usage;
+          if (!usage) continue;
+
+          entries.push({
+            sessionId: filePath,
+            source: TOOL_ID,
+            model: msg.model || obj.model || "unknown",
+            project,
+            timestamp: ts,
+            inputTokens: getTokens(
+              usage,
+              "input",
+              "inputTokens",
+              "input_tokens",
+              "promptTokens",
+              "prompt_tokens",
+            ),
+            outputTokens: getTokens(
+              usage,
+              "output",
+              "outputTokens",
+              "output_tokens",
+              "completionTokens",
+              "completion_tokens",
+            ),
+            reasoningTokens: 0,
+            cachedTokens: getTokens(
+              usage,
+              "cacheRead",
+              "cache_read",
+              "cache_read_input_tokens",
+            ),
+          });
+        } catch {}
       }
     }
 

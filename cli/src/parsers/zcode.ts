@@ -12,11 +12,11 @@ import type {
 } from "../domain/types";
 import { trimTrailingSeparators } from "../infrastructure/fs/utils";
 import {
-  readSqliteRowsReadonly,
   type SqliteQueryRows,
+  withSqliteReadonlySession,
 } from "../infrastructure/sqlite";
 import { registerParser } from "./registry";
-import type { IParser, ToolDefinition } from "./types";
+import type { IParser, ParseCacheInputs, ToolDefinition } from "./types";
 
 const TOOL_ID = "zcode";
 const TOOL_NAME = "ZCode";
@@ -501,27 +501,81 @@ function buildSessions(input: {
 export class ZCodeParser implements IParser {
   readonly tool: ToolDefinition;
   private readonly dbPath: string;
-  private readonly queryRows: SqliteQueryRows;
+  private readonly customQueryRows?: SqliteQueryRows;
 
   constructor(options: ZCodeParserOptions = {}) {
     this.dbPath = options.dbPath || DEFAULT_DB_PATH;
-    this.queryRows = options.queryRows || readSqliteRowsReadonly;
+    this.customQueryRows = options.queryRows;
     this.tool = createToolDefinition(this.dbPath);
   }
 
-  private async querySessionRows(): Promise<ZCodeSessionRow[]> {
-    try {
-      return await this.queryRows<ZCodeSessionRow>(this.dbPath, SESSION_QUERY);
-    } catch (error) {
-      const message = (error as Error).message ?? "";
-      if (message.includes("parent_id")) {
-        return this.queryRows<ZCodeSessionRow>(
-          this.dbPath,
-          LEGACY_SESSION_QUERY,
-        );
+  private async loadDatabaseRows(): Promise<{
+    usageRows: ZCodeModelUsageRow[];
+    sessionDetails: {
+      sessionRows: ZCodeSessionRow[];
+      messageRows: ZCodeMessageRow[];
+      turnRows: ZCodeTurnUsageRow[];
+    } | null;
+  }> {
+    if (this.customQueryRows) {
+      const queryRows = this.customQueryRows;
+      const usageRows = await queryRows<ZCodeModelUsageRow>(
+        this.dbPath,
+        MODEL_USAGE_QUERY,
+      );
+      try {
+        const querySessionRows = async (): Promise<ZCodeSessionRow[]> => {
+          try {
+            return await queryRows<ZCodeSessionRow>(this.dbPath, SESSION_QUERY);
+          } catch (error) {
+            const message = (error as Error).message ?? "";
+            if (message.includes("parent_id")) {
+              return queryRows<ZCodeSessionRow>(
+                this.dbPath,
+                LEGACY_SESSION_QUERY,
+              );
+            }
+            throw error;
+          }
+        };
+        const [sessionRows, messageRows, turnRows] = await Promise.all([
+          querySessionRows(),
+          queryRows<ZCodeMessageRow>(this.dbPath, MESSAGE_QUERY),
+          queryRows<ZCodeTurnUsageRow>(this.dbPath, TURN_USAGE_QUERY),
+        ]);
+        return {
+          usageRows,
+          sessionDetails: { sessionRows, messageRows, turnRows },
+        };
+      } catch {
+        return { usageRows, sessionDetails: null };
       }
-      throw error;
     }
+
+    return withSqliteReadonlySession(this.dbPath, (session) => {
+      const usageRows = session.query<ZCodeModelUsageRow>(MODEL_USAGE_QUERY);
+      try {
+        let sessionRows: ZCodeSessionRow[];
+        try {
+          sessionRows = session.query<ZCodeSessionRow>(SESSION_QUERY);
+        } catch (error) {
+          const message = (error as Error).message ?? "";
+          if (message.includes("parent_id")) {
+            sessionRows = session.query<ZCodeSessionRow>(LEGACY_SESSION_QUERY);
+          } else {
+            throw error;
+          }
+        }
+        const messageRows = session.query<ZCodeMessageRow>(MESSAGE_QUERY);
+        const turnRows = session.query<ZCodeTurnUsageRow>(TURN_USAGE_QUERY);
+        return {
+          usageRows,
+          sessionDetails: { sessionRows, messageRows, turnRows },
+        };
+      } catch {
+        return { usageRows, sessionDetails: null };
+      }
+    });
   }
 
   async parse(): Promise<ParseResult> {
@@ -529,10 +583,7 @@ export class ZCodeParser implements IParser {
       return { buckets: [], sessions: [] };
     }
 
-    const usageRows = await this.queryRows<ZCodeModelUsageRow>(
-      this.dbPath,
-      MODEL_USAGE_QUERY,
-    );
+    const { usageRows, sessionDetails } = await this.loadDatabaseRows();
     const entries: TokenUsageEntry[] = [];
 
     for (const row of usageRows) {
@@ -582,17 +633,7 @@ export class ZCodeParser implements IParser {
       });
     }
 
-    let sessionRows: ZCodeSessionRow[] = [];
-    let messageRows: ZCodeMessageRow[] = [];
-    let turnRows: ZCodeTurnUsageRow[] = [];
-
-    try {
-      [sessionRows, messageRows, turnRows] = await Promise.all([
-        this.querySessionRows(),
-        this.queryRows<ZCodeMessageRow>(this.dbPath, MESSAGE_QUERY),
-        this.queryRows<ZCodeTurnUsageRow>(this.dbPath, TURN_USAGE_QUERY),
-      ]);
-    } catch {
+    if (!sessionDetails) {
       return {
         buckets: aggregateToBuckets(entries),
         sessions: [],
@@ -602,9 +643,7 @@ export class ZCodeParser implements IParser {
     return {
       buckets: aggregateToBuckets(entries),
       sessions: buildSessions({
-        sessionRows,
-        messageRows,
-        turnRows,
+        ...sessionDetails,
         entries,
       }),
     };
@@ -612,6 +651,10 @@ export class ZCodeParser implements IParser {
 
   isInstalled(): boolean {
     return existsSync(this.dbPath);
+  }
+
+  listCacheInputs(): ParseCacheInputs {
+    return { sqliteDbs: existsSync(this.dbPath) ? [this.dbPath] : [] };
   }
 }
 

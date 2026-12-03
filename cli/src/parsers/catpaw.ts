@@ -10,11 +10,11 @@ import type {
 } from "../domain/types";
 import { trimTrailingSeparators } from "../infrastructure/fs/utils";
 import {
-  readSqliteRowsReadonly,
   type SqliteQueryRows,
+  withSqliteReadonlySession,
 } from "../infrastructure/sqlite";
 import { registerParser } from "./registry";
-import type { IParser, ToolDefinition } from "./types";
+import type { IParser, ParseCacheInputs, ToolDefinition } from "./types";
 
 const TOOL_ID = "catpaw";
 const TOOL_NAME = "CatPaw";
@@ -209,11 +209,11 @@ function resolveRoot(
 export class CatPawParser implements IParser {
   readonly tool: ToolDefinition;
   private readonly dbPath: string;
-  private readonly queryRows: SqliteQueryRows;
+  private readonly customQueryRows?: SqliteQueryRows;
 
   constructor(options: CatPawParserOptions = {}) {
     this.dbPath = options.dbPath ?? getCatPawDbPath();
-    this.queryRows = options.queryRows ?? readSqliteRowsReadonly;
+    this.customQueryRows = options.queryRows;
     this.tool = {
       id: TOOL_ID,
       name: TOOL_NAME,
@@ -225,24 +225,38 @@ export class CatPawParser implements IParser {
     return existsSync(this.dbPath);
   }
 
+  listCacheInputs(): ParseCacheInputs {
+    return { sqliteDbs: existsSync(this.dbPath) ? [this.dbPath] : [] };
+  }
+
   // CatPaw writes to WAL while the IDE is open; database mtime is not a
   // complete change signal, so no listSourceFiles() is exposed.
   async parse(): Promise<ParseResult> {
     if (!this.isInstalled()) return { buckets: [], sessions: [] };
 
+    const conversationQuery = `SELECT *, conversation_id AS ${REQUIRED_CONVERSATION_ID} FROM t_conversations`;
+    const messageQuery = `SELECT *, conversation_id AS ${REQUIRED_CONVERSATION_ID},
+          message_type AS ${REQUIRED_MESSAGE_TYPE}, content AS ${REQUIRED_CONTENT},
+          create_time AS ${REQUIRED_CREATE_TIME} FROM t_ui_messages`;
     let conversationRows: Row[];
     let messageRows: Row[];
     try {
-      conversationRows = await this.queryRows<Row>(
-        this.dbPath,
-        `SELECT *, conversation_id AS ${REQUIRED_CONVERSATION_ID} FROM t_conversations`,
-      );
-      messageRows = await this.queryRows<Row>(
-        this.dbPath,
-        `SELECT *, conversation_id AS ${REQUIRED_CONVERSATION_ID},
-          message_type AS ${REQUIRED_MESSAGE_TYPE}, content AS ${REQUIRED_CONTENT},
-          create_time AS ${REQUIRED_CREATE_TIME} FROM t_ui_messages`,
-      );
+      const customQueryRows = this.customQueryRows;
+      if (customQueryRows) {
+        conversationRows = await customQueryRows<Row>(
+          this.dbPath,
+          conversationQuery,
+        );
+        messageRows = await customQueryRows<Row>(this.dbPath, messageQuery);
+      } else {
+        ({ conversationRows, messageRows } = await withSqliteReadonlySession(
+          this.dbPath,
+          (session) => ({
+            conversationRows: session.query<Row>(conversationQuery),
+            messageRows: session.query<Row>(messageQuery),
+          }),
+        ));
+      }
     } catch (error) {
       process.stderr.write(
         `warn: catpaw sqlite parse failed (${(error as Error).message})\n`,
@@ -275,20 +289,25 @@ export class CatPawParser implements IParser {
     const responses = new Map<string, ResponseUsage>();
     let partial = false;
     const sortedRows = messageRows
-      .map((row, index) => ({ row, index }))
-      .sort((left, right) => {
-        const leftAt = toTimestamp(left.row.create_time)?.getTime() ?? 0;
-        const rightAt = toTimestamp(right.row.create_time)?.getTime() ?? 0;
-        return (
-          leftAt - rightAt ||
-          Number(left.row.id ?? 0) - Number(right.row.id ?? 0) ||
-          left.index - right.index
-        );
-      });
+      .map((row, index) => {
+        const timestamp = toTimestamp(row.create_time);
+        return {
+          row,
+          index,
+          timestamp,
+          at: timestamp?.getTime() ?? 0,
+          rowId: Number(row.id ?? 0),
+        };
+      })
+      .sort(
+        (left, right) =>
+          left.at - right.at ||
+          left.rowId - right.rowId ||
+          left.index - right.index,
+      );
 
-    for (const { row, index } of sortedRows) {
+    for (const { row, index, timestamp } of sortedRows) {
       const conversationId = text(row.conversation_id);
-      const timestamp = toTimestamp(row.create_time);
       if (!conversationId || !timestamp) continue;
       const content = parseContent(row.content);
       if (!content) {

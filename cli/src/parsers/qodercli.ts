@@ -422,6 +422,36 @@ export class QoderCliParser implements IParser {
     return creditSnapshotsToEntries(allSnapshots);
   }
 
+  listSourceFiles(): string[] {
+    const files: string[] = [];
+    if (existsSync(this.projectsDir)) {
+      for (const filePath of findJsonlFiles(this.projectsDir)) {
+        if (!basename(filePath).startsWith("verified-")) {
+          files.push(filePath);
+        }
+      }
+    }
+    if (existsSync(this.runsDir)) {
+      try {
+        for (const dir of readdirSync(this.runsDir, { withFileTypes: true })) {
+          if (!dir.isDirectory()) continue;
+          const runPath = join(this.runsDir, dir.name);
+          const logPath = join(runPath, "qodercli.log");
+          if (existsSync(logPath)) {
+            files.push(logPath);
+            const manifestPath = join(runPath, "manifest.json");
+            if (existsSync(manifestPath)) {
+              files.push(manifestPath);
+            }
+          }
+        }
+      } catch {
+        // Ignore unreadable run directories.
+      }
+    }
+    return files;
+  }
+
   isInstalled(): boolean {
     // Prefer CLI-specific markers; plain ~/.qoder also exists for the IDE alone.
     return (

@@ -234,6 +234,10 @@ export class GsdParser implements IParser {
     };
   }
 
+  listSourceFiles(): string[] {
+    return findJsonlFiles(this.sessionsDir);
+  }
+
   isInstalled(): boolean {
     return existsSync(this.sessionsDir);
   }

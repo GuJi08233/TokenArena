@@ -100,6 +100,10 @@ function getProjectFromContext(
 class CopilotCliParser implements IParser {
   readonly tool = TOOL;
 
+  listSourceFiles(): string[] {
+    return findEventFiles(ROOT_DIR).map((file) => file.filePath);
+  }
+
   async parse(): Promise<ParseResult> {
     const eventFiles = findEventFiles(ROOT_DIR);
     if (eventFiles.length === 0) {

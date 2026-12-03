@@ -194,14 +194,13 @@ function buildToolSummary(input: {
     topModels: sortRankItems(modelTotals.values()).slice(0, 8),
     topProjects: sortRankItems(projectTotals.values()).slice(0, 8),
     sessions: input.sessions
-      .slice()
-      .sort(
-        (left, right) =>
-          new Date(right.lastMessageAt).getTime() -
-          new Date(left.lastMessageAt).getTime(),
-      )
-      .slice(0, 8)
       .map((session) => ({
+        session,
+        lastMessageMs: new Date(session.lastMessageAt).getTime(),
+      }))
+      .sort((left, right) => right.lastMessageMs - left.lastMessageMs)
+      .slice(0, 8)
+      .map(({ session }) => ({
         project: session.project || "unknown",
         primaryModel: session.primaryModel || "unknown",
         lastMessageAt: session.lastMessageAt,
@@ -215,17 +214,44 @@ function buildToolSummary(input: {
 export function buildLocalUsageDashboardData(
   input: BuildLocalUsageDashboardInput,
 ): LocalUsageDashboardData {
-  const toolNames = new Map(input.tools.map((tool) => [tool.id, tool.name]));
+  const toolNames = new Map<string, string>();
+  const toolOrder = new Map<string, number>();
+  for (const [index, tool] of input.tools.entries()) {
+    toolNames.set(tool.id, tool.name);
+    if (!toolOrder.has(tool.id)) {
+      toolOrder.set(tool.id, index);
+    }
+  }
+
+  const bucketsBySource = new Map<string, TokenBucket[]>();
+  const sessionsBySource = new Map<string, SessionMetadata[]>();
   const parsedSources = new Set<string>();
-  for (const bucket of input.buckets) parsedSources.add(bucket.source);
-  for (const session of input.sessions) parsedSources.add(session.source);
+
+  for (const bucket of input.buckets) {
+    parsedSources.add(bucket.source);
+    let list = bucketsBySource.get(bucket.source);
+    if (!list) {
+      list = [];
+      bucketsBySource.set(bucket.source, list);
+    }
+    list.push(bucket);
+  }
+  for (const session of input.sessions) {
+    parsedSources.add(session.source);
+    let list = sessionsBySource.get(session.source);
+    if (!list) {
+      list = [];
+      sessionsBySource.set(session.source, list);
+    }
+    list.push(session);
+  }
 
   const sources = Array.from(parsedSources);
 
   const tools = sources
     .sort((left, right) => {
-      const leftToolIndex = input.tools.findIndex((tool) => tool.id === left);
-      const rightToolIndex = input.tools.findIndex((tool) => tool.id === right);
+      const leftToolIndex = toolOrder.get(left) ?? -1;
+      const rightToolIndex = toolOrder.get(right) ?? -1;
       if (leftToolIndex !== -1 || rightToolIndex !== -1) {
         if (leftToolIndex === -1) return 1;
         if (rightToolIndex === -1) return -1;
@@ -237,8 +263,8 @@ export function buildLocalUsageDashboardData(
       buildToolSummary({
         source,
         name: toolNames.get(source) ?? source,
-        buckets: input.buckets.filter((bucket) => bucket.source === source),
-        sessions: input.sessions.filter((session) => session.source === source),
+        buckets: bucketsBySource.get(source) ?? [],
+        sessions: sessionsBySource.get(source) ?? [],
       }),
     );
 

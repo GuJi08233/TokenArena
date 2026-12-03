@@ -8,9 +8,12 @@ import type {
   SessionEvent,
   TokenUsageEntry,
 } from "../domain/types";
-import { readSqliteRows, type SqliteQueryRows } from "../infrastructure/sqlite";
+import {
+  type SqliteQueryRows,
+  withSqliteSession,
+} from "../infrastructure/sqlite";
 import { registerParser } from "./registry";
-import type { IParser, ToolDefinition } from "./types";
+import type { IParser, ParseCacheInputs, ToolDefinition } from "./types";
 
 const TOOL_ID = "hermes";
 const TOOL_NAME = "Hermes Agent";
@@ -85,12 +88,44 @@ function parseUnixTimestamp(value: unknown): Date | null {
 export class HermesParser implements IParser {
   readonly tool: ToolDefinition;
   private readonly dbPath: string;
-  private readonly queryRows: SqliteQueryRows;
+  private readonly customQueryRows?: SqliteQueryRows;
 
   constructor(options: HermesParserOptions = {}) {
     this.dbPath = options.dbPath || DEFAULT_DB_PATH;
-    this.queryRows = options.queryRows || readSqliteRows;
+    this.customQueryRows = options.queryRows;
     this.tool = createToolDefinition(this.dbPath);
+  }
+
+  private async loadRows(): Promise<{
+    sessionRows: HermesSessionRow[];
+    messageRows: HermesMessageRow[] | null;
+  }> {
+    const customQueryRows = this.customQueryRows;
+    if (customQueryRows) {
+      const sessionRows = await customQueryRows<HermesSessionRow>(
+        this.dbPath,
+        SESSIONS_QUERY,
+      );
+      try {
+        const messageRows = await customQueryRows<HermesMessageRow>(
+          this.dbPath,
+          MESSAGES_QUERY,
+        );
+        return { sessionRows, messageRows };
+      } catch {
+        return { sessionRows, messageRows: null };
+      }
+    }
+
+    return withSqliteSession(this.dbPath, (session) => {
+      const sessionRows = session.query<HermesSessionRow>(SESSIONS_QUERY);
+      try {
+        const messageRows = session.query<HermesMessageRow>(MESSAGES_QUERY);
+        return { sessionRows, messageRows };
+      } catch {
+        return { sessionRows, messageRows: null };
+      }
+    });
   }
 
   async parse(): Promise<ParseResult> {
@@ -98,10 +133,7 @@ export class HermesParser implements IParser {
       return { buckets: [], sessions: [] };
     }
 
-    const sessionRows = await this.queryRows<HermesSessionRow>(
-      this.dbPath,
-      SESSIONS_QUERY,
-    );
+    const { sessionRows, messageRows } = await this.loadRows();
 
     const entries: TokenUsageEntry[] = [];
     for (const row of sessionRows) {
@@ -142,13 +174,7 @@ export class HermesParser implements IParser {
       });
     }
 
-    let messageRows: HermesMessageRow[];
-    try {
-      messageRows = await this.queryRows<HermesMessageRow>(
-        this.dbPath,
-        MESSAGES_QUERY,
-      );
-    } catch {
+    if (!messageRows) {
       return {
         buckets: aggregateToBuckets(entries),
         sessions: [],
@@ -187,6 +213,10 @@ export class HermesParser implements IParser {
 
   isInstalled(): boolean {
     return existsSync(this.dbPath);
+  }
+
+  listCacheInputs(): ParseCacheInputs {
+    return { sqliteDbs: existsSync(this.dbPath) ? [this.dbPath] : [] };
   }
 }
 

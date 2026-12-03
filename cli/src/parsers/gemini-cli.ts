@@ -208,6 +208,10 @@ function selectUsageSnapshot(
 class GeminiCliParser implements IParser {
   readonly tool = TOOL;
 
+  listSourceFiles(): string[] {
+    return findSessionFiles(TOOL.dataDir);
+  }
+
   async parse(): Promise<ParseResult> {
     const sessionFiles = findSessionFiles(TOOL.dataDir);
     if (sessionFiles.length === 0) {

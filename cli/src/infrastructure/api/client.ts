@@ -1,5 +1,4 @@
-import http from "node:http";
-import https from "node:https";
+import type { IncomingMessage } from "node:http";
 import { URL } from "node:url";
 import type {
   ApiSettings,
@@ -9,6 +8,28 @@ import type {
   UploadTokenBucket,
 } from "../../domain/types";
 import { getInsecureApiUrlReason } from "./url-policy";
+
+type HttpTransport = typeof import("node:http") | typeof import("node:https");
+
+let httpTransportPromise: Promise<typeof import("node:http")> | null = null;
+let httpsTransportPromise: Promise<typeof import("node:https")> | null = null;
+
+/**
+ * Load `node:http` / `node:https` on demand so offline commands (`--version`,
+ * `--help`, `status`, `config`) do not pay the ~30 ms HTTP/TLS startup cost.
+ */
+function loadTransport(protocol: string): Promise<HttpTransport> {
+  if (protocol === "https:") {
+    if (!httpsTransportPromise) {
+      httpsTransportPromise = import("node:https").then((mod) => mod.default);
+    }
+    return httpsTransportPromise;
+  }
+  if (!httpTransportPromise) {
+    httpTransportPromise = import("node:http").then((mod) => mod.default);
+  }
+  return httpTransportPromise;
+}
 
 const MAX_RETRIES = 3;
 const INITIAL_DELAY = 1000;
@@ -54,7 +75,7 @@ export function sanitizeServerText(
  * instead of buffering whatever the server sends.
  */
 function collectBody(
-  res: http.IncomingMessage,
+  res: IncomingMessage,
   onDone: (data: string) => void,
   onTooLarge: () => void,
 ) {
@@ -181,20 +202,20 @@ export class ApiClient {
     throw lastError;
   }
 
-  private sendIngest(
+  private async sendIngest(
     device: DeviceMetadata,
     buckets: UploadTokenBucket[],
     sessions?: UploadSessionMetadata[],
     onProgress?: (sent: number, total: number) => void,
     options?: IngestOptions,
   ): Promise<{ ingested?: number; sessions?: number }> {
+    const url = this.endpoint("/api/usage/ingest");
+    const mod = await loadTransport(url.protocol);
     return new Promise((resolve, reject) => {
-      const url = this.endpoint("/api/usage/ingest");
       const body = Buffer.from(
         JSON.stringify(buildIngestPayload(device, buckets, sessions, options)),
       );
       const totalBytes = body.length;
-      const mod = url.protocol === "https:" ? https : http;
 
       const req = mod.request(
         url,
@@ -274,12 +295,46 @@ export class ApiClient {
   /**
    * Fetch user settings from server
    */
-  async fetchSettings(): Promise<ApiSettings | null> {
+  async fetchSettings(signal?: AbortSignal): Promise<ApiSettings | null> {
+    const url = this.endpoint("/api/usage/settings");
+    if (signal?.aborted) {
+      return null;
+    }
+    const mod = await loadTransport(url.protocol);
+    if (signal?.aborted) {
+      return null;
+    }
     return new Promise((resolve, reject) => {
-      const url = this.endpoint("/api/usage/settings");
-      const mod = url.protocol === "https:" ? https : http;
+      let settled = false;
+      let req: ReturnType<typeof mod.request> | null = null;
 
-      const req = mod.request(
+      const cleanup = () => {
+        if (signal) {
+          signal.removeEventListener("abort", onAbort);
+        }
+      };
+      const finishResolve = (value: ApiSettings | null) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(value);
+      };
+      const finishReject = (error: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(error);
+      };
+      const onAbort = () => {
+        req?.destroy();
+        finishResolve(null);
+      };
+
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      req = mod.request(
         url,
         {
           method: "GET",
@@ -293,7 +348,7 @@ export class ApiClient {
             res,
             (data) => {
               if (res.statusCode === 401) {
-                reject(new Error("UNAUTHORIZED"));
+                finishReject(new Error("UNAUTHORIZED"));
                 return;
               }
               if (
@@ -301,7 +356,7 @@ export class ApiClient {
                 res.statusCode < 200 ||
                 res.statusCode >= 300
               ) {
-                resolve(null);
+                finishResolve(null);
                 return;
               }
               try {
@@ -312,24 +367,24 @@ export class ApiClient {
                   !settings.projectHashSalt ||
                   !settings.timezone
                 ) {
-                  resolve(null);
+                  finishResolve(null);
                   return;
                 }
 
-                resolve(settings);
+                finishResolve(settings);
               } catch {
-                resolve(null);
+                finishResolve(null);
               }
             },
-            () => resolve(null),
+            () => finishResolve(null),
           );
         },
       );
 
-      req.on("error", () => resolve(null));
+      req.on("error", () => finishResolve(null));
       req.on("timeout", () => {
-        req.destroy();
-        resolve(null);
+        req?.destroy();
+        finishResolve(null);
       });
       req.end();
     });
@@ -339,11 +394,10 @@ export class ApiClient {
     deletedBuckets: number;
     deletedSessions: number;
   }> {
+    const url = this.endpoint("/api/usage/ingest");
+    url.searchParams.set("deviceId", deviceId);
+    const mod = await loadTransport(url.protocol);
     return new Promise((resolve, reject) => {
-      const url = this.endpoint("/api/usage/ingest");
-      url.searchParams.set("deviceId", deviceId);
-      const mod = url.protocol === "https:" ? https : http;
-
       const req = mod.request(
         url,
         {

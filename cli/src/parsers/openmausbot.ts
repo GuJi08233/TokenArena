@@ -14,7 +14,7 @@ import {
   type SqliteQueryRows,
 } from "../infrastructure/sqlite";
 import { registerParser } from "./registry";
-import type { IParser, ToolDefinition } from "./types";
+import type { IParser, ParseCacheInputs, ToolDefinition } from "./types";
 
 const TOOL_ID = "openmausbot";
 const TOOL_NAME = "OpenMausBot";
@@ -147,6 +147,33 @@ export class OpenMausBotParser implements IParser {
     return existsSync(this.dbPath);
   }
 
+  listCacheInputs(): ParseCacheInputs | null {
+    if (!existsSync(this.dbPath)) {
+      return { sqliteDbs: [], files: [] };
+    }
+    const files: string[] = [];
+    const botsPath = join(this.dataDir, "bots.json");
+    if (existsSync(botsPath)) {
+      files.push(botsPath);
+    }
+    const usageDir = join(this.dataDir, "usage");
+    if (existsSync(usageDir)) {
+      try {
+        for (const entry of readdirSync(usageDir, { withFileTypes: true })) {
+          if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+            files.push(join(usageDir, entry.name));
+          }
+        }
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== "ENOENT" && code !== "ENOTDIR") {
+          return null;
+        }
+      }
+    }
+    return { sqliteDbs: [this.dbPath], files };
+  }
+
   private get dbPath(): string {
     return join(this.dataDir, "messages.db");
   }
@@ -183,15 +210,20 @@ export class OpenMausBotParser implements IParser {
     const lastMessageAt = new Map<string, number>();
     const hasPrompt = new Set<string>();
     const seenTurns = new Set<string>();
-    const sortedRows = [...rows].sort((left, right) => {
-      const leftAt = toTimestamp(left.at)?.getTime() ?? 0;
-      const rightAt = toTimestamp(right.at)?.getTime() ?? 0;
-      return leftAt - rightAt || Number(left.id ?? 0) - Number(right.id ?? 0);
-    });
+    const sortedRows = rows
+      .map((row) => {
+        const timestamp = toTimestamp(row.at);
+        return {
+          row,
+          timestamp,
+          at: timestamp?.getTime() ?? 0,
+          id: Number(row.id ?? 0),
+        };
+      })
+      .sort((left, right) => left.at - right.at || left.id - right.id);
 
-    for (const row of sortedRows) {
+    for (const { row, timestamp } of sortedRows) {
       const threadId = text(row.thread_id);
-      const timestamp = toTimestamp(row.at);
       if (!threadId || !timestamp) continue;
       const role = text(row.role);
       const kind = text(row.kind);

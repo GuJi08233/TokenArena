@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { aggregateToBuckets } from "../domain/aggregator";
@@ -257,6 +257,31 @@ class RooCodeParser implements IParser {
 
   isInstalled(): boolean {
     return findExtensionDirs().length > 0;
+  }
+
+  listSourceFiles(): string[] {
+    const files: string[] = [];
+    for (const extDir of findExtensionDirs()) {
+      const tasksDir = join(extDir, "tasks");
+      const indexPath = join(tasksDir, "_index.json");
+      if (existsSync(indexPath)) files.push(indexPath);
+      try {
+        for (const entry of readdirSync(tasksDir, { withFileTypes: true })) {
+          if (!entry.isDirectory()) continue;
+          const historyItemPath = join(
+            tasksDir,
+            entry.name,
+            "history_item.json",
+          );
+          if (existsSync(historyItemPath)) files.push(historyItemPath);
+          const uiPath = join(tasksDir, entry.name, "ui_messages.json");
+          if (existsSync(uiPath)) files.push(uiPath);
+        }
+      } catch {
+        // Tasks directory may not exist yet.
+      }
+    }
+    return files;
   }
 }
 

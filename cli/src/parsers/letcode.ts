@@ -254,6 +254,10 @@ export class LetcodeParser implements IParser {
     };
   }
 
+  listSourceFiles(): string[] {
+    return this.sessionsDirs.flatMap(findJsonlFiles);
+  }
+
   isInstalled(): boolean {
     return this.sessionsDirs.some((dir) => existsSync(dir));
   }

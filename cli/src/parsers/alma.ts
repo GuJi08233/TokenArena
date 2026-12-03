@@ -10,11 +10,11 @@ import type {
 } from "../domain/types";
 import { trimTrailingSeparators } from "../infrastructure/fs/utils";
 import {
-  readSqliteRowsReadonly,
   type SqliteQueryRows,
+  withSqliteReadonlySession,
 } from "../infrastructure/sqlite";
 import { registerParser } from "./registry";
-import type { IParser, ToolDefinition } from "./types";
+import type { IParser, ParseCacheInputs, ToolDefinition } from "./types";
 
 const TOOL_ID = "alma";
 const TOOL_NAME = "Alma";
@@ -147,11 +147,11 @@ function isMissingTable(error: unknown): boolean {
 export class AlmaParser implements IParser {
   readonly tool: ToolDefinition;
   private readonly dbPath: string;
-  private readonly queryRows: SqliteQueryRows;
+  private readonly customQueryRows?: SqliteQueryRows;
 
   constructor(options: AlmaParserOptions = {}) {
     this.dbPath = options.dbPath ?? getAlmaDbPath();
-    this.queryRows = options.queryRows ?? readSqliteRowsReadonly;
+    this.customQueryRows = options.queryRows;
     this.tool = {
       id: TOOL_ID,
       name: TOOL_NAME,
@@ -161,6 +161,10 @@ export class AlmaParser implements IParser {
 
   isInstalled(): boolean {
     return existsSync(this.dbPath);
+  }
+
+  listCacheInputs(): ParseCacheInputs {
+    return { sqliteDbs: existsSync(this.dbPath) ? [this.dbPath] : [] };
   }
 
   // Alma is a live WAL database; main-file mtime cannot detect its changes.
@@ -173,25 +177,56 @@ export class AlmaParser implements IParser {
     let auxUsage: Row[];
     let workspaces: Row[];
     try {
-      threads = await this.readTable("chat_threads", `id AS ${REQUIRED_ID}`);
-      messages = await this.readTable(
-        "chat_messages",
-        `thread_id AS ${REQUIRED_THREAD_ID}, message AS ${REQUIRED_MESSAGE}`,
-      );
-      usage = await this.readTable(
-        "usage_records",
-        `thread_id AS ${REQUIRED_THREAD_ID}`,
-      );
-      auxUsage = await this.readTable(
-        "aux_usage_records",
-        `thread_id AS ${REQUIRED_THREAD_ID}`,
-        true,
-      );
-      workspaces = await this.readTable(
-        "workspaces",
-        `id AS ${REQUIRED_ID}, path AS ${REQUIRED_MESSAGE}`,
-        true,
-      );
+      const readAll = async (
+        runQuery: <TRow>(sql: string) => Promise<TRow[]> | TRow[],
+      ) => {
+        const readTable = async (
+          table:
+            | "chat_threads"
+            | "chat_messages"
+            | "usage_records"
+            | "aux_usage_records"
+            | "workspaces",
+          requiredProjection: string,
+          optional = false,
+        ): Promise<Row[]> => {
+          try {
+            return await runQuery<Row>(
+              `SELECT *, ${requiredProjection} FROM ${table}`,
+            );
+          } catch (error) {
+            if (optional && isMissingTable(error)) return [];
+            throw error;
+          }
+        };
+        return {
+          threads: await readTable("chat_threads", `id AS ${REQUIRED_ID}`),
+          messages: await readTable(
+            "chat_messages",
+            `thread_id AS ${REQUIRED_THREAD_ID}, message AS ${REQUIRED_MESSAGE}`,
+          ),
+          usage: await readTable(
+            "usage_records",
+            `thread_id AS ${REQUIRED_THREAD_ID}`,
+          ),
+          auxUsage: await readTable(
+            "aux_usage_records",
+            `thread_id AS ${REQUIRED_THREAD_ID}`,
+            true,
+          ),
+          workspaces: await readTable(
+            "workspaces",
+            `id AS ${REQUIRED_ID}, path AS ${REQUIRED_MESSAGE}`,
+            true,
+          ),
+        };
+      };
+      const customQueryRows = this.customQueryRows;
+      ({ threads, messages, usage, auxUsage, workspaces } = customQueryRows
+        ? await readAll((sql) => customQueryRows(this.dbPath, sql))
+        : await withSqliteReadonlySession(this.dbPath, (session) =>
+            readAll((sql) => session.query(sql)),
+          ));
     } catch (error) {
       process.stderr.write(
         `warn: alma sqlite parse failed (${(error as Error).message})\n`,
@@ -366,27 +401,6 @@ export class AlmaParser implements IParser {
       sessions: extractSessions(events, entries),
       ...(partial ? { partial: true } : {}),
     };
-  }
-
-  private async readTable(
-    table:
-      | "chat_threads"
-      | "chat_messages"
-      | "usage_records"
-      | "aux_usage_records"
-      | "workspaces",
-    requiredProjection: string,
-    optional = false,
-  ): Promise<Row[]> {
-    try {
-      return await this.queryRows<Row>(
-        this.dbPath,
-        `SELECT *, ${requiredProjection} FROM ${table}`,
-      );
-    } catch (error) {
-      if (optional && isMissingTable(error)) return [];
-      throw error;
-    }
   }
 }
 

@@ -14,7 +14,7 @@ import { aggregateToBuckets } from "../domain/aggregator";
 import type { ParseResult, TokenUsageEntry } from "../domain/types";
 import { getSqliteCliCandidates } from "../infrastructure/sqlite";
 import { registerParser } from "./registry";
-import type { IParser, ToolDefinition } from "./types";
+import type { IParser, ParseCacheInputs, ToolDefinition } from "./types";
 
 const KIROAGENT_RELATIVE = join("User", "globalStorage", "kiro.kiroagent");
 
@@ -166,8 +166,12 @@ function readJsonl(jsonlPath: string): DbRow[] {
 interface ModelWindow {
   startMs: number;
   endMs: number;
+  /** Running maximum of `endMs` over indices `0..i` for pruned interval lookup. */
+  prefixMaxEndMs: number;
   model: string;
 }
+
+const MODEL_WINDOW_TOLERANCE_MS = 10 * 60 * 1000;
 
 function buildModelTimeline(base: string): ModelWindow[] {
   const timeline: ModelWindow[] = [];
@@ -195,13 +199,25 @@ function buildModelTimeline(base: string): ModelWindow[] {
         const startMs = Number(meta.startTime);
         const endMs = Number(meta.endTime || meta.startTime);
         if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) continue;
-        timeline.push({ startMs, endMs, model: String(meta.modelId) });
+        timeline.push({
+          startMs,
+          endMs,
+          prefixMaxEndMs: endMs,
+          model: String(meta.modelId),
+        });
       } catch {
         // skip unreadable / malformed chat files
       }
     }
   }
   timeline.sort((a, b) => a.startMs - b.startMs);
+  let runningMaxEnd = -Infinity;
+  for (const window of timeline) {
+    if (window.endMs > runningMaxEnd) {
+      runningMaxEnd = window.endMs;
+    }
+    window.prefixMaxEndMs = runningMaxEnd;
+  }
   return timeline;
 }
 
@@ -210,17 +226,56 @@ function resolveModel(timeline: ModelWindow[], ts: Date): string | null {
   const t = ts.getTime();
   if (!Number.isFinite(t)) return null;
 
-  let best: string | null = null;
-  let bestDist = Infinity;
-  for (const e of timeline) {
-    if (t >= e.startMs && t <= e.endMs) return e.model;
-    const d = Math.min(Math.abs(t - e.startMs), Math.abs(t - e.endMs));
-    if (d < bestDist) {
-      bestDist = d;
-      best = e.model;
+  // Binary search for the first window with startMs > t.
+  let lo = 0;
+  let hi = timeline.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (timeline[mid].startMs <= t) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
     }
   }
-  return bestDist < 10 * 60 * 1000 ? best : null;
+
+  let best: string | null = null;
+  let bestDist = MODEL_WINDOW_TOLERANCE_MS;
+  let enclosingModel: string | null = null;
+
+  // Scan left while prefixMaxEndMs can still enclose t or lie within tolerance.
+  for (let i = lo - 1; i >= 0; i--) {
+    const e = timeline[i];
+    if (e.prefixMaxEndMs < t - bestDist) break;
+    if (t >= e.startMs && t <= e.endMs) {
+      // Keep the earliest enclosing window to match linear-scan precedence.
+      enclosingModel = e.model;
+      bestDist = 0;
+    } else if (enclosingModel === null) {
+      const d = Math.min(Math.abs(t - e.startMs), Math.abs(t - e.endMs));
+      if (d <= bestDist) {
+        // Break ties in favor of earlier index to match linear-scan order.
+        if (d < bestDist || best === null) {
+          bestDist = d;
+          best = e.model;
+        }
+      }
+    }
+  }
+
+  if (enclosingModel !== null) {
+    return enclosingModel;
+  }
+
+  // Check windows starting after t that are within bestDist.
+  for (let i = lo; i < timeline.length; i++) {
+    const e = timeline[i];
+    const d = e.startMs - t;
+    if (d >= bestDist) break;
+    bestDist = d;
+    best = e.model;
+  }
+
+  return bestDist < MODEL_WINDOW_TOLERANCE_MS ? best : null;
 }
 
 function normalizeModelName(raw: string | null | undefined): string | null {
@@ -313,6 +368,44 @@ class KiroParser implements IParser {
 
   isInstalled(): boolean {
     return getKiroBasePath() !== null;
+  }
+
+  listCacheInputs(): ParseCacheInputs {
+    const base = getKiroBasePath();
+    if (!base) return { sqliteDbs: [], files: [] };
+
+    const dbPath = join(base, "dev_data", "devdata.sqlite");
+    const jsonlPath = join(base, "dev_data", "tokens_generated.jsonl");
+    const sqliteDbs: string[] = [];
+    const files: string[] = [];
+
+    if (existsSync(dbPath)) {
+      sqliteDbs.push(dbPath);
+    } else if (existsSync(jsonlPath)) {
+      files.push(jsonlPath);
+    } else {
+      return { sqliteDbs: [], files: [] };
+    }
+
+    try {
+      for (const entry of readdirSync(base, { withFileTypes: true })) {
+        if (!entry.isDirectory() || entry.name === "dev_data") continue;
+        const dirPath = join(base, entry.name);
+        try {
+          for (const file of readdirSync(dirPath)) {
+            if (file.endsWith(".chat")) {
+              files.push(join(dirPath, file));
+            }
+          }
+        } catch {
+          // Ignore unreadable chat directories.
+        }
+      }
+    } catch {
+      // Ignore unreadable base directory.
+    }
+
+    return { sqliteDbs, files };
   }
 }
 

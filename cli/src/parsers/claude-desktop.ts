@@ -29,10 +29,12 @@ function uniqueRoots(roots: string[], platform: NodeJS.Platform): string[] {
   const result: string[] = [];
   for (const root of roots) {
     let key = root;
-    try {
-      key = realpathSync(root);
-    } catch {
-      // Missing candidates still need to be represented for isInstalled().
+    if (existsSync(root)) {
+      try {
+        key = realpathSync(root);
+      } catch {
+        // Missing candidates still need to be represented for isInstalled().
+      }
     }
     if (platform === "win32") key = key.toLowerCase();
     if (seen.has(key)) continue;
@@ -52,14 +54,12 @@ function childDirectories(directory: string): string[] {
   }
 }
 
-/** Desktop userData roots for classic and MSIX installs on all platforms. */
-export function getDesktopRoots(
-  env: NodeJS.ProcessEnv = process.env,
-  home = homedir(),
-  platform: NodeJS.Platform = process.platform,
+function getClassicDesktopRoots(
+  env: NodeJS.ProcessEnv,
+  home: string,
+  platform: NodeJS.Platform,
 ): string[] {
   const roots: string[] = [];
-
   if (platform === "darwin") {
     const appSupport = join(home, "Library", "Application Support");
     for (const appDir of DESKTOP_APP_DIRS) {
@@ -74,7 +74,6 @@ export function getDesktopRoots(
     const appData = env.APPDATA?.trim() || join(home, "AppData", "Roaming");
     const localAppData =
       env.LOCALAPPDATA?.trim() || join(home, "AppData", "Local");
-
     for (const appDir of DESKTOP_APP_DIRS) {
       roots.push(join(appData, appDir));
     }
@@ -82,22 +81,40 @@ export function getDesktopRoots(
       roots.push(join(localAppData, appDir));
     }
     roots.push(join(localAppData, "Claude-Data"));
-
-    const packagesDir = join(localAppData, "Packages");
-    for (const packageDir of childDirectories(packagesDir)) {
-      const packageName = packageDir.split(/[\\/]/).pop() ?? "";
-      if (!MSIX_PACKAGE_PREFIX.test(packageName)) continue;
-
-      for (const cacheDir of ["Roaming", "Local"]) {
-        for (const appDir of DESKTOP_APP_DIRS) {
-          roots.push(join(packageDir, "LocalCache", cacheDir, appDir));
-        }
-      }
-      // Newer MSIX builds can move userData out of the package cache.
-      roots.push(join(localAppData, "Claude-Data", packageName.toLowerCase()));
-    }
   }
+  return roots;
+}
 
+function getMsixDesktopRoots(env: NodeJS.ProcessEnv, home: string): string[] {
+  const roots: string[] = [];
+  const localAppData =
+    env.LOCALAPPDATA?.trim() || join(home, "AppData", "Local");
+  const packagesDir = join(localAppData, "Packages");
+  for (const packageDir of childDirectories(packagesDir)) {
+    const packageName = packageDir.split(/[\\/]/).pop() ?? "";
+    if (!MSIX_PACKAGE_PREFIX.test(packageName)) continue;
+
+    for (const cacheDir of ["Roaming", "Local"]) {
+      for (const appDir of DESKTOP_APP_DIRS) {
+        roots.push(join(packageDir, "LocalCache", cacheDir, appDir));
+      }
+    }
+    // Newer MSIX builds can move userData out of the package cache.
+    roots.push(join(localAppData, "Claude-Data", packageName.toLowerCase()));
+  }
+  return roots;
+}
+
+/** Desktop userData roots for classic and MSIX installs on all platforms. */
+export function getDesktopRoots(
+  env: NodeJS.ProcessEnv = process.env,
+  home = homedir(),
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  const roots = getClassicDesktopRoots(env, home, platform);
+  if (platform === "win32") {
+    roots.push(...getMsixDesktopRoots(env, home));
+  }
   return uniqueRoots(roots, platform);
 }
 
@@ -130,11 +147,27 @@ export function getCoworkClaudeRoots(
   return roots;
 }
 
+function getDefaultDesktopDataDir(
+  env: NodeJS.ProcessEnv,
+  home: string,
+  platform: NodeJS.Platform,
+): string {
+  if (platform === "darwin") {
+    return join(home, "Library", "Application Support", DESKTOP_APP_DIRS[0]);
+  }
+  if (platform === "win32") {
+    const appData = env.APPDATA?.trim() || join(home, "AppData", "Roaming");
+    return join(appData, DESKTOP_APP_DIRS[0]);
+  }
+  const configHome = env.XDG_CONFIG_HOME?.trim() || join(home, ".config");
+  return join(configHome, DESKTOP_APP_DIRS[0]);
+}
+
 export class ClaudeDesktopParser
   extends ClaudeSessionParser
   implements IParser
 {
-  private readonly resolveDesktopRoots: () => string[];
+  private readonly checkInstalled: () => boolean;
 
   constructor(options: ClaudeDesktopParserOptions = {}) {
     const env = options.env ?? process.env;
@@ -142,14 +175,14 @@ export class ClaudeDesktopParser
     const resolveHome = () => options.homeDir ?? homedir();
     const resolveDesktopRoots = () =>
       options.desktopRoots ?? getDesktopRoots(env, resolveHome(), platform);
-    const initialDesktopRoots = resolveDesktopRoots();
 
     super(
       {
         id: TOOL_ID,
         name: TOOL_NAME,
         dataDir:
-          initialDesktopRoots[0] ?? join(resolveHome(), ".config", TOOL_NAME),
+          options.desktopRoots?.[0] ??
+          getDefaultDesktopDataDir(env, resolveHome(), platform),
       },
       {
         entrypointMode: "desktop-only",
@@ -165,11 +198,27 @@ export class ClaudeDesktopParser
         ],
       },
     );
-    this.resolveDesktopRoots = resolveDesktopRoots;
+    this.checkInstalled = () => {
+      if (options.desktopRoots) {
+        return options.desktopRoots.some((root) => existsSync(root));
+      }
+      const home = resolveHome();
+      if (
+        getClassicDesktopRoots(env, home, platform).some((root) =>
+          existsSync(root),
+        )
+      ) {
+        return true;
+      }
+      if (platform === "win32") {
+        return getMsixDesktopRoots(env, home).some((root) => existsSync(root));
+      }
+      return false;
+    };
   }
 
   isInstalled(): boolean {
-    return this.resolveDesktopRoots().some((root) => existsSync(root));
+    return this.checkInstalled();
   }
 }
 

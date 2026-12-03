@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, sep } from "node:path";
 import { aggregateToBuckets } from "../../domain/aggregator";
@@ -17,7 +17,8 @@ import {
   readFileSafe,
   trimTrailingSeparators,
 } from "../../infrastructure/fs/utils";
-import type { IParser, ToolDefinition } from "../types";
+import { computeFileFingerprint } from "../../services/parse-cache";
+import type { FileParseCache, IParser, ToolDefinition } from "../types";
 
 export const CLAUDE_DESKTOP_ENTRYPOINTS: ReadonlySet<string> = new Set([
   "claude-desktop",
@@ -96,10 +97,12 @@ export function getClaudeRoots(
   const unique: string[] = [];
   for (const root of roots) {
     let key = root;
-    try {
-      key = realpathSync(root);
-    } catch {
-      // dir may not exist yet
+    if (existsSync(root)) {
+      try {
+        key = realpathSync(root);
+      } catch {
+        // dir may not exist yet
+      }
     }
     if (seen.has(key)) continue;
     seen.add(key);
@@ -259,6 +262,249 @@ function discoverSourceFiles(
   return files;
 }
 
+interface CachedClaudeEvent {
+  eventKey: string;
+  sessionId: string;
+  project: string;
+  timestampMs: number;
+  role: "user" | "assistant";
+}
+
+interface CachedClaudeSnapshot {
+  messageKey: string;
+  requestId: string;
+  eventKey: string;
+  completed: boolean;
+  sessionId: string;
+  model: string;
+  project: string;
+  timestampMs: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  cacheCreationTokens: number;
+}
+
+interface CachedClaudeFileData {
+  hasMatchingProjectRecord: boolean;
+  events: CachedClaudeEvent[];
+  snapshots: CachedClaudeSnapshot[];
+}
+
+function scanClaudeFile(
+  file: SourceFile,
+  toolId: string,
+): CachedClaudeFileData | null {
+  const content = readFileSafe(file.filePath);
+  if (!content) return null;
+
+  // In desktop-only mode, files without any desktop entrypoint marker cannot
+  // yield any accepted records. Skip splitting/parsing the entire file.
+  if (
+    file.entrypointMode === "desktop-only" &&
+    !content.includes("claude-desktop") &&
+    !content.includes("\\u00")
+  ) {
+    return {
+      hasMatchingProjectRecord: false,
+      events: [],
+      snapshots: [],
+    };
+  }
+
+  const sessionId = file.sessionId;
+  let hasMatchingProjectRecord = false;
+  const fileEvents = new Map<string, CachedClaudeEvent>();
+  const fileSnapshots = new Map<
+    string,
+    { snapshot: UsageSnapshot; eventKey: string }
+  >();
+  let localOrder = 0;
+
+  let start = 0;
+  let lineIndex = 0;
+  const contentLength = content.length;
+
+  while (start <= contentLength) {
+    const newlineIndex = content.indexOf("\n", start);
+    const end = newlineIndex === -1 ? contentLength : newlineIndex;
+    const line = content.slice(start, end);
+    const currentLineIndex = lineIndex++;
+    start = newlineIndex === -1 ? contentLength + 1 : newlineIndex + 1;
+
+    if (!line.trim()) continue;
+
+    // Fast-path pre-filter before full JSON.parse to skip non-matching lines
+    // (e.g. huge progress/system/tool-output lines in non-desktop files).
+    if (
+      file.entrypointMode === "desktop-only" &&
+      !line.includes("claude-desktop") &&
+      !line.includes("\\u00")
+    ) {
+      continue;
+    }
+    if (
+      file.projectSessionPolicy === "file" &&
+      !line.includes('"assistant"') &&
+      !line.includes('"user"') &&
+      !line.includes('"tool_use"') &&
+      !line.includes('"tool_result"') &&
+      !line.includes("\\u00")
+    ) {
+      continue;
+    }
+
+    try {
+      const record = asRecord(JSON.parse(line));
+      if (!record || !acceptsRecord(record, file.entrypointMode)) {
+        continue;
+      }
+      if (
+        file.includeUsage &&
+        !file.isSubagent &&
+        file.projectSessionPolicy === "matching-record"
+      ) {
+        hasMatchingProjectRecord = true;
+      }
+      if (
+        typeof record.timestamp !== "string" &&
+        typeof record.timestamp !== "number"
+      ) {
+        continue;
+      }
+      const timestamp = new Date(record.timestamp);
+      const timestampMs = timestamp.getTime();
+      if (Number.isNaN(timestampMs)) continue;
+
+      const message = asRecord(record.message);
+      const messageId = getIdentifier(message?.id);
+      const requestId =
+        getIdentifier(record.requestId) ??
+        getIdentifier(record.request_id) ??
+        "";
+      const uuid = getIdentifier(record.uuid);
+      // 无 ID 的旧记录用文件相对位置和内容识别副本，保留同文件内独立的相同行。
+      const anonymousId =
+        uuid || messageId
+          ? ""
+          : createHash("sha256")
+              .update(
+                JSON.stringify([file.fileIdentity, currentLineIndex, line]),
+              )
+              .digest("hex");
+      const eventKey = uuid
+        ? JSON.stringify(["uuid", uuid])
+        : messageId
+          ? JSON.stringify([
+              "message",
+              messageId,
+              requestId,
+              record.type,
+              record.timestamp,
+            ])
+          : JSON.stringify(["anonymous", anonymousId]);
+
+      if (
+        !fileEvents.has(eventKey) &&
+        (record.type === "user" ||
+          record.type === "assistant" ||
+          record.type === "tool_use" ||
+          record.type === "tool_result")
+      ) {
+        fileEvents.set(eventKey, {
+          eventKey,
+          sessionId,
+          project: file.project,
+          timestampMs,
+          role: isHumanPromptRecord(record) ? "user" : "assistant",
+        });
+      }
+
+      if (!file.includeUsage || record.type !== "assistant" || !message) {
+        continue;
+      }
+      const usage = asRecord(message.usage);
+      if (!usage) continue;
+      const cacheCreation = asRecord(usage.cache_creation);
+      // TTL 明细是合计的拆分，仅在缺失合计时回退，不能重复相加。
+      const cacheCreationTokens = tokenCount(
+        usage.cache_creation_input_tokens ??
+          tokenCount(cacheCreation?.ephemeral_5m_input_tokens) +
+            tokenCount(cacheCreation?.ephemeral_1h_input_tokens),
+      );
+      const event = fileEvents.get(eventKey);
+      const entry: TokenUsageEntry = {
+        sessionId: event?.sessionId ?? sessionId,
+        source: toolId,
+        model: getIdentifier(message.model) ?? "unknown",
+        project: event?.project ?? file.project,
+        timestamp,
+        inputTokens: tokenCount(usage.input_tokens),
+        outputTokens: tokenCount(usage.output_tokens),
+        reasoningTokens: 0,
+        cachedTokens: tokenCount(usage.cache_read_input_tokens),
+        cacheCreationTokens,
+      };
+      if (
+        hasInvalidTokenCounts(entry) ||
+        entry.inputTokens +
+          entry.outputTokens +
+          entry.cachedTokens +
+          cacheCreationTokens ===
+          0
+      ) {
+        continue;
+      }
+
+      const messageKey = messageId
+        ? JSON.stringify(["message", messageId])
+        : uuid
+          ? JSON.stringify(["uuid", uuid])
+          : JSON.stringify(["anonymous", anonymousId]);
+      const pairKey = `${messageKey}\u0000${requestId}`;
+      const existingPair = fileSnapshots.get(pairKey);
+      const nextSnapshot = selectSnapshot(existingPair?.snapshot, {
+        entry,
+        completed: getIdentifier(message.stop_reason) !== null,
+        order: localOrder++,
+      });
+      fileSnapshots.set(pairKey, {
+        snapshot: nextSnapshot,
+        eventKey: existingPair?.eventKey ?? eventKey,
+      });
+    } catch {
+      // 单行损坏不阻断其余会话记录。
+    }
+  }
+
+  const snapshots: CachedClaudeSnapshot[] = [];
+  for (const [pairKey, { snapshot, eventKey }] of fileSnapshots) {
+    const sepIndex = pairKey.indexOf("\u0000");
+    const messageKey = pairKey.slice(0, sepIndex);
+    const requestId = pairKey.slice(sepIndex + 1);
+    snapshots.push({
+      messageKey,
+      requestId,
+      eventKey,
+      completed: snapshot.completed,
+      sessionId: snapshot.entry.sessionId ?? sessionId,
+      model: snapshot.entry.model,
+      project: snapshot.entry.project,
+      timestampMs: snapshot.entry.timestamp.getTime(),
+      inputTokens: snapshot.entry.inputTokens,
+      outputTokens: snapshot.entry.outputTokens,
+      cachedTokens: snapshot.entry.cachedTokens,
+      cacheCreationTokens: snapshot.entry.cacheCreationTokens ?? 0,
+    });
+  }
+
+  return {
+    hasMatchingProjectRecord,
+    events: Array.from(fileEvents.values()),
+    snapshots,
+  };
+}
+
 /** Shared Claude JSONL parser; wrappers choose roots and row ownership. */
 export class ClaudeSessionParser implements IParser {
   constructor(
@@ -271,155 +517,104 @@ export class ClaudeSessionParser implements IParser {
   }
 
   async parse(): Promise<ParseResult> {
+    return this.runParse();
+  }
+
+  async parseWithFileCache(fileCache: FileParseCache): Promise<ParseResult> {
+    return this.runParse(fileCache);
+  }
+
+  private async runParse(fileCache?: FileParseCache): Promise<ParseResult> {
     const files = discoverSourceFiles(this.options);
     const snapshots = new Map<string, Map<string, UsageSnapshot>>();
     const sessionEvents = new Map<string, SessionEvent>();
     const projectSessionIds = new Set<string>();
+    const activeCacheKeys = fileCache ? new Set<string>() : null;
     let snapshotOrder = 0;
 
-    const scanFile = (file: SourceFile) => {
-      const content = readFileSafe(file.filePath);
-      if (!content) return;
-      const sessionId = file.sessionId;
+    const loadFileData = (file: SourceFile): CachedClaudeFileData | null => {
+      if (!fileCache) {
+        return scanClaudeFile(file, this.tool.id);
+      }
+      const cacheKey = `${file.filePath}\u0000${file.entrypointMode}\u0000${file.projectSessionPolicy}\u0000${file.includeUsage ? "1" : "0"}\u0000${file.sessionId}\u0000${file.fileIdentity}`;
+      activeCacheKeys?.add(cacheKey);
+      const fingerprint = computeFileFingerprint(file.filePath);
+      const cached = fileCache.get<CachedClaudeFileData>(cacheKey, fingerprint);
+      if (cached) {
+        return cached;
+      }
+      const parsed = scanClaudeFile(file, this.tool.id);
+      if (parsed) {
+        fileCache.set(cacheKey, fingerprint, parsed);
+      }
+      return parsed;
+    };
+
+    const mergeFile = (file: SourceFile) => {
+      const data = loadFileData(file);
+      if (!data) return;
+
       if (
         file.includeUsage &&
         !file.isSubagent &&
-        file.projectSessionPolicy === "file"
+        (file.projectSessionPolicy === "file" || data.hasMatchingProjectRecord)
       ) {
-        projectSessionIds.add(sessionId);
+        projectSessionIds.add(file.sessionId);
       }
 
-      for (const [lineIndex, line] of content.split("\n").entries()) {
-        if (!line.trim()) continue;
-        try {
-          const record = asRecord(JSON.parse(line));
-          if (!record || !acceptsRecord(record, file.entrypointMode)) {
-            continue;
-          }
-          if (
-            file.includeUsage &&
-            !file.isSubagent &&
-            file.projectSessionPolicy === "matching-record"
-          ) {
-            projectSessionIds.add(sessionId);
-          }
-          if (
-            typeof record.timestamp !== "string" &&
-            typeof record.timestamp !== "number"
-          ) {
-            continue;
-          }
-          const timestamp = new Date(record.timestamp);
-          if (Number.isNaN(timestamp.getTime())) continue;
-
-          const message = asRecord(record.message);
-          const messageId = getIdentifier(message?.id);
-          const requestId =
-            getIdentifier(record.requestId) ??
-            getIdentifier(record.request_id) ??
-            "";
-          const uuid = getIdentifier(record.uuid);
-          // 无 ID 的旧记录用文件相对位置和内容识别副本，保留同文件内独立的相同行。
-          const anonymousId =
-            uuid || messageId
-              ? ""
-              : createHash("sha256")
-                  .update(JSON.stringify([file.fileIdentity, lineIndex, line]))
-                  .digest("hex");
-          const eventKey = uuid
-            ? JSON.stringify(["uuid", uuid])
-            : messageId
-              ? JSON.stringify([
-                  "message",
-                  messageId,
-                  requestId,
-                  record.type,
-                  record.timestamp,
-                ])
-              : JSON.stringify(["anonymous", anonymousId]);
-
-          if (
-            !sessionEvents.has(eventKey) &&
-            (record.type === "user" ||
-              record.type === "assistant" ||
-              record.type === "tool_use" ||
-              record.type === "tool_result")
-          ) {
-            sessionEvents.set(eventKey, {
-              sessionId,
-              source: this.tool.id,
-              project: file.project,
-              timestamp,
-              role: isHumanPromptRecord(record) ? "user" : "assistant",
-            });
-          }
-
-          if (!file.includeUsage || record.type !== "assistant" || !message)
-            continue;
-          const usage = asRecord(message.usage);
-          if (!usage) continue;
-          const cacheCreation = asRecord(usage.cache_creation);
-          // TTL 明细是合计的拆分，仅在缺失合计时回退，不能重复相加。
-          const cacheCreationTokens = tokenCount(
-            usage.cache_creation_input_tokens ??
-              tokenCount(cacheCreation?.ephemeral_5m_input_tokens) +
-                tokenCount(cacheCreation?.ephemeral_1h_input_tokens),
-          );
-          const event = sessionEvents.get(eventKey);
-          const entry: TokenUsageEntry = {
-            sessionId: event?.sessionId ?? sessionId,
+      for (const event of data.events) {
+        if (!sessionEvents.has(event.eventKey)) {
+          sessionEvents.set(event.eventKey, {
+            sessionId: event.sessionId,
             source: this.tool.id,
-            model: getIdentifier(message.model) ?? "unknown",
-            project: event?.project ?? file.project,
-            timestamp,
-            inputTokens: tokenCount(usage.input_tokens),
-            outputTokens: tokenCount(usage.output_tokens),
-            reasoningTokens: 0,
-            cachedTokens: tokenCount(usage.cache_read_input_tokens),
-            cacheCreationTokens,
-          };
-          if (
-            hasInvalidTokenCounts(entry) ||
-            entry.inputTokens +
-              entry.outputTokens +
-              entry.cachedTokens +
-              cacheCreationTokens ===
-              0
-          ) {
-            continue;
-          }
-
-          const messageKey = messageId
-            ? JSON.stringify(["message", messageId])
-            : uuid
-              ? JSON.stringify(["uuid", uuid])
-              : JSON.stringify(["anonymous", anonymousId]);
-          let requests = snapshots.get(messageKey);
-          if (!requests) {
-            requests = new Map();
-            snapshots.set(messageKey, requests);
-          }
-          requests.set(
-            requestId,
-            selectSnapshot(requests.get(requestId), {
-              entry,
-              completed: getIdentifier(message.stop_reason) !== null,
-              order: snapshotOrder++,
-            }),
-          );
-        } catch {
-          // 单行损坏不阻断其余会话记录。
+            project: event.project,
+            timestamp: new Date(event.timestampMs),
+            role: event.role,
+          });
         }
+      }
+
+      for (const item of data.snapshots) {
+        const event = sessionEvents.get(item.eventKey);
+        const entry: TokenUsageEntry = {
+          sessionId: event?.sessionId ?? item.sessionId,
+          source: this.tool.id,
+          model: item.model,
+          project: event?.project ?? item.project,
+          timestamp: new Date(item.timestampMs),
+          inputTokens: item.inputTokens,
+          outputTokens: item.outputTokens,
+          reasoningTokens: 0,
+          cachedTokens: item.cachedTokens,
+          cacheCreationTokens: item.cacheCreationTokens,
+        };
+        let requests = snapshots.get(item.messageKey);
+        if (!requests) {
+          requests = new Map();
+          snapshots.set(item.messageKey, requests);
+        }
+        requests.set(
+          item.requestId,
+          selectSnapshot(requests.get(item.requestId), {
+            entry,
+            completed: item.completed,
+            order: snapshotOrder++,
+          }),
+        );
       }
     };
 
     for (const file of files) {
-      if (file.includeUsage) scanFile(file);
+      if (file.includeUsage) mergeFile(file);
     }
     for (const file of files) {
       if (!file.includeUsage && !projectSessionIds.has(file.sessionId)) {
-        scanFile(file);
+        mergeFile(file);
       }
+    }
+
+    if (fileCache && activeCacheKeys) {
+      fileCache.prune(activeCacheKeys);
     }
 
     const entries: TokenUsageEntry[] = [];
