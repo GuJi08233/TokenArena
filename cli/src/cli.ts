@@ -14,7 +14,9 @@ import { isInteractiveTerminal } from "./infrastructure/ui/prompts";
 const CLI_VERSION = getCliVersion();
 
 async function loadParsers(): Promise<void> {
-  const { ensureParsersRegistered } = await import("./parsers/register-all.js");
+  const { ensureParsersRegistered } = await import(
+    "./services/register-parsers.js"
+  );
   ensureParsersRegistered();
 }
 
