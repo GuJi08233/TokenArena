@@ -10,8 +10,10 @@ import {
   fetchPricingCatalogSnapshot,
   getPricingCatalog,
   hydratePricingCatalogSnapshot,
+  mergePricingCatalogSnapshots,
   normalizeModelLookupKey,
   normalizePricingCost,
+  PRICING_CATALOG_REVALIDATE_SECONDS,
   PRIMARY_PRICING_CATALOG_URL,
   PRIMARY_PRICING_MANIFEST_URL,
   stripDateSnapshotSuffix,
@@ -425,6 +427,113 @@ describe("pricing catalog provider filter", () => {
   });
 });
 
+describe("mergePricingCatalogSnapshots", () => {
+  it("keeps primary priced entries untouched while backfilling missing providers, missing models, and unpriced primary entries from fallback", () => {
+    const merged = mergePricingCatalogSnapshots(
+      [
+        [
+          "minimax",
+          "MiniMax (minimax.io)",
+          [
+            [
+              "minimax-m3",
+              "MiniMax-M3",
+              null,
+              { input: 0.3, output: 1.2, cache_read: 0.06 },
+            ],
+            ["minimax-m3.5", "MiniMax-M3.5", null, null],
+            ["minimax-unpriced", "MiniMax-Unpriced", null, null],
+          ],
+        ],
+        [
+          "anthropic",
+          null,
+          [["claude-opus-4-6", "claude-opus-4-6", null, { input: 5 }]],
+        ],
+      ],
+      [
+        [
+          "minimax",
+          "MiniMax",
+          [
+            // Must NOT overwrite primary's priced MiniMax-M3.
+            [
+              "minimax-m3",
+              "MiniMax-M3",
+              "Different Name",
+              { input: 9.9, output: 9.9 },
+            ],
+            // Must backfill primary's unpriced MiniMax-M3.5.
+            [
+              "minimax-m3.5",
+              "MiniMax-M3.5",
+              "MiniMax M3.5",
+              { input: 0.5, output: 2 },
+            ],
+            // Both unpriced -> keep primary's entry.
+            ["minimax-unpriced", "MiniMax-Unpriced", "Fallback Name", null],
+            // Newly released model only present in models.dev.
+            [
+              "minimax-m4",
+              "MiniMax-M4",
+              null,
+              { input: 0.8, output: 3.1, cache_read: 0.05 },
+            ],
+          ],
+        ],
+        [
+          "anthropic",
+          "Anthropic",
+          [["claude-opus-4-6", "claude-opus-4-6", null, { input: 99 }]],
+        ],
+        [
+          "openai",
+          "OpenAI",
+          [["gpt-5.4", "gpt-5.4", null, { input: 2.5, output: 15 }]],
+        ],
+      ],
+    );
+
+    expect(merged).toEqual([
+      [
+        "minimax",
+        "MiniMax (minimax.io)",
+        [
+          [
+            "minimax-m3",
+            "MiniMax-M3",
+            null,
+            { input: 0.3, output: 1.2, cache_read: 0.06 },
+          ],
+          [
+            "minimax-m3.5",
+            "MiniMax-M3.5",
+            "MiniMax M3.5",
+            { input: 0.5, output: 2 },
+          ],
+          ["minimax-unpriced", "MiniMax-Unpriced", null, null],
+          [
+            "minimax-m4",
+            "MiniMax-M4",
+            null,
+            { input: 0.8, output: 3.1, cache_read: 0.05 },
+          ],
+        ],
+      ],
+      [
+        "anthropic",
+        "Anthropic",
+        [["claude-opus-4-6", "claude-opus-4-6", null, { input: 5 }]],
+      ],
+      [
+        "openai",
+        "OpenAI",
+        [["gpt-5.4", "gpt-5.4", null, { input: 2.5, output: 15 }]],
+      ],
+    ]);
+  });
+});
+
 describe("fetchPricingCatalogSnapshot", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
@@ -445,34 +554,95 @@ describe("fetchPricingCatalogSnapshot", () => {
     return fetchMock;
   }
 
-  it("fetches llm-metadata first, caps request time, and keeps stepfun-ai while dropping resellers", async () => {
-    const fetchMock = stubFetch(() =>
-      Response.json({
-        anthropic: {
-          id: "anthropic",
-          models: { "claude-opus-4-6": { cost: { input: 5 } } },
-        },
-        "stepfun-ai": {
-          id: "stepfun-ai",
-          name: "StepFun (Global)",
-          models: {
-            "step-5": {
-              cost: { input: 1, output: 2.7, cache_read: 0.1 },
+  it("uses a 1-hour cache revalidate window", () => {
+    expect(PRICING_CATALOG_REVALIDATE_SECONDS).toBe(3600);
+  });
+
+  it("merges llm-metadata (primary) with models.dev (backfill), caps request time, and drops resellers", async () => {
+    const fetchMock = stubFetch((url) => {
+      if (url === PRIMARY_PRICING_CATALOG_URL) {
+        return Response.json({
+          anthropic: {
+            id: "anthropic",
+            models: { "claude-opus-4-6": { cost: { input: 5 } } },
+          },
+          minimax: {
+            id: "minimax",
+            name: "MiniMax (minimax.io)",
+            models: {
+              "MiniMax-M3": {
+                id: "MiniMax-M3",
+                cost: { input: 0.3, output: 1.2, cache_read: 0.06 },
+              },
             },
           },
-        },
-        openrouter: {
-          id: "openrouter",
-          models: { "anthropic/claude-opus-4.6": { cost: { input: 9 } } },
-        },
-      }),
-    );
+          "stepfun-ai": {
+            id: "stepfun-ai",
+            name: "StepFun (Global)",
+            models: {
+              "step-5": {
+                cost: { input: 1, output: 2.7, cache_read: 0.1 },
+              },
+            },
+          },
+          openrouter: {
+            id: "openrouter",
+            models: { "anthropic/claude-opus-4.6": { cost: { input: 9 } } },
+          },
+        });
+      }
+      if (url === FALLBACK_PRICING_CATALOG_URL) {
+        return Response.json({
+          anthropic: {
+            id: "anthropic",
+            models: { "claude-opus-4-6": { cost: { input: 99 } } },
+          },
+          minimax: {
+            id: "minimax",
+            name: "MiniMax",
+            models: {
+              "MiniMax-M3": {
+                id: "MiniMax-M3",
+                cost: { input: 9, output: 9 },
+              },
+              "MiniMax-M4": {
+                id: "MiniMax-M4",
+                cost: { input: 0.8, output: 3.1, cache_read: 0.05 },
+              },
+            },
+          },
+          openrouter: {
+            id: "openrouter",
+            models: { "minimax/minimax-m4": { cost: { input: 1 } } },
+          },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
 
     await expect(fetchPricingCatalogSnapshot()).resolves.toEqual([
       [
         "anthropic",
         null,
         [["claude-opus-4-6", "claude-opus-4-6", null, { input: 5 }]],
+      ],
+      [
+        "minimax",
+        "MiniMax (minimax.io)",
+        [
+          [
+            "minimax-m3",
+            "MiniMax-M3",
+            null,
+            { input: 0.3, output: 1.2, cache_read: 0.06 },
+          ],
+          [
+            "minimax-m4",
+            "MiniMax-M4",
+            null,
+            { input: 0.8, output: 3.1, cache_read: 0.05 },
+          ],
+        ],
       ],
       [
         "stepfun-ai",
@@ -487,9 +657,35 @@ describe("fetchPricingCatalogSnapshot", () => {
         ],
       ],
     ]);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(fetchMock.mock.calls[0]?.[0]).toBe(PRIMARY_PRICING_CATALOG_URL);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls.map((call) => call[0])).toEqual([
+      PRIMARY_PRICING_CATALOG_URL,
+      FALLBACK_PRICING_CATALOG_URL,
+    ]);
     expect(fetchMock.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
+    expect(fetchMock.mock.calls[1]?.[1]?.signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it("returns primary snapshot cleanly when models.dev fails", async () => {
+    stubFetch((url) => {
+      if (url === PRIMARY_PRICING_CATALOG_URL) {
+        return Response.json({
+          anthropic: {
+            id: "anthropic",
+            models: { "claude-opus-4-6": { cost: { input: 5 } } },
+          },
+        });
+      }
+      return new Response("models.dev unavailable", { status: 503 });
+    });
+
+    await expect(fetchPricingCatalogSnapshot()).resolves.toEqual([
+      [
+        "anthropic",
+        null,
+        [["claude-opus-4-6", "claude-opus-4-6", null, { input: 5 }]],
+      ],
+    ]);
   });
 
   it("normalizes CNY fallback prices using manifest exchangeRates and falls back to default rate on manifest error", async () => {
@@ -512,6 +708,9 @@ describe("fetchPricingCatalogSnapshot", () => {
           newapi: { exchangeRates: { CNY: 7 } },
         });
       }
+      if (url === FALLBACK_PRICING_CATALOG_URL) {
+        return new Response("models.dev unavailable", { status: 503 });
+      }
       throw new Error(`Unexpected URL: ${url}`);
     });
 
@@ -522,7 +721,7 @@ describe("fetchPricingCatalogSnapshot", () => {
         [["minimax-m2", "MiniMax-M2", null, { input: 1, output: 2 }]],
       ],
     ]);
-    expect(manifestSuccessFetch).toHaveBeenCalledTimes(2);
+    expect(manifestSuccessFetch).toHaveBeenCalledTimes(3);
 
     stubFetch((url) => {
       if (url === PRIMARY_PRICING_CATALOG_URL) {
@@ -538,7 +737,7 @@ describe("fetchPricingCatalogSnapshot", () => {
           },
         });
       }
-      return new Response("manifest unavailable", { status: 503 });
+      return new Response("unavailable", { status: 503 });
     });
 
     await expect(fetchPricingCatalogSnapshot()).resolves.toEqual([

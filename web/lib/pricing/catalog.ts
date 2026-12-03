@@ -9,8 +9,8 @@ export const PRIMARY_PRICING_MANIFEST_URL =
   "https://basellm.github.io/llm-metadata/api/manifest.json";
 export const FALLBACK_PRICING_CATALOG_URL = "https://models.dev/api.json";
 
-const PRICING_CATALOG_REVALIDATE_SECONDS = 60 * 60 * 12;
-const PRICING_CATALOG_CACHE_KEY = "pricing-catalog-v3";
+export const PRICING_CATALOG_REVALIDATE_SECONDS = 60 * 60;
+const PRICING_CATALOG_CACHE_KEY = "pricing-catalog-v4";
 const PRICING_CATALOG_FETCH_TIMEOUT_MS = 15_000;
 const PRICING_MANIFEST_FETCH_TIMEOUT_MS = 5_000;
 
@@ -478,25 +478,116 @@ function getErrorMessage(error: unknown): string {
 }
 
 /**
- * Fetch and compact the upstream catalog, throwing on any failure.
+ * Merge a primary (`llm-metadata`) snapshot with a fallback (`models.dev`)
+ * snapshot. Primary entries always win when they already carry a price;
+ * fallback entries only fill in missing providers, missing models/aliases, or
+ * models whose primary entry has no price (`cost === null`).
+ */
+export function mergePricingCatalogSnapshots(
+  primary: SerializedPricingCatalog,
+  fallback: SerializedPricingCatalog,
+): SerializedPricingCatalog {
+  const merged: Array<{
+    providerId: string;
+    providerName: string | null;
+    models: SerializedPricingCatalogModel[];
+    modelIndexByKey: Map<string, number>;
+  }> = [];
+  const providerById = new Map<string, (typeof merged)[number]>();
+
+  const applySnapshot = (snapshot: SerializedPricingCatalog) => {
+    for (const [providerId, providerName, models] of snapshot) {
+      if (!providerId) {
+        continue;
+      }
+
+      let target = providerById.get(providerId);
+      if (!target) {
+        target = {
+          providerId,
+          providerName,
+          models: [],
+          modelIndexByKey: new Map(),
+        };
+        merged.push(target);
+        providerById.set(providerId, target);
+      } else if (target.providerName === null && providerName !== null) {
+        target.providerName = providerName;
+      }
+
+      for (const model of models) {
+        const [lookupKey, , , cost] = model;
+        if (!lookupKey) {
+          continue;
+        }
+
+        const existingIndex = target.modelIndexByKey.get(lookupKey);
+        if (existingIndex === undefined) {
+          target.modelIndexByKey.set(lookupKey, target.models.length);
+          target.models.push(model);
+          continue;
+        }
+
+        const existingModel = target.models[existingIndex];
+        if (existingModel && existingModel[3] === null && cost !== null) {
+          target.models[existingIndex] = model;
+        }
+      }
+    }
+  };
+
+  applySnapshot(primary);
+  applySnapshot(fallback);
+
+  return merged.map(({ providerId, providerName, models }) => [
+    providerId,
+    providerName,
+    models,
+  ]);
+}
+
+/**
+ * Fetch and compact the upstream catalogs, throwing only when both fail.
  *
- * It must throw rather than resolve to nothing: `unstable_cache` stores
- * whatever the callback resolves to, so a `null` would pin the outage for the
- * whole revalidate window, and a failed background refresh would overwrite a
- * good snapshot. A thrown refresh keeps the stale snapshot in service instead.
+ * Primary (`llm-metadata`) and fallback (`models.dev`) are fetched in parallel
+ * and merged with primary taking precedence: any priced entry from
+ * `llm-metadata` is kept untouched, while `models.dev` backfills newly released
+ * or unpriced models. If one upstream fails, the other snapshot is returned
+ * cleanly.
+ *
+ * It must throw when both fail rather than resolving to nothing:
+ * `unstable_cache` stores whatever the callback resolves to, so a `null` would
+ * pin the outage for the whole revalidate window, and a failed background
+ * refresh would overwrite a good snapshot. A thrown refresh keeps the stale
+ * snapshot in service instead.
  */
 export async function fetchPricingCatalogSnapshot(): Promise<SerializedPricingCatalog> {
-  try {
-    return await fetchPrimaryCatalogSnapshot();
-  } catch (primaryError) {
-    try {
-      return await fetchFallbackCatalogSnapshot();
-    } catch (fallbackError) {
-      throw new Error(
-        `Failed to load pricing catalog (${getErrorMessage(primaryError)}; ${getErrorMessage(fallbackError)})`,
-      );
-    }
+  const [primaryResult, fallbackResult] = await Promise.allSettled([
+    fetchPrimaryCatalogSnapshot(),
+    fetchFallbackCatalogSnapshot(),
+  ]);
+
+  if (
+    primaryResult.status === "fulfilled" &&
+    fallbackResult.status === "fulfilled"
+  ) {
+    return mergePricingCatalogSnapshots(
+      primaryResult.value,
+      fallbackResult.value,
+    );
   }
+
+  if (primaryResult.status === "fulfilled") {
+    return primaryResult.value;
+  }
+
+  if (fallbackResult.status === "fulfilled") {
+    return fallbackResult.value;
+  }
+
+  throw new Error(
+    `Failed to load pricing catalog (${getErrorMessage(primaryResult.reason)}; ${getErrorMessage(fallbackResult.reason)})`,
+  );
 }
 
 const getCachedPricingCatalogSnapshot = unstable_cache(
