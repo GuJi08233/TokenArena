@@ -249,6 +249,10 @@ export default async function UsagePage({
               />
               <SessionsSection
                 sessions={dashboard.sessions}
+                totalCount={
+                  dashboard.sessionListTotalCount ??
+                  dashboard.overview.sessions.current
+                }
                 timezone={preference.timezone}
               />
             </>

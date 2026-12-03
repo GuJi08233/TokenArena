@@ -118,9 +118,9 @@ function applySessionFilters<T extends Record<string, unknown>>(
 ) {
   const apiKeyFilter = toPrismaStringFilter(filters.apiKeyId);
   const deviceFilter = toPrismaStringFilter(filters.deviceId);
+  const modelFilter = toPrismaStringFilter(filters.model);
   const projectFilter = toPrismaStringFilter(filters.projectKey);
 
-  // Note: UsageSession doesn't have a `model` field, so we exclude it here
   return {
     ...input,
     ...(apiKeyFilter ? { apiKeyId: apiKeyFilter } : {}),
@@ -128,6 +128,7 @@ function applySessionFilters<T extends Record<string, unknown>>(
     ...(filters.source?.length
       ? { source: getUsageSourceFilter(filters.source) }
       : {}),
+    ...(modelFilter ? { primaryModel: modelFilter } : {}),
     ...(projectFilter ? { projectKey: projectFilter } : {}),
   };
 }
@@ -216,6 +217,7 @@ async function loadSessions(
           firstMessageAt: true,
           durationSeconds: true,
           activeSeconds: true,
+          totalTokens: true,
           messageCount: true,
           userMessageCount: true,
         },
@@ -235,6 +237,11 @@ async function loadRecentSessions(input: UsageQueryInput) {
         firstMessageAt: {
           gte: input.range.from,
           lte: input.range.to,
+        },
+        // Exclude empty 0-token sessions (e.g. failed/cancelled chats) from the
+        // session detail list without altering overall session/duration KPIs.
+        totalTokens: {
+          gt: 0,
         },
       },
       input.filters,
@@ -944,36 +951,90 @@ type UsageSessionDisplayRecord = Awaited<
   ReturnType<typeof loadRecentSessions>
 >[number];
 
+function estimateSessionCostUsd(
+  session: {
+    primaryModel: string;
+    inputTokens: number;
+    outputTokens: number;
+    reasoningTokens: number;
+    cachedTokens: number;
+    cacheCreationTokens: number;
+    totalTokens: number;
+  },
+  catalog: Awaited<ReturnType<typeof getPricingCatalog>>,
+): number | null {
+  if (!session.primaryModel || session.totalTokens <= 0) {
+    return null;
+  }
+
+  const match = resolveOfficialPricingMatch(catalog, session.primaryModel);
+  const estimate = estimateCostUsd(
+    {
+      inputTokens: session.inputTokens,
+      outputTokens: session.outputTokens,
+      reasoningTokens: session.reasoningTokens,
+      cachedTokens: session.cachedTokens,
+      cacheCreationTokens: session.cacheCreationTokens,
+    },
+    match?.cost,
+  );
+
+  return estimate?.totalUsd ?? null;
+}
+
 function mapSessionRows(
   sessions: UsageSessionDisplayRecord[],
   devices: UsageSessionDevice[],
+  catalog: Awaited<ReturnType<typeof getPricingCatalog>> = null,
   limit = DASHBOARD_SESSION_PAGE_SIZE,
 ): UsageSessionRow[] {
   const deviceLabels = buildDeviceDisplayLabels(devices);
 
-  return sessions.slice(0, limit).map((session) => ({
-    id: session.id,
-    sessionHash: session.sessionHash,
-    source: session.source,
-    projectKey: session.projectKey,
-    projectLabel: session.projectLabel,
-    deviceId: session.deviceId,
-    deviceLabel: deviceLabels.get(session.deviceId) ?? session.deviceId,
-    firstMessageAt: session.firstMessageAt.toISOString(),
-    lastMessageAt: session.lastMessageAt.toISOString(),
-    durationSeconds: session.durationSeconds,
-    activeSeconds: session.activeSeconds,
-    messageCount: session.messageCount,
-    userMessageCount: session.userMessageCount,
-    estimatedCostUsd: session.estimatedCostUsd,
-    totalTokens: tokenCountToNumber(session.totalTokens),
-    inputTokens: tokenCountToNumber(session.inputTokens),
-    outputTokens: tokenCountToNumber(session.outputTokens),
-    reasoningTokens: tokenCountToNumber(session.reasoningTokens),
-    cachedTokens: tokenCountToNumber(session.cachedTokens),
-    cacheCreationTokens: tokenCountToNumber(session.cacheCreationTokens),
-    primaryModel: session.primaryModel,
-  }));
+  return sessions.slice(0, limit).map((session) => {
+    const totalTokens = tokenCountToNumber(session.totalTokens);
+    const inputTokens = tokenCountToNumber(session.inputTokens);
+    const outputTokens = tokenCountToNumber(session.outputTokens);
+    const reasoningTokens = tokenCountToNumber(session.reasoningTokens);
+    const cachedTokens = tokenCountToNumber(session.cachedTokens);
+    const cacheCreationTokens = tokenCountToNumber(session.cacheCreationTokens);
+
+    return {
+      id: session.id,
+      sessionHash: session.sessionHash,
+      source: session.source,
+      projectKey: session.projectKey,
+      projectLabel: session.projectLabel,
+      deviceId: session.deviceId,
+      deviceLabel: deviceLabels.get(session.deviceId) ?? session.deviceId,
+      firstMessageAt: session.firstMessageAt.toISOString(),
+      lastMessageAt: session.lastMessageAt.toISOString(),
+      durationSeconds: session.durationSeconds,
+      activeSeconds: session.activeSeconds,
+      messageCount: session.messageCount,
+      userMessageCount: session.userMessageCount,
+      estimatedCostUsd:
+        session.estimatedCostUsd ??
+        estimateSessionCostUsd(
+          {
+            primaryModel: session.primaryModel,
+            inputTokens,
+            outputTokens,
+            reasoningTokens,
+            cachedTokens,
+            cacheCreationTokens,
+            totalTokens,
+          },
+          catalog,
+        ),
+      totalTokens,
+      inputTokens,
+      outputTokens,
+      reasoningTokens,
+      cachedTokens,
+      cacheCreationTokens,
+      primaryModel: session.primaryModel,
+    };
+  });
 }
 
 export async function getPricingSummaryAndRows(input: {
@@ -1029,7 +1090,15 @@ export async function getSessionRows(input: {
     }),
   ]);
 
-  return mapSessionRows(sessions, devices);
+  const needsPricingFallback = sessions.some(
+    (session) =>
+      session.estimatedCostUsd == null &&
+      Boolean(session.primaryModel) &&
+      tokenCountToNumber(session.totalTokens) > 0,
+  );
+  const catalog = needsPricingFallback ? await getPricingCatalog() : null;
+
+  return mapSessionRows(sessions, devices, catalog);
 }
 
 /**
@@ -1071,6 +1140,13 @@ export async function getUsageDashboardSnapshot(input: UsageQueryInput) {
     previousBuckets,
   );
 
+  const mappedSessions = mapSessionRows(recentSessions, devices, catalog);
+  const nonEmptySessionCount = currentSessions.reduce(
+    (count, session) =>
+      count + (tokenCountToNumber(session.totalTokens) > 0 ? 1 : 0),
+    0,
+  );
+
   return {
     truncated,
     overview: buildOverviewMetrics({
@@ -1101,7 +1177,11 @@ export async function getUsageDashboardSnapshot(input: UsageQueryInput) {
     pricingSummary: pricing.summary,
     modelPricingRows: pricing.modelPricingRows,
     // The table already paginates at 20 rows; keep its server payload bounded.
-    sessions: mapSessionRows(recentSessions, devices),
+    sessions: mappedSessions,
+    sessionListTotalCount: Math.max(
+      nonEmptySessionCount,
+      mappedSessions.length,
+    ),
   };
 }
 

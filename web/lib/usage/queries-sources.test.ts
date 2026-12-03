@@ -230,15 +230,17 @@ describe("Snow dashboard read integration", () => {
         model: "gpt-test",
         bucketStart: { gte: window.from, lte: window.to },
       });
-      // Existing contract: sessions have no model column; model only constrains buckets.
       expect(mocks.sessions.mock.calls[index][0].where).toEqual({
         ...common,
+        primaryModel: "gpt-test",
         firstMessageAt: { gte: window.from, lte: window.to },
       });
     }
     expect(mocks.sessions.mock.calls[2][0].where).toEqual({
       ...common,
+      primaryModel: "gpt-test",
       firstMessageAt: { gte: range.from, lte: range.to },
+      totalTokens: { gt: 0 },
     });
     expect(filters.source).toEqual([source]);
   });
@@ -264,6 +266,7 @@ describe("Snow dashboard read integration", () => {
     expect(mocks.sessions.mock.calls[0][0].where).toEqual({
       userId: "user",
       source: { in: ["snow", "snow-app", "codex"] },
+      primaryModel: { in: ["gpt-test", "claude-sonnet-4"] },
       projectKey: { in: ["proj-1", "proj-2"] },
       firstMessageAt: { gte: range.from, lte: range.to },
     });

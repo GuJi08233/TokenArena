@@ -459,6 +459,7 @@
       "title": "Sessions",
       "description": "Browse usage one session at a time, newest first.",
       "count": "{count, plural, =0 {0 sessions} one {# session} other {# sessions}}",
+      "countTruncated": "Latest {shown} of {total} sessions",
       "empty": "No session data in this range.",
       "table": {
         "startedAt": "Started",

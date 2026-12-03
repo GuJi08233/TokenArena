@@ -18,6 +18,7 @@ vi.mock("next-intl", () => ({
           title: "Sessions",
           description: "Browse usage one session at a time, newest first.",
           count: `${values?.count ?? 0} sessions`,
+          countTruncated: `Latest ${values?.shown ?? 0} of ${values?.total ?? 0} sessions`,
           empty: "No session data in this range.",
           "table.startedAt": "Started",
           "table.tool": "Tool",
@@ -138,5 +139,21 @@ describe("SessionsSection", () => {
     expect(markup).toContain(
       'aria-label="View details for session started at ',
     );
+  });
+
+  it("shows truncated total count badge and dash fallback for empty primaryModel", () => {
+    const markup = renderToStaticMarkup(
+      <TooltipProvider>
+        <SessionsSection
+          sessions={[{ ...sessions[0], primaryModel: "" }]}
+          totalCount={120}
+          timezone="UTC"
+          defaultOpen
+        />
+      </TooltipProvider>,
+    );
+
+    expect(markup).toContain("Latest 1 of 120 sessions");
+    expect(markup).toContain(">—</div>");
   });
 });

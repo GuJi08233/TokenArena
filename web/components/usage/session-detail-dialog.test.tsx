@@ -323,4 +323,54 @@ describe("SessionDetailDialog", () => {
     });
     expect(container.querySelector('[data-slot="dialog"]')).not.toBeNull();
   });
+
+  it("resets SessionsSection back to page 1 when the sessions list changes", () => {
+    const makeSessions = (prefix: string) =>
+      Array.from({ length: 25 }, (_, index) => ({
+        ...baseSession,
+        id: `${prefix}_${index + 1}`,
+        sessionHash: `${prefix}_hash_${index + 1}`,
+        projectLabel: `${prefix}-project-${index + 1}`,
+      }));
+
+    act(() => {
+      root.render(
+        <TooltipProvider>
+          <SessionsSection
+            sessions={makeSessions("first")}
+            timezone="UTC"
+            defaultOpen
+          />
+        </TooltipProvider>,
+      );
+    });
+
+    expect(container.textContent).toContain("first-project-1");
+    expect(container.textContent).not.toContain("first-project-21");
+
+    const nextLink = Array.from(container.querySelectorAll("a")).find(
+      (anchor) => anchor.textContent?.includes("Next"),
+    );
+    expect(nextLink).toBeDefined();
+
+    act(() => {
+      nextLink?.click();
+    });
+    expect(container.textContent).toContain("first-project-21");
+
+    act(() => {
+      root.render(
+        <TooltipProvider>
+          <SessionsSection
+            sessions={makeSessions("second")}
+            timezone="UTC"
+            defaultOpen
+          />
+        </TooltipProvider>,
+      );
+    });
+
+    expect(container.textContent).toContain("second-project-1");
+    expect(container.textContent).not.toContain("second-project-21");
+  });
 });

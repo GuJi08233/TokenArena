@@ -421,6 +421,8 @@ describe("getSessionRows", () => {
       expect.objectContaining({ take: 50 }),
     );
 
+    expect(mocks.getPricingCatalog).not.toHaveBeenCalled();
+
     expect(sessions).toEqual([
       {
         id: "session_2",
@@ -446,6 +448,162 @@ describe("getSessionRows", () => {
         primaryModel: "claude-sonnet-4-20250514",
       },
     ]);
+  });
+
+  it("estimates missing session costs from the current pricing catalog using primaryModel", async () => {
+    const catalog = new Map();
+    mocks.getPricingCatalog.mockResolvedValue(catalog);
+    mocks.resolveOfficialPricingMatch.mockImplementation((_cat, model) =>
+      model === "step-5"
+        ? {
+            providerId: "stepfun-ai",
+            providerName: "StepFun (Global)",
+            modelId: "step-5",
+            modelName: "Step 5",
+            cost: { input: 1, output: 2.7, cache_read: 0.1 },
+          }
+        : null,
+    );
+    mocks.estimateCostUsd.mockImplementation((_usage, cost) =>
+      cost
+        ? {
+            totalUsd: 0.1155,
+            inputUsd: 0.062844,
+            outputUsd: 0.0133812,
+            reasoningUsd: 0.0142533,
+            cacheUsd: 0.0250368,
+            cacheCreationUsd: 0,
+          }
+        : null,
+    );
+    mocks.usageSessionFindMany.mockResolvedValue([
+      {
+        id: "session_step5",
+        sessionHash: "hash_step5",
+        source: "zcode",
+        projectKey: "project-a",
+        projectLabel: "Project 2e237f",
+        deviceId: "dev_1",
+        firstMessageAt: new Date("2026-12-02T04:07:00.000Z"),
+        lastMessageAt: new Date("2026-12-02T04:09:00.000Z"),
+        durationSeconds: 120,
+        activeSeconds: 60,
+        inputTokens: 62844,
+        outputTokens: 4956,
+        reasoningTokens: 5279,
+        cachedTokens: 250368,
+        cacheCreationTokens: 0,
+        totalTokens: 323447,
+        primaryModel: "step-5",
+        estimatedCostUsd: null,
+        messageCount: 15,
+        userMessageCount: 5,
+      },
+      {
+        id: "session_empty",
+        sessionHash: "hash_empty",
+        source: "zcode",
+        projectKey: "project-a",
+        projectLabel: "Project 2e237f",
+        deviceId: "dev_1",
+        firstMessageAt: new Date("2026-12-02T04:00:00.000Z"),
+        lastMessageAt: new Date("2026-12-02T04:01:00.000Z"),
+        durationSeconds: 60,
+        activeSeconds: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        reasoningTokens: 0,
+        cachedTokens: 0,
+        cacheCreationTokens: 0,
+        totalTokens: 0,
+        primaryModel: "step-5",
+        estimatedCostUsd: null,
+        messageCount: 1,
+        userMessageCount: 1,
+      },
+      {
+        id: "session_unmatched",
+        sessionHash: "hash_unmatched",
+        source: "zcode",
+        projectKey: "project-a",
+        projectLabel: "Project 2e237f",
+        deviceId: "dev_1",
+        firstMessageAt: new Date("2026-12-02T03:00:00.000Z"),
+        lastMessageAt: new Date("2026-12-02T03:01:00.000Z"),
+        durationSeconds: 60,
+        activeSeconds: 10,
+        inputTokens: 100,
+        outputTokens: 50,
+        reasoningTokens: 0,
+        cachedTokens: 0,
+        cacheCreationTokens: 0,
+        totalTokens: 150,
+        primaryModel: "unknown-model",
+        estimatedCostUsd: null,
+        messageCount: 2,
+        userMessageCount: 1,
+      },
+    ]);
+
+    const sessions = await getSessionRows({
+      userId: "user_123",
+      range,
+      filters: {},
+    });
+
+    expect(mocks.getPricingCatalog).toHaveBeenCalledOnce();
+    expect(mocks.resolveOfficialPricingMatch).toHaveBeenCalledWith(
+      catalog,
+      "step-5",
+    );
+    expect(mocks.estimateCostUsd).toHaveBeenCalledWith(
+      {
+        inputTokens: 62844,
+        outputTokens: 4956,
+        reasoningTokens: 5279,
+        cachedTokens: 250368,
+        cacheCreationTokens: 0,
+      },
+      { input: 1, output: 2.7, cache_read: 0.1 },
+    );
+    expect(sessions.map((row) => [row.id, row.estimatedCostUsd])).toEqual([
+      ["session_step5", 0.1155],
+      ["session_empty", null],
+      ["session_unmatched", null],
+    ]);
+  });
+
+  it("filters sessions by primaryModel when model filters are provided", async () => {
+    await getSessionRows({
+      userId: "user_123",
+      range,
+      filters: { model: ["step-5"] },
+    });
+
+    expect(mocks.usageSessionFindMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          primaryModel: "step-5",
+          totalTokens: { gt: 0 },
+        }),
+      }),
+    );
+
+    mocks.usageSessionFindMany.mockClear();
+
+    await getSessionRows({
+      userId: "user_123",
+      range,
+      filters: { model: ["step-5", "gpt-5.4"] },
+    });
+
+    expect(mocks.usageSessionFindMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          primaryModel: { in: ["step-5", "gpt-5.4"] },
+        }),
+      }),
+    );
   });
 });
 
@@ -486,6 +644,130 @@ describe("getUsageDashboardSnapshot", () => {
     expect(snapshot.sessions).toEqual([]);
     expect(snapshot.tokenTrend).toHaveLength(7);
     expect(snapshot.hourlyActivityHeatmap).toHaveLength(7 * 24);
+  });
+
+  it("reuses the loaded pricing catalog to backfill null session costs", async () => {
+    const catalog = new Map();
+    mocks.getPricingCatalog.mockResolvedValue(catalog);
+    mocks.resolveOfficialPricingMatch.mockReturnValue({
+      providerId: "google",
+      providerName: "Google",
+      modelId: "gemini-4-hydrogen",
+      modelName: "Gemini 4 Hydrogen",
+      cost: { input: 1.5, output: 7.5, cache_read: 0.075 },
+    });
+    mocks.estimateCostUsd.mockReturnValue({
+      totalUsd: 0.025,
+      inputUsd: 0.01,
+      outputUsd: 0.015,
+      reasoningUsd: 0,
+      cacheUsd: 0,
+      cacheCreationUsd: 0,
+    });
+    mocks.usageSessionFindMany
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([
+        {
+          id: "session_xhigh",
+          sessionHash: "hash_xhigh",
+          source: "agy",
+          projectKey: "proj_1",
+          projectLabel: "Project 54376c",
+          deviceId: "dev_1",
+          firstMessageAt: new Date("2026-03-25T04:35:00.000Z"),
+          lastMessageAt: new Date("2026-03-25T04:36:00.000Z"),
+          durationSeconds: 60,
+          activeSeconds: 30,
+          inputTokens: 8000,
+          outputTokens: 3900,
+          reasoningTokens: 0,
+          cachedTokens: 0,
+          cacheCreationTokens: 0,
+          totalTokens: 11900,
+          primaryModel: "gemini-4-hydrogen-xhigh",
+          estimatedCostUsd: null,
+          messageCount: 4,
+          userMessageCount: 2,
+        },
+      ]);
+
+    const snapshot = await getUsageDashboardSnapshot({
+      userId: "user_123",
+      range,
+      filters: {},
+    });
+
+    expect(mocks.getPricingCatalog).toHaveBeenCalledOnce();
+    expect(snapshot.sessions[0]?.estimatedCostUsd).toBe(0.025);
+    expect(snapshot.sessionListTotalCount).toBe(1);
+  });
+
+  it("counts only non-empty sessions in sessionListTotalCount while preserving overview session totals", async () => {
+    mocks.usageSessionFindMany
+      .mockResolvedValueOnce([
+        {
+          id: "s1",
+          deviceId: "dev_1",
+          source: "cherry-studio",
+          projectKey: "proj",
+          projectLabel: "Project",
+          firstMessageAt: new Date("2026-03-25T04:00:00.000Z"),
+          durationSeconds: 60,
+          activeSeconds: 30,
+          totalTokens: 500,
+          messageCount: 2,
+          userMessageCount: 1,
+        },
+        {
+          id: "s2",
+          deviceId: "dev_1",
+          source: "cherry-studio",
+          projectKey: "proj",
+          projectLabel: "Project",
+          firstMessageAt: new Date("2026-03-25T03:00:00.000Z"),
+          durationSeconds: 10,
+          activeSeconds: 0,
+          totalTokens: 0,
+          messageCount: 2,
+          userMessageCount: 1,
+        },
+      ])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([
+        {
+          id: "s1",
+          sessionHash: "h1",
+          source: "cherry-studio",
+          projectKey: "proj",
+          projectLabel: "Project",
+          deviceId: "dev_1",
+          firstMessageAt: new Date("2026-03-25T04:00:00.000Z"),
+          lastMessageAt: new Date("2026-03-25T04:01:00.000Z"),
+          durationSeconds: 60,
+          activeSeconds: 30,
+          inputTokens: 300,
+          outputTokens: 200,
+          reasoningTokens: 0,
+          cachedTokens: 0,
+          cacheCreationTokens: 0,
+          totalTokens: 500,
+          primaryModel: "claude-opus-5-5",
+          estimatedCostUsd: 0.01,
+          messageCount: 2,
+          userMessageCount: 1,
+        },
+      ]);
+
+    const snapshot = await getUsageDashboardSnapshot({
+      userId: "user_123",
+      range,
+      filters: {},
+    });
+
+    expect(snapshot.overview.sessions.current).toBe(2);
+    expect(snapshot.sessions).toHaveLength(1);
+    expect(snapshot.sessionListTotalCount).toBe(1);
   });
 });
 

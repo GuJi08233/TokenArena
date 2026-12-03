@@ -12,9 +12,13 @@ const mocks = vi.hoisted(() => ({
   },
 }));
 
-vi.mock("@/lib/pricing/catalog", () => ({
-  getPricingCatalog: mocks.getPricingCatalog,
-}));
+vi.mock("@/lib/pricing/catalog", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/pricing/catalog")>();
+  return {
+    ...actual,
+    getPricingCatalog: mocks.getPricingCatalog,
+  };
+});
 vi.mock("@/lib/prisma", () => ({ prisma: mocks.prisma }));
 // The lock statement has its own tests; here it would shift every captured
 // `$executeRaw` call by one.
@@ -305,6 +309,64 @@ describe("ingestUsagePayload", () => {
 
     // Cache-creation tokens alone still count toward the session total.
     expect(values.filter((value) => value === BigInt(30))).toHaveLength(2);
+  });
+
+  it("estimates session cost from primaryModel when explicit usage arrives without modelUsages", async () => {
+    const tx = buildTransactionClient();
+    mocks.prisma.$transaction.mockImplementation(async (callback) =>
+      callback(tx),
+    );
+    mocks.getPricingCatalog.mockResolvedValue(
+      new Map([
+        [
+          "stepfun-ai",
+          {
+            id: "stepfun-ai",
+            name: "StepFun (Global)",
+            modelsByLower: new Map([
+              [
+                "step-5",
+                {
+                  id: "step-5",
+                  name: "Step 5",
+                  cost: { input: 1, output: 2.7, cache_read: 0.1 },
+                },
+              ],
+            ]),
+          },
+        ],
+      ]),
+    );
+    const payload = ingestRequestSchema.parse({
+      ...buildPayload(false),
+      sessions: [
+        {
+          source: "zcode",
+          projectKey: "project",
+          projectLabel: "Project",
+          sessionHash: "explicit-primary-model",
+          firstMessageAt: "2026-12-02T04:07:00.000Z",
+          lastMessageAt: "2026-12-02T04:09:00.000Z",
+          durationSeconds: 120,
+          activeSeconds: 60,
+          messageCount: 15,
+          userMessageCount: 5,
+          inputTokens: 1_000_000,
+          outputTokens: 1_000_000,
+          reasoningTokens: 0,
+          cachedTokens: 1_000_000,
+          cacheCreationTokens: 0,
+          primaryModel: "step-5",
+        },
+      ],
+    });
+
+    await ingestUsagePayload({ userId: "user-1", payload });
+    const values = boundValues(tx.$executeRaw);
+    const modelIndex = values.indexOf("step-5");
+
+    expect(modelIndex).toBeGreaterThan(-1);
+    expect(values[modelIndex + 1]).toBeCloseTo(3.8, 10);
   });
 
   it("bounds the write transaction with TRANSACTION_TIMEOUT", async () => {

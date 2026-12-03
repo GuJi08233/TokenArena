@@ -194,6 +194,28 @@ function normalizeSessionUsage(
   const reasoningTokens = session.reasoningTokens ?? 0;
   const cachedTokens = session.cachedTokens ?? 0;
   const cacheCreationTokens = session.cacheCreationTokens ?? 0;
+  const totalTokens =
+    session.totalTokens ??
+    inputTokens +
+      outputTokens +
+      reasoningTokens +
+      cachedTokens +
+      cacheCreationTokens;
+  const primaryModel = session.primaryModel ?? "";
+  const match =
+    primaryModel && totalTokens > 0
+      ? resolveOfficialPricingMatch(catalog, primaryModel)
+      : null;
+  const estimate = estimateCostUsd(
+    {
+      inputTokens,
+      outputTokens,
+      reasoningTokens,
+      cachedTokens,
+      cacheCreationTokens,
+    },
+    match?.cost,
+  );
 
   return {
     inputTokens,
@@ -201,15 +223,9 @@ function normalizeSessionUsage(
     reasoningTokens,
     cachedTokens,
     cacheCreationTokens,
-    totalTokens:
-      session.totalTokens ??
-      inputTokens +
-        outputTokens +
-        reasoningTokens +
-        cachedTokens +
-        cacheCreationTokens,
-    primaryModel: session.primaryModel ?? "",
-    estimatedCostUsd: null,
+    totalTokens,
+    primaryModel,
+    estimatedCostUsd: estimate?.totalUsd ?? null,
   };
 }
 

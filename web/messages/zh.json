@@ -459,6 +459,7 @@
       "title": "会话明细",
       "description": "按会话逐条查看，默认按最近时间排序。",
       "count": "{count} 个会话",
+      "countTruncated": "最近 {shown} / 共 {total} 个会话",
       "empty": "这个时间范围内没有会话数据。",
       "table": {
         "startedAt": "开始时间",

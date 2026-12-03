@@ -35,6 +35,7 @@ export type UsageDashboardData = {
   pricingSummary: UsagePricingSummary;
   modelPricingRows: ModelPricingRow[];
   sessions: UsageSessionRow[];
+  sessionListTotalCount?: number;
   lastSyncedAt: Date | null;
 };
 
@@ -68,6 +69,7 @@ export async function getUsageDashboardData(input: {
       pricingSummary,
       modelPricingRows,
       sessions,
+      sessionListTotalCount,
     },
     lastSyncedAt,
   ] = await Promise.all([
@@ -87,6 +89,7 @@ export async function getUsageDashboardData(input: {
     pricingSummary,
     modelPricingRows,
     sessions,
+    sessionListTotalCount,
     lastSyncedAt,
   };
 

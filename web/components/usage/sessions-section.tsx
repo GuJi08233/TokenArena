@@ -72,12 +72,14 @@ function buildPageRange(
 
 type SessionsSectionProps = {
   sessions: UsageSessionRow[];
+  totalCount?: number;
   timezone: string;
   defaultOpen?: boolean;
 };
 
 export function SessionsSection({
   sessions,
+  totalCount,
   timezone,
   defaultOpen = false,
 }: SessionsSectionProps) {
@@ -85,8 +87,20 @@ export function SessionsSection({
   const t = useTranslations("usage.sessions");
 
   const totalPages = Math.max(1, Math.ceil(sessions.length / PAGE_SIZE));
-  const [page, setPage] = useState(1);
-  const clampedPage = Math.min(page, totalPages);
+  const sessionsSignature = useMemo(
+    () =>
+      `${sessions.length}:${sessions[0]?.id ?? ""}:${sessions.at(-1)?.id ?? ""}`,
+    [sessions],
+  );
+  const [pageState, setPageState] = useState({
+    signature: sessionsSignature,
+    page: 1,
+  });
+  const activePage =
+    pageState.signature === sessionsSignature ? pageState.page : 1;
+  const clampedPage = Math.min(activePage, totalPages);
+  const setPage = (nextPage: number) =>
+    setPageState({ signature: sessionsSignature, page: nextPage });
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(
     null,
   );
@@ -110,11 +124,16 @@ export function SessionsSection({
     [clampedPage, totalPages],
   );
 
+  const countLabel =
+    totalCount != null && totalCount > sessions.length
+      ? t("countTruncated", { shown: sessions.length, total: totalCount })
+      : t("count", { count: sessions.length });
+
   return (
     <CollapsibleSection
       title={t("title")}
       description={t("description")}
-      countLabel={t("count", { count: sessions.length })}
+      countLabel={countLabel}
       defaultOpen={defaultOpen}
       contentClassName="pt-5"
     >
@@ -176,10 +195,10 @@ export function SessionsSection({
                       </TableCell>
                       <TableCell
                         className="max-w-[200px] align-top"
-                        title={session.primaryModel}
+                        title={session.primaryModel || undefined}
                       >
                         <div className="truncate font-medium">
-                          {session.primaryModel}
+                          {session.primaryModel || "—"}
                         </div>
                       </TableCell>
                       <TableCell
