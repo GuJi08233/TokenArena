@@ -290,7 +290,7 @@
       "inlineInput": "输入 {value}",
       "inlineOutput": "输出 {value}",
       "inlineCache": "缓存 {value}",
-      "inlineCacheWithHitRate": "缓存 {value}（命中率 {hitRate}）",
+      "inlineCacheWithHitRate": "缓存 {value}({hitRate})",
       "cacheHitRate": "缓存命中率",
       "cacheHitRateFormula": "缓存命中率 = 缓存读取 ÷（输入 + 缓存写入 + 缓存读取）",
       "inputTokens": "输入 Tokens",

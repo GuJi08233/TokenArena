@@ -26,16 +26,16 @@ vi.mock("next-intl/server", () => ({
         return `Input ${values?.input} · Output ${values?.output} · Cache ${values?.cache}`;
       }
       if (key === "inlineInput") {
-        return `Input ${values?.value}`;
+        return `In ${values?.value}`;
       }
       if (key === "inlineOutput") {
-        return `Output ${values?.value}`;
+        return `Out ${values?.value}`;
       }
       if (key === "inlineCache") {
         return `Cache ${values?.value}`;
       }
       if (key === "inlineCacheWithHitRate") {
-        return `Cache ${values?.value} (${values?.hitRate} hit)`;
+        return `Cache ${values?.value}(${values?.hitRate})`;
       }
       if (key === "totalTimeInline") {
         return `Total span ${values?.value}`;
@@ -135,11 +135,9 @@ describe("KpiGrid", () => {
     expect(markup).toContain("Total Tokens");
     expect(markup).toContain("330.8M");
     expect(markup).toContain(">+197.9M</span>");
-    expect(markup).toContain("Input 18.7M");
-    expect(markup).toContain("Output 2.6M");
-    expect(markup).toContain("Cache 310.3M (94.3% hit)");
-    expect(markup).toContain("flex-wrap");
-    expect(markup).not.toMatch(/truncate[^>]*>[^<]*Input 18\.7M/);
+    expect(markup).toContain(
+      'title="In 18.7M Out 2.6M Cache 310.3M(94.3%)" class="truncate text-xs leading-5 text-muted-foreground tabular-nums">In 18.7M Out 2.6M Cache 310.3M(94.3%)</p>',
+    );
     expect(markup).toContain('aria-label="View token breakdown"');
 
     expect(markup).toContain("Active Time");
@@ -178,9 +176,7 @@ describe("KpiGrid", () => {
       }),
     );
 
-    expect(markup).toContain("Input 100");
-    expect(markup).toContain("Output 0");
-    expect(markup).toContain("Cache 900 (70.0% hit)");
+    expect(markup).toContain("In 100 Out 0 Cache 900(70.0%)");
   });
 
   it("omits cache hit rate suffix when input-side tokens are zero", async () => {
@@ -202,9 +198,7 @@ describe("KpiGrid", () => {
       }),
     );
 
-    expect(markup).toContain("Input 0");
-    expect(markup).toContain("Output 500");
-    expect(markup).toContain(">Cache 0</span>");
-    expect(markup).not.toContain("hit)");
+    expect(markup).toContain(">In 0 Out 500 Cache 0</p>");
+    expect(markup).not.toContain("%)");
   });
 });

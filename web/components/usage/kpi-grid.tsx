@@ -161,6 +161,23 @@ export async function KpiGrid({
       : []),
   ];
 
+  const tokenInlineSummary = [
+    t("inlineInput", {
+      value: formatKpiMetricValue(overview.inputTokens.current, "tokens"),
+    }),
+    t("inlineOutput", {
+      value: formatKpiMetricValue(outputCombined, "tokens"),
+    }),
+    cacheHitRate !== null
+      ? t("inlineCacheWithHitRate", {
+          value: formatKpiMetricValue(cacheCombined, "tokens"),
+          hitRate: formatPercentage(cacheHitRate, locale),
+        })
+      : t("inlineCache", {
+          value: formatKpiMetricValue(cacheCombined, "tokens"),
+        }),
+  ].join(" ");
+
   const activeTimeMetric = overview.activeSeconds;
   const activeTimeDeltaTitle = t("deltaVsPrevious", {
     delta: formatKpiDelta(activeTimeMetric.delta, "duration"),
@@ -177,7 +194,7 @@ export async function KpiGrid({
     <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
       <Card size="sm">
         <CardHeader>
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex min-h-5 items-center justify-between gap-2">
             <div className="flex items-center gap-1.5">
               <CardTitle>{t("estimatedCost")}</CardTitle>
               <PricingMatchDialog rows={modelPricingRows} />
@@ -194,7 +211,7 @@ export async function KpiGrid({
             <AnimatedKpiValue kind="currency" to={costMetric.current} />
           </div>
           {pricingSummary && pricingSummary.totalModels > 0 ? (
-            <p className="text-xs text-muted-foreground tabular-nums">
+            <p className="truncate text-xs leading-5 text-muted-foreground tabular-nums">
               {t("pricedModelsSummary", {
                 priced: pricingSummary.pricedModels,
                 total: pricingSummary.totalModels,
@@ -206,7 +223,7 @@ export async function KpiGrid({
 
       <Card size="sm">
         <CardHeader>
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex min-h-5 items-center justify-between gap-2">
             <div className="flex items-center gap-1.5">
               <CardTitle>{t("totalTokens")}</CardTitle>
               <MetricDefinitionPopover
@@ -230,37 +247,18 @@ export async function KpiGrid({
           <div className="text-2xl font-semibold tracking-tight tabular-nums">
             <AnimatedKpiValue kind="tokens" to={tokensMetric.current} />
           </div>
-          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-muted-foreground tabular-nums">
-            <span className="whitespace-nowrap">
-              {t("inlineInput", {
-                value: formatKpiMetricValue(
-                  overview.inputTokens.current,
-                  "tokens",
-                ),
-              })}
-            </span>
-            <span className="whitespace-nowrap">
-              {t("inlineOutput", {
-                value: formatKpiMetricValue(outputCombined, "tokens"),
-              })}
-            </span>
-            <span className="whitespace-nowrap">
-              {cacheHitRate !== null
-                ? t("inlineCacheWithHitRate", {
-                    value: formatKpiMetricValue(cacheCombined, "tokens"),
-                    hitRate: formatPercentage(cacheHitRate, locale),
-                  })
-                : t("inlineCache", {
-                    value: formatKpiMetricValue(cacheCombined, "tokens"),
-                  })}
-            </span>
-          </div>
+          <p
+            title={tokenInlineSummary}
+            className="truncate text-xs leading-5 text-muted-foreground tabular-nums"
+          >
+            {tokenInlineSummary}
+          </p>
         </CardContent>
       </Card>
 
       <Card size="sm">
         <CardHeader>
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex min-h-5 items-center justify-between gap-2">
             <div className="flex items-center gap-1.5">
               <CardTitle>{t("activeTime")}</CardTitle>
               <MetricDefinitionPopover
@@ -283,7 +281,7 @@ export async function KpiGrid({
           <div className="text-2xl font-semibold tracking-tight tabular-nums">
             <AnimatedKpiValue kind="duration" to={activeTimeMetric.current} />
           </div>
-          <div className="flex items-center gap-1 text-xs text-muted-foreground tabular-nums">
+          <div className="flex min-h-5 items-center gap-1 text-xs leading-5 text-muted-foreground tabular-nums">
             <span className="truncate">
               {t("totalTimeInline", {
                 value: formatKpiMetricValue(
@@ -306,7 +304,7 @@ export async function KpiGrid({
 
       <Card size="sm">
         <CardHeader>
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex min-h-5 items-center justify-between gap-2">
             <CardTitle>{t("sessions")}</CardTitle>
             <DeltaBadge
               metric={sessionsMetric}
@@ -319,7 +317,7 @@ export async function KpiGrid({
           <div className="text-2xl font-semibold tracking-tight tabular-nums">
             <AnimatedKpiValue kind="count" to={sessionsMetric.current} />
           </div>
-          <p className="truncate text-xs text-muted-foreground tabular-nums">
+          <p className="truncate text-xs leading-5 text-muted-foreground tabular-nums">
             {t("messagesInline", {
               total: formatKpiMetricValue(overview.messages.current, "count"),
               user: formatKpiMetricValue(

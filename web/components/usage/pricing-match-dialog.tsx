@@ -64,13 +64,13 @@ export function PricingMatchDialog({ rows }: PricingMatchDialogProps) {
           <Info className="size-3.5" />
         </Button>
       </DialogTrigger>
-      <DialogContent className="max-h-[85vh] max-w-[calc(100vw-2rem)] gap-0 overflow-hidden border border-border/70 bg-card p-0 shadow-2xl sm:max-w-4xl">
-        <DialogHeader className="border-b border-border/60 py-5 ps-6">
+      <DialogContent className="flex max-h-[85vh] max-w-[calc(100vw-2rem)] flex-col gap-0 overflow-hidden border border-border/70 bg-card p-0 shadow-2xl sm:max-w-4xl">
+        <DialogHeader className="shrink-0 border-b border-border/60 py-5 ps-6">
           <DialogTitle>{t("title")}</DialogTitle>
           <DialogDescription>{t("description")}</DialogDescription>
         </DialogHeader>
 
-        <div className="overflow-auto px-6 py-4">
+        <div className="min-h-0 flex-auto overflow-y-auto px-6 py-4">
           <div className="overflow-hidden rounded-xl border border-border/60">
             <Table className="min-w-[760px]">
               <TableHeader>

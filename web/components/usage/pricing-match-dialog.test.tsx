@@ -53,11 +53,27 @@ vi.mock("@/components/ui/dialog", () => ({
   DialogTrigger: ({ children }: { children: React.ReactNode }) => (
     <div>{children}</div>
   ),
-  DialogContent: ({ children }: { children: React.ReactNode }) => (
-    <div>{children}</div>
+  DialogContent: ({
+    children,
+    className,
+  }: {
+    children: React.ReactNode;
+    className?: string;
+  }) => (
+    <div data-slot="dialog-content" className={className}>
+      {children}
+    </div>
   ),
-  DialogHeader: ({ children }: { children: React.ReactNode }) => (
-    <div>{children}</div>
+  DialogHeader: ({
+    children,
+    className,
+  }: {
+    children: React.ReactNode;
+    className?: string;
+  }) => (
+    <div data-slot="dialog-header" className={className}>
+      {children}
+    </div>
   ),
   DialogTitle: ({ children }: { children: React.ReactNode }) => (
     <div>{children}</div>
@@ -136,5 +152,9 @@ describe("PricingMatchDialog", () => {
     expect(markup).toContain("No official match");
     expect(markup).not.toContain("GLM-5");
     expect(markup).toContain("—");
+    expect(markup).toContain('data-slot="dialog-content"');
+    expect(markup).toContain("flex max-h-[85vh]");
+    expect(markup).toContain("flex-col");
+    expect(markup).toContain("min-h-0 flex-auto overflow-y-auto");
   });
 });

@@ -113,15 +113,15 @@ export function SessionDetailDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[85vh] max-w-[calc(100vw-2rem)] gap-0 overflow-hidden border border-border/70 bg-card p-0 shadow-2xl sm:max-w-lg">
-        <DialogHeader className="border-b border-border/60 px-6 py-4">
+      <DialogContent className="flex max-h-[85vh] max-w-[calc(100vw-2rem)] flex-col gap-0 overflow-hidden border border-border/70 bg-card p-0 shadow-2xl sm:max-w-lg">
+        <DialogHeader className="shrink-0 border-b border-border/60 px-6 py-4">
           <DialogTitle>{t("detail.title")}</DialogTitle>
           <DialogDescription className="truncate">
             {`${sourceLabel} · ${modelLabel}`}
           </DialogDescription>
         </DialogHeader>
 
-        <div className="space-y-4 overflow-y-auto px-6 py-4">
+        <div className="min-h-0 flex-auto space-y-4 overflow-y-auto px-6 py-4">
           <section className="space-y-2.5 rounded-xl border border-border/60 bg-muted/20 px-4 py-3 text-sm">
             <h3 className="text-xs font-medium text-muted-foreground">
               {t("detail.sections.basic")}
