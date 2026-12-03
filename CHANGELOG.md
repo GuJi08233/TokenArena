@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.30.1](https://github.com/GuJi08233/TokenArena/compare/v0.30.0...v0.30.1) (2026-12-03)
+
+
+### Bug Fixes
+
+* track Muse usage as token-only without sessions ([6a15463](https://github.com/GuJi08233/TokenArena/commit/6a15463a62d62c18820763fb1e91db9003e73fc4))
+* **web:** align KPI cards and enable dialog vertical scrolling ([d84301b](https://github.com/GuJi08233/TokenArena/commit/d84301bfd0373c6409a2372de1ef1a7e1ca1546b))
+
 ## [0.30.0](https://github.com/GuJi08233/TokenArena/compare/v0.29.1...v0.30.0) (2026-12-03)
 
 
