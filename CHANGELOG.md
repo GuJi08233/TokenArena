@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.31.0](https://github.com/GuJi08233/TokenArena/compare/v0.30.2...v0.31.0) (2026-12-03)
+
+
+### Features
+
+* **web:** add tool and model charts to usage dashboard ([155cf2e](https://github.com/GuJi08233/TokenArena/commit/155cf2eca17096d37987f6cc95beda8ef62e009b))
+
+
+### Bug Fixes
+
+* **web:** resolve canonical and date-suffixed model pricing ([8335b8c](https://github.com/GuJi08233/TokenArena/commit/8335b8c4886b4dc406fe2a12b909c32e7740e302))
+
 ## [0.30.2](https://github.com/GuJi08233/TokenArena/compare/v0.30.1...v0.30.2) (2026-12-03)
 
 
