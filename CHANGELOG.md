@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.30.2](https://github.com/GuJi08233/TokenArena/compare/v0.30.1...v0.30.2) (2026-12-03)
+
+
+### Bug Fixes
+
+* **cli:** fold subagent sessions and omit empty Cherry Studio topics ([2bfd8bf](https://github.com/GuJi08233/TokenArena/commit/2bfd8bf468833a711cb5007cda053ac132ab358b))
+* **web:** estimate missing session costs and refine session details filtering ([32f3454](https://github.com/GuJi08233/TokenArena/commit/32f34542fe8af1710d0e9587a5e3a680c16b2e9c))
+
 ## [0.30.1](https://github.com/GuJi08233/TokenArena/compare/v0.30.0...v0.30.1) (2026-12-03)
 
 
