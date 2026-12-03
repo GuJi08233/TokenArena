@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.30.0](https://github.com/GuJi08233/TokenArena/compare/v0.29.1...v0.30.0) (2026-12-03)
+
+
+### Features
+
+* **web:** add cache hit rate display and session detail dialog ([2673eff](https://github.com/GuJi08233/TokenArena/commit/2673eff6ef3574a128ef15096be288b8cc3b0bec))
+* **web:** prioritize llm-metadata official pricing with overseas-first provider matching ([60bccc7](https://github.com/GuJi08233/TokenArena/commit/60bccc785812fe8509819b6bf05401efeb823a52))
+
 ## [0.29.1](https://github.com/GuJi08233/TokenArena/compare/v0.29.0...v0.29.1) (2026-12-02)
 
 
