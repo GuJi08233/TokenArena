@@ -298,10 +298,10 @@ struct RequestSpeedEval {
 /// - Native exact decode speed: `gen_tokens / ((duration - ttft) / 1000)` when
 ///   `!timing_estimated`, `ttft >= 0`, `decode >= 100ms`, `gen_tokens >= 100`,
 ///   `tps <= 10,000`, and not a held burst (`decode < 1000ms && ttft > 4 * decode`).
-/// - Estimated decode / whole-duration speed (displayed with `≈`):
-///   uses decode window when `timing_estimated` has `ttft` and `decode >= 1000ms`
-///   & `gen_tokens >= 100`, otherwise falls back to whole `duration >= 1000ms` &
-///   `gen_tokens >= 200`.
+/// - Session-log / estimated speed (displayed with `≈`):
+///   always divides by whole `duration` (`duration >= 1000ms` & `gen_tokens >= 200`),
+///   matching cc-switch's `speed_estimate_eligible_sql` so thinking-inclusive outputs
+///   or short tool-call tails never inflate tok/s by subtracting `ttft`.
 fn eval_request_speed(
   output_tokens: u64,
   reasoning_tokens: u64,
@@ -381,30 +381,10 @@ fn eval_request_speed(
     }
   }
 
-  // Case 2: Estimated timing with inferred TTFT and stable decode window.
-  if timing_estimated {
-    if let Some(decode) = decode_ms {
-      if decode >= SPEED_EST_MIN_DURATION_MS && gen_tokens >= SPEED_MIN_EXACT_TOKENS {
-        let tps = (gen_tokens as f64) * 1000.0 / (decode as f64);
-        if tps.is_finite() && tps > 0.0 && tps <= SPEED_MAX_TPS {
-          return RequestSpeedEval {
-            tps: Some(tps),
-            estimated: true,
-            decode_ms: Some(decode),
-            exclude_reason: None,
-          };
-        }
-        return RequestSpeedEval {
-          tps: None,
-          estimated: true,
-          decode_ms: Some(decode),
-          exclude_reason: Some("burst_or_short_window"),
-        };
-      }
-    }
-  }
-
-  // Case 3: Whole-duration estimated speed fallback (no TTFT or estimated log timestamps).
+  // Case 2: Whole-duration estimated speed (session-log imported timings or no TTFT).
+  // Never subtract `ttft` here: session-log TTFT often includes thinking/tool-call wait
+  // while `output_tokens` already counts thinking tokens, so dividing by `duration - ttft`
+  // severely inflates tok/s on short visible tails.
   if gen_tokens < SPEED_EST_MIN_TOKENS {
     return RequestSpeedEval {
       tps: None,
@@ -2187,6 +2167,13 @@ mod tests {
     let est = eval_request_speed(400, 0, Some(4000), None, true);
     assert!(est.estimated);
     assert!((est.tps.unwrap() - 100.0).abs() < 1e-6);
+
+    // Session-log timing with thinking-inclusive TTFT (e.g. Antigravity tool call):
+    // 577 tokens, dur=7569ms, ttft=7457ms -> must use whole duration (~76.2 tok/s),
+    // NOT 577 / 0.112s = 5152 tok/s.
+    let agy_est = eval_request_speed(577, 0, Some(7569), Some(7457), true);
+    assert!(agy_est.estimated);
+    assert!((agy_est.tps.unwrap() - (577.0 * 1000.0 / 7569.0)).abs() < 1e-6);
 
     // Too few tokens excluded
     let short = eval_request_speed(30, 0, Some(2000), Some(1000), false);

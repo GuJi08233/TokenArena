@@ -78,6 +78,8 @@ pub struct DesktopSettings {
   pub paused: bool,
   #[serde(default = "default_auto_refresh_interval_ms")]
   pub auto_refresh_interval_ms: u64,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub dismissed_rebuild_hint_at: Option<String>,
 }
 
 impl Default for DesktopSettings {
@@ -90,6 +92,7 @@ impl Default for DesktopSettings {
       theme: default_theme(),
       paused: false,
       auto_refresh_interval_ms: DEFAULT_AUTO_REFRESH_INTERVAL_MS,
+      dismissed_rebuild_hint_at: None,
     }
   }
 }
@@ -99,6 +102,16 @@ impl Default for DesktopSettings {
 pub struct SyncLastResult {
   pub buckets: u64,
   pub sessions: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingRebuildHint {
+  #[serde(default)]
+  pub removed_buckets: u64,
+  #[serde(default)]
+  pub removed_sessions: u64,
+  pub detected_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -122,6 +135,8 @@ pub struct SyncState {
   pub last_source: Option<String>,
   #[serde(default)]
   pub last_success_at: Option<String>,
+  #[serde(default)]
+  pub pending_rebuild_hint: Option<PendingRebuildHint>,
 }
 
 impl Default for SyncState {
@@ -136,6 +151,7 @@ impl Default for SyncState {
       last_result: None,
       last_source: None,
       last_success_at: None,
+      pending_rebuild_hint: None,
     }
   }
 }
@@ -436,6 +452,7 @@ mod tests {
       theme: "dark".to_string(),
       paused: true,
       auto_refresh_interval_ms: 30_000,
+      dismissed_rebuild_hint_at: Some("2026-12-05T12:00:00.000Z".to_string()),
     };
     save_desktop_settings_to(&path, &settings).unwrap();
     let loaded = load_desktop_settings_from(&path);

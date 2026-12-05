@@ -50,9 +50,15 @@ export async function saveUploadConfig(input: {
 }
 
 export async function saveDesktopSettings(
-  input: Omit<DesktopSettings, "uploadEnabled">,
+  input: Omit<DesktopSettings, "uploadEnabled" | "dismissedRebuildHintAt">,
 ): Promise<BootstrapState> {
   return invoke<BootstrapState>("save_desktop_settings", { input });
+}
+
+export async function dismissRebuildHint(
+  detectedAt: string,
+): Promise<BootstrapState> {
+  return invoke<BootstrapState>("dismiss_rebuild_hint", { detectedAt });
 }
 
 export async function openExternalUrl(url: string): Promise<void> {

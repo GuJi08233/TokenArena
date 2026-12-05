@@ -337,6 +337,10 @@ export function SettingsPage({
                     错误：{bootstrap.syncState.lastError}
                   </div>
                 )}
+                <div className="text-[11px] text-slate-400">
+                  「重建快照」会以本机完整日志覆盖本设备云端记录，仅在升级解析器、项目归属变更或
+                  Web 端出现叠加偏差时推荐按需执行，不建议本机日志不全时使用。
+                </div>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">

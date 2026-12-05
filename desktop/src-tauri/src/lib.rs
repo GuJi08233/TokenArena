@@ -167,6 +167,7 @@ fn save_desktop_settings(
       theme,
       paused: input.paused,
       auto_refresh_interval_ms,
+      dismissed_rebuild_hint_at: rt.desktop_settings.dismissed_rebuild_hint_at.clone(),
     };
     rt.desktop_settings.clone()
   };
@@ -176,6 +177,23 @@ fn save_desktop_settings(
   refresh_tray(&app);
   let _ = app.emit("state-changed", ());
 
+  Ok(state.bootstrap_state(&app.package_info().version.to_string()))
+}
+
+#[tauri::command]
+fn dismiss_rebuild_hint(
+  app: AppHandle,
+  state: tauri::State<'_, AppState>,
+  detected_at: String,
+) -> Result<BootstrapState, String> {
+  let next_desktop = {
+    let mut rt = state.runtime.lock().unwrap();
+    rt.desktop_settings.dismissed_rebuild_hint_at = Some(detected_at);
+    rt.desktop_settings.clone()
+  };
+  state.mark_self_write();
+  save_desktop_settings_to(&get_desktop_config_path(), &next_desktop)?;
+  let _ = app.emit("state-changed", ());
   Ok(state.bootstrap_state(&app.package_info().version.to_string()))
 }
 
@@ -307,6 +325,7 @@ pub fn run() {
       verify_api_key,
       save_upload_config,
       save_desktop_settings,
+      dismiss_rebuild_hint,
       open_external_url,
       open_config_dir,
       query_usage_overview,

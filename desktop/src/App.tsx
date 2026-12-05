@@ -1,6 +1,7 @@
-import { BarChart3, Settings } from "lucide-react";
+import { AlertTriangle, BarChart3, RotateCcw, Settings, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  dismissRebuildHint,
   getBootstrapState,
   onStateChanged,
   onSyncProgress,
@@ -38,6 +39,7 @@ export function App() {
     null,
   );
   const [actionError, setActionError] = useState<string | null>(null);
+  const [confirmBannerRebuild, setConfirmBannerRebuild] = useState(false);
 
   const bootstrapRef = useRef<BootstrapState | null>(null);
   bootstrapRef.current = bootstrap;
@@ -106,6 +108,7 @@ export function App() {
     async (rebuild = false) => {
       setActionError(null);
       setSyncProgress(null);
+      setConfirmBannerRebuild(false);
       try {
         await triggerSync(rebuild);
         await reloadBootstrap();
@@ -117,6 +120,16 @@ export function App() {
     },
     [reloadBootstrap],
   );
+
+  const handleDismissRebuildHint = useCallback(async (detectedAt: string) => {
+    try {
+      const next = await dismissRebuildHint(detectedAt);
+      setBootstrap(next);
+      setConfirmBannerRebuild(false);
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : String(error));
+    }
+  }, []);
 
   useEffect(() => {
     let mounted = true;
@@ -237,6 +250,15 @@ export function App() {
       ? `${formatCompactTokens(bootstrap.todayTokens)} tokens`
       : "待刷新";
 
+  const activeRebuildHint =
+    bootstrap.desktopSettings.uploadEnabled &&
+    bootstrap.sharedConfig.hasApiKey &&
+    bootstrap.syncState.pendingRebuildHint &&
+    bootstrap.syncState.pendingRebuildHint.detectedAt !==
+      bootstrap.desktopSettings.dismissedRebuildHintAt
+      ? bootstrap.syncState.pendingRebuildHint
+      : null;
+
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
       <header className="sticky top-0 z-20 border-b border-slate-200 bg-white/95 px-5 py-2.5 backdrop-blur-sm dark:border-slate-800 dark:bg-slate-900/95">
@@ -276,6 +298,73 @@ export function App() {
         {actionError && (
           <div className="mb-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/50 dark:text-rose-300">
             {actionError}
+          </div>
+        )}
+
+        {activeRebuildHint && (
+          <div className="mb-3 flex flex-wrap items-start justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50/90 px-3.5 py-2.5 text-xs text-amber-950 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
+            <div className="flex min-w-0 flex-1 items-start gap-2">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+              <div className="leading-relaxed">
+                <span className="font-semibold">
+                  检测到云端快照可能存在旧数据叠加：
+                </span>
+                近期增量同步发现{" "}
+                <span className="font-mono font-semibold">
+                  {activeRebuildHint.removedBuckets}
+                </span>{" "}
+                个旧聚合桶
+                {activeRebuildHint.removedSessions > 0
+                  ? `（及 ${activeRebuildHint.removedSessions} 条旧会话）`
+                  : ""}
+                已变更为新归属（常见于版本升级后项目名由{" "}
+                <code className="font-mono">unknown</code> 更新为真实项目）。
+                普通增量同步默认保留云端历史以避免误删，若确认本机日志完整，建议执行一次「重建云端快照」以校准
+                Web 端统计。
+              </div>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {!confirmBannerRebuild ? (
+                <button
+                  type="button"
+                  disabled={bootstrap.syncRunning}
+                  onClick={() => setConfirmBannerRebuild(true)}
+                  className="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-amber-500 disabled:opacity-50"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  {bootstrap.syncRunning ? "同步中..." : "重建云端快照"}
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    disabled={bootstrap.syncRunning}
+                    onClick={() => void handleSyncNow(true)}
+                    className="rounded-lg bg-amber-700 px-2.5 py-1 text-xs font-medium text-white hover:bg-amber-600 disabled:opacity-50"
+                  >
+                    确认覆盖远端快照
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmBannerRebuild(false)}
+                    className="rounded-lg border border-amber-300 px-2 py-1 text-xs text-amber-800 hover:bg-amber-100 dark:border-amber-800 dark:text-amber-300 dark:hover:bg-amber-900/40"
+                  >
+                    取消
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                title="暂不处理"
+                aria-label="暂不处理"
+                onClick={() =>
+                  void handleDismissRebuildHint(activeRebuildHint.detectedAt)
+                }
+                className="rounded-md p-1 text-amber-700/80 hover:bg-amber-200/60 hover:text-amber-950 dark:text-amber-400/80 dark:hover:bg-amber-900/50 dark:hover:text-amber-100"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
         )}
 

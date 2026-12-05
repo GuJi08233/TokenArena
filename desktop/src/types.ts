@@ -255,6 +255,13 @@ export interface DesktopSettings {
   theme: ThemePreference;
   paused: boolean;
   autoRefreshIntervalMs: number;
+  dismissedRebuildHintAt?: string | null;
+}
+
+export interface PendingRebuildHint {
+  removedBuckets: number;
+  removedSessions: number;
+  detectedAt: string;
 }
 
 export interface SyncState {
@@ -270,6 +277,7 @@ export interface SyncState {
   } | null;
   lastSource?: string | null;
   lastSuccessAt?: string | null;
+  pendingRebuildHint?: PendingRebuildHint | null;
 }
 
 export interface BootstrapState {
