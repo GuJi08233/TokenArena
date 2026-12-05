@@ -224,6 +224,8 @@ ID 哈希、模型名规范化与原子写入。若宿主机能直达数据库 s
 | `OMB_DATA_DIR` | OpenMausBot | `~/.openmausbot` |
 | `LIVEAGENT_HOME` / `K_BRAIN_HOME` | LiveAgent | `~/.liveagent/data-dir.json`，再回退 `~/.liveagent` |
 | `T3CODE_HOME` | Antigravity CLI | `~/.t3` |
+| `TOKEN_ARENA_CRUSH_HOME` | Crush | `~/.local/share/crush`（读取其 `projects.json`） |
+| `TOKEN_ARENA_CRUSH_DATA_DIR` | Crush | 直接指定项目数据目录（读取其 `crush.db`） |
 
 WorkBuddy AI 固定读取 `~/.workbuddy-ai/projects`；Alma 与 CatPaw 使用各应用的标准用户数据目录。
 

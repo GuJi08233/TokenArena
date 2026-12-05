@@ -267,6 +267,20 @@ Web 只读统计将 `snow` 与 `snow-app` 汇总为 **Snow**，工具筛选同�
   SQLite/Protobuf，也不补计时。
 - 三者实现 `listSourceFiles()`；损坏行返回 `partial`，不会以空结果覆盖历史。
 
+### SQLite 快照计数：Crush
+
+- `crush` 读取全局 `~/.local/share/crush/projects.json`（Windows 为
+  `%LOCALAPPDATA%\crush`）索引到的各项目 `crush.db`，可用
+  `TOKEN_ARENA_CRUSH_HOME`（索引目录）或 `TOKEN_ARENA_CRUSH_DATA_DIR`
+  （单个数据目录）覆盖。两个变量都不需要配置到 Web 服务容器中。
+- Crush 的 `sessions` 表只保存快照计数：`prompt_tokens` 是最后一轮的完整上下文
+  （input + cache read + cache write），`completion_tokens` 是最后一轮输出，
+  每轮请求后整体覆盖，无逐轮账本，也不拆 reasoning 与缓存分桶。解析器把快照
+  作为一条会话级用量计入最后一条 assistant 消息的时刻，使 30 分钟桶落在会话
+  实际结束的位置；无计数的会话只产生会话事件。口径与 Crush 自身统计一致，
+  但不含已被覆盖的历史轮次——这是本地存储不保留的信息，不做估算。
+- 见 [crush.ts](../cli/src/parsers/crush.ts)。
+
 ### SQLite 与混合存储：Devin CLI、Alma、OpenMausBot、CatPaw
 
 - `devin` 同时发现 `sessions.db` 与 `sessions/<id>/log.jsonl`，同一会话两种存储并存时

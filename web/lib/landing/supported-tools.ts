@@ -8,6 +8,7 @@
 export const SUPPORTED_TOOLS = [
   { id: "claude-code", name: "Claude Code" },
   { id: "codex", name: "Codex CLI" },
+  { id: "crush", name: "Crush" },
   { id: "cursor", name: "Cursor" },
   { id: "gemini-cli", name: "Gemini CLI" },
   { id: "copilot-cli", name: "GitHub Copilot CLI" },
