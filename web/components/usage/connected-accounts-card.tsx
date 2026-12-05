@@ -179,18 +179,11 @@ export function ConnectedAccountsCard({
     setError(null);
 
     try {
-      const payload =
-        provider.kind === "social"
-          ? await postAuthAction("/link-social", {
-              provider: provider.id,
-              callbackURL: "/settings/authentication",
-              errorCallbackURL: "/settings/authentication",
-            })
-          : await postAuthAction("/oauth2/link", {
-              providerId: provider.id,
-              callbackURL: "/settings/authentication",
-              errorCallbackURL: "/settings/authentication",
-            });
+      const payload = await postAuthAction("/link-social", {
+        provider: provider.id,
+        callbackURL: "/settings/authentication",
+        errorCallbackURL: "/settings/authentication",
+      });
 
       if (typeof payload.url === "string" && payload.url) {
         window.location.assign(payload.url);

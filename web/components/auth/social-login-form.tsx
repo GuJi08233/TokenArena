@@ -65,19 +65,11 @@ export function SocialLoginForm({
     setFormError(null);
 
     try {
-      if (provider.kind === "social") {
-        await authClient.signIn.social({
-          provider: provider.id,
-          callbackURL,
-          newUserCallbackURL,
-        });
-      } else {
-        await authClient.signIn.oauth2({
-          providerId: provider.id,
-          callbackURL,
-          newUserCallbackURL,
-        });
-      }
+      await authClient.signIn.social({
+        provider: provider.id,
+        callbackURL,
+        newUserCallbackURL,
+      });
     } catch (error) {
       setFormError(getAuthErrorMessage(error, t("login.errors.default")));
     } finally {

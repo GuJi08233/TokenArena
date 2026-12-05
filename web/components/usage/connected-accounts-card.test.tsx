@@ -192,7 +192,7 @@ describe("ConnectedAccountsCard", () => {
     expect(mocks.assign).toHaveBeenCalledWith("https://github.com/login/oauth");
   });
 
-  it("starts generic OAuth provider linking with providerId", async () => {
+  it("starts generic OAuth provider linking via link-social", async () => {
     fetchMock.mockResolvedValue({
       ok: true,
       json: async () => ({ url: "https://gitlab.example/oauth" }),
@@ -214,10 +214,10 @@ describe("ConnectedAccountsCard", () => {
     });
 
     expect(fetchMock).toHaveBeenCalledWith(
-      "/api/auth/oauth2/link",
+      "/api/auth/link-social",
       expect.objectContaining({
         body: JSON.stringify({
-          providerId: "gitlab",
+          provider: "gitlab",
           callbackURL: "/settings/authentication",
           errorCallbackURL: "/settings/authentication",
         }),

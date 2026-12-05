@@ -366,7 +366,8 @@ describe("GitHub OAuth sign-in", () => {
     };
 
     // Presence alone must not create a passwordless session; UV adds bit 2.
-    expect((await authenticate(0x01)).status).toBe(401);
+    // @better-auth/passkey 1.7 enforces requireUserVerification at verification time (400).
+    expect((await authenticate(0x01)).status).toBe(400);
     expect(mocks.db.session).toHaveLength(1);
     const authenticated = await authenticate(0x05);
     expect(authenticated.status).toBe(200);
@@ -520,22 +521,26 @@ describe("GitLab OAuth account linking", () => {
 
   async function signInWithGitLab() {
     const signIn = await auth.handler(
-      new Request(`${BASE_URL}/api/auth/sign-in/oauth2`, {
+      new Request(`${BASE_URL}/api/auth/sign-in/social`, {
         method: "POST",
         headers: { "content-type": "application/json", origin: BASE_URL },
         body: JSON.stringify({
-          providerId: "gitlab",
+          provider: "gitlab",
           callbackURL: "/zh/usage",
           errorCallbackURL: "/zh/login",
         }),
       }),
     );
     const { url } = (await signIn.json()) as { url: string };
-    const state = new URL(url).searchParams.get("state");
+    const authUrl = new URL(url);
+    expect(authUrl.searchParams.get("redirect_uri")).toBe(
+      `${BASE_URL}/api/auth/oauth2/callback/gitlab`,
+    );
+    const state = authUrl.searchParams.get("state");
 
     return auth.handler(
       new Request(
-        `${BASE_URL}/api/auth/oauth2/callback/gitlab?code=test-code&state=${state}`,
+        `${BASE_URL}/api/auth/callback/gitlab?code=test-code&state=${state}`,
         { headers: { cookie: toCookieHeader(signIn) } },
       ),
     );
@@ -613,22 +618,26 @@ describe("Linux.do OAuth sign-up", () => {
 
   async function signInWithLinuxdo() {
     const signIn = await auth.handler(
-      new Request(`${BASE_URL}/api/auth/sign-in/oauth2`, {
+      new Request(`${BASE_URL}/api/auth/sign-in/social`, {
         method: "POST",
         headers: { "content-type": "application/json", origin: BASE_URL },
         body: JSON.stringify({
-          providerId: "linuxdo",
+          provider: "linuxdo",
           callbackURL: "/zh/usage",
           errorCallbackURL: "/zh/login",
         }),
       }),
     );
     const { url } = (await signIn.json()) as { url: string };
-    const state = new URL(url).searchParams.get("state");
+    const authUrl = new URL(url);
+    expect(authUrl.searchParams.get("redirect_uri")).toBe(
+      `${BASE_URL}/api/auth/oauth2/callback/linuxdo`,
+    );
+    const state = authUrl.searchParams.get("state");
 
     return auth.handler(
       new Request(
-        `${BASE_URL}/api/auth/oauth2/callback/linuxdo?code=test-code&state=${state}`,
+        `${BASE_URL}/api/auth/callback/linuxdo?code=test-code&state=${state}`,
         { headers: { cookie: toCookieHeader(signIn) } },
       ),
     );

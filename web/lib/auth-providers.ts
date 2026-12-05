@@ -1,5 +1,8 @@
-import type { OAuth2Tokens, OAuth2UserInfo } from "better-auth/oauth2";
-import type { GenericOAuthConfig } from "better-auth/plugins/generic-oauth";
+import type { OAuth2Tokens } from "better-auth/oauth2";
+import type {
+  GenericOAuthConfig,
+  GenericOAuthUserInfo,
+} from "better-auth/plugins/generic-oauth";
 import { toUsernameCandidate } from "./auth-username.server";
 
 type ProviderEnvName =
@@ -45,7 +48,7 @@ type OAuth2ProviderDefinition = ProviderBase & {
   getUserInfo?: (
     tokens: OAuth2Tokens,
     env?: NodeJS.ProcessEnv,
-  ) => Promise<OAuth2UserInfo | null>;
+  ) => Promise<GenericOAuthUserInfo | null>;
   mapProfileToUser?: (profile: Record<string, unknown>) => {
     name?: string;
     username?: string;

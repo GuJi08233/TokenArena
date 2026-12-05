@@ -175,7 +175,16 @@ export const auth = betterAuth({
   plugins: [
     nextCookies(),
     genericOAuth({
-      config: isProduction ? getEnabledOAuth2ProviderConfigs() : [],
+      config: isProduction
+        ? getEnabledOAuth2ProviderConfigs().map((provider) => ({
+            ...provider,
+            // Preserve the legacy /api/auth/oauth2/callback/:id URI registered on
+            // existing GitLab / Linux.do / Watcha OAuth apps across better-auth 1.7.
+            redirectURI:
+              provider.redirectURI ??
+              `${baseURL.replace(/\/+$/, "")}/api/auth/oauth2/callback/${provider.providerId}`,
+          }))
+        : [],
     }),
     passkey({
       rpName: "Token Arena",
