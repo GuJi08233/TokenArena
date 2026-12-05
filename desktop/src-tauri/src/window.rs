@@ -1,0 +1,70 @@
+use crate::config::AppState;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+
+pub fn spawn_ensure_main_window(app: AppHandle) {
+  tauri::async_runtime::spawn(async move {
+    let _ = ensure_main_window(&app);
+  });
+}
+
+pub fn ensure_main_window(app: &AppHandle) -> Result<(), String> {
+  if let Some(window) = app.get_webview_window("main") {
+    let _ = window.unminimize();
+    let _ = window.show();
+    let _ = window.set_focus();
+    return Ok(());
+  }
+
+  let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+    .title("TokenArena")
+    .inner_size(940.0, 640.0)
+    .min_inner_size(760.0, 520.0)
+    .decorations(true)
+    .visible(false)
+    .center();
+
+  let window = builder
+    .build()
+    .map_err(|e| format!("Failed to build main window: {e}"))?;
+
+  let app_handle = app.clone();
+  window.on_window_event(move |event| {
+    if let WindowEvent::CloseRequested { .. } = event {
+      let state = app_handle.state::<AppState>();
+      if state.is_quitting.load(Ordering::SeqCst) {
+        return;
+      }
+
+      let close_to_tray = state
+        .runtime
+        .lock()
+        .map(|rt| rt.desktop_settings.close_to_tray)
+        .unwrap_or(true);
+
+      if close_to_tray {
+        // Let the window close naturally so WebView2 is destroyed and memory is freed.
+        // `RunEvent::ExitRequested` keeps the tray process alive.
+        return;
+      }
+
+      state.is_quitting.store(true, Ordering::SeqCst);
+      app_handle.exit(0);
+    }
+  });
+
+  // Safety fallback in case the frontend misses `show_main_window` on startup.
+  let fallback_handle = app.clone();
+  tauri::async_runtime::spawn(async move {
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    if let Some(win) = fallback_handle.get_webview_window("main") {
+      if !win.is_visible().unwrap_or(true) {
+        let _ = win.show();
+        let _ = win.set_focus();
+      }
+    }
+  });
+
+  Ok(())
+}

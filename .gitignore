@@ -14,3 +14,6 @@ build
 !.env.example
 .agents/
 .claude/
+desktop/src-tauri/target/
+desktop/src-tauri/binaries/*.exe
+desktop/src-tauri/gen/

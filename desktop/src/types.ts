@@ -1,0 +1,298 @@
+export type UsageRangePreset =
+  | "today"
+  | "24h"
+  | "7d"
+  | "14d"
+  | "30d"
+  | "all"
+  | "custom";
+
+export type HeroMetric = "tokens" | "requests" | "hitRate" | "speed" | "ttft";
+
+export interface UsageFilter {
+  preset: UsageRangePreset;
+  customStartDate?: string;
+  customEndDate?: string;
+  source?: string;
+  model?: string;
+  project?: string;
+  sessionId?: string;
+  search?: string;
+}
+
+export interface OverviewSummary {
+  totalTokens: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  cacheCreationTokens: number;
+  reasoningTokens: number;
+  cacheHitRate: number | null;
+  requestCount: number;
+  sessionCount: number;
+  activeDays: number;
+  avgTokensPerRequest: number | null;
+  hasExactRequests: boolean;
+  medianTps: number | null;
+  speedIsEstimated: boolean;
+  speedSampleCount: number;
+  medianTtftMs: number | null;
+  ttftIsEstimated: boolean;
+  ttftSampleCount: number;
+  avgDurationMs: number | null;
+  timedRequestCount: number;
+}
+
+export interface TrendPoint {
+  key: string;
+  label: string;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  cacheCreationTokens: number;
+  reasoningTokens: number;
+  totalTokens: number;
+  requests: number;
+  hitRate: number | null;
+  medianTps: number | null;
+  speedIsEstimated: boolean;
+  speedSampleCount: number;
+  medianTtftMs: number | null;
+  ttftIsEstimated: boolean;
+  avgDurationMs: number | null;
+}
+
+export interface FilterOptionItem {
+  value: string;
+  label: string;
+  totalTokens: number;
+}
+
+export interface FilterOptions {
+  tools: FilterOptionItem[];
+  models: FilterOptionItem[];
+  projects: FilterOptionItem[];
+}
+
+export interface UsageOverviewResponse {
+  hasData: boolean;
+  isHourly: boolean;
+  generatedAt: string | null;
+  rawRetentionDays: number;
+  summary: OverviewSummary;
+  trends: TrendPoint[];
+  filterOptions: FilterOptions;
+}
+
+export interface HeatmapDay {
+  date: string;
+  tokens: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  cacheCreationTokens: number;
+  reasoningTokens: number;
+  requests: number;
+  hitRate: number | null;
+}
+
+export interface UsageHeatmapResponse {
+  from: string;
+  to: string;
+  days: HeatmapDay[];
+}
+
+export interface RequestLogItem {
+  id: number;
+  tsMs: number;
+  source: string;
+  toolName: string;
+  model: string;
+  project: string;
+  sessionId: string | null;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  cacheCreationTokens: number;
+  reasoningTokens: number;
+  totalTokens: number;
+  cacheHitRate: number | null;
+  durationMs: number | null;
+  ttftMs: number | null;
+  decodeMs: number | null;
+  timingEstimated: boolean;
+  tps: number | null;
+  speedIsEstimated: boolean;
+  speedExcludeReason: string | null;
+}
+
+export interface RequestLogsResponse {
+  items: RequestLogItem[];
+  total: number;
+  page: number;
+  pageSize: number;
+}
+
+export interface RequestSessionSummary {
+  sessionId: string;
+  requestCount: number;
+  totalTokens: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  cacheCreationTokens: number;
+  reasoningTokens: number;
+  firstTsMs: number;
+  lastTsMs: number;
+  models: string[];
+  medianTps: number | null;
+  speedIsEstimated: boolean;
+  medianTtftMs: number | null;
+  totalDurationMs: number;
+}
+
+export interface RequestDetailResponse {
+  request: RequestLogItem;
+  sessionSummary: RequestSessionSummary | null;
+}
+
+export interface SessionModelUsageItem {
+  model: string;
+  inputTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  cachedTokens: number;
+  cacheCreationTokens: number;
+  totalTokens: number;
+}
+
+export interface SessionLogItem {
+  id: number;
+  source: string;
+  toolName: string;
+  project: string;
+  sessionHash: string;
+  sessionId: string | null;
+  firstMessageMs: number;
+  lastMessageMs: number;
+  durationSeconds: number;
+  activeSeconds: number;
+  messageCount: number;
+  userMessageCount: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  cacheCreationTokens: number;
+  reasoningTokens: number;
+  totalTokens: number;
+  primaryModel: string;
+  modelUsages: SessionModelUsageItem[];
+  cacheHitRate: number | null;
+  medianTps: number | null;
+  speedIsEstimated: boolean;
+  medianTtftMs: number | null;
+  ttftIsEstimated: boolean;
+  timedDurationMs: number;
+}
+
+export interface SessionsResponse {
+  items: SessionLogItem[];
+  total: number;
+  page: number;
+  pageSize: number;
+}
+
+export interface DimensionStatRow {
+  key: string;
+  label: string;
+  requests: number;
+  sessions: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  cacheCreationTokens: number;
+  reasoningTokens: number;
+  totalTokens: number;
+  cacheHitRate: number | null;
+  avgTokensPerRequest: number | null;
+  sharePct: number;
+  medianTps: number | null;
+  speedIsEstimated: boolean;
+  speedSampleCount: number;
+  medianTtftMs: number | null;
+  ttftIsEstimated: boolean;
+  avgDurationMs: number | null;
+}
+
+export interface ToolStatusRow {
+  id: string;
+  name: string;
+  detected: boolean;
+  buckets: number;
+  sessions: number;
+  requests: number;
+  totalTokens: number;
+  cached: boolean;
+  failed: boolean;
+}
+
+export interface SharedConfigView {
+  hasApiKey: boolean;
+  apiKey: string;
+  maskedApiKey: string;
+  apiUrl: string;
+  syncIntervalMs: number;
+  configPath: string;
+}
+
+export type ThemePreference = "system" | "light" | "dark";
+
+export interface DesktopSettings {
+  uploadEnabled: boolean;
+  autoStart: boolean;
+  startMinimized: boolean;
+  closeToTray: boolean;
+  theme: ThemePreference;
+  paused: boolean;
+  autoRefreshIntervalMs: number;
+}
+
+export interface SyncState {
+  status: string;
+  pid?: number | null;
+  lastAttemptAt?: string | null;
+  lastCompletedAt?: string | null;
+  lastError?: string | null;
+  lastFailureAt?: string | null;
+  lastResult?: {
+    buckets: number;
+    sessions: number;
+  } | null;
+  lastSource?: string | null;
+  lastSuccessAt?: string | null;
+}
+
+export interface BootstrapState {
+  appVersion: string;
+  sharedConfig: SharedConfigView;
+  desktopSettings: DesktopSettings;
+  syncState: SyncState;
+  lastRefreshedAt: string | null;
+  todayTokens: number | null;
+  syncRunning: boolean;
+  scanRunning: boolean;
+}
+
+export type SyncProgressEvent =
+  | {
+      type: "stage";
+      stage: "scanning" | "settings" | "uploading" | "completed" | "skipped";
+      message?: string;
+    }
+  | {
+      type: "progress";
+      sentBytes: number;
+      totalBytes: number;
+      batch: number;
+      totalBatches: number;
+    };

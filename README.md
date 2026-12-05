@@ -59,6 +59,14 @@ tokenarena service uninstall  # 卸载服务
 > - macOS 使用用户级 `launchd` Agent：`~/Library/LaunchAgents/com.guji.tokenarena.plist`
 > `tokenarena init` 在支持的环境中会自动询问是否设置此服务。
 
+### Windows 桌面端（轻量托盘版）
+
+Windows 用户无需常驻终端窗口，可直接从 [GitHub Releases](https://github.com/GuJi08233/TokenArena/releases) 下载 `TokenArena_<version>_x64-setup.exe` 安装：
+
+- **轻量托盘常驻 & 开机自启**：关窗自动释放 WebView 渲染内存，托盘极低占用，支持静默开机自启与休眠唤醒补传。
+- **本地深度用量分析**：本地 SQLite 保留近 90 天逐条请求明细、真实项目名、生成速率（`tok/s`）、首字延迟（TTFT）、请求耗时、会话分析、53 周热力图及柱状图/曲线图切换，支持自动刷新。
+- **配置互通 & 隐私边界**：与 CLI 共用 `~/.config/tokenarena/config.json`，可纯离线使用，开启上报时仍仅上传脱敏后的 30 分钟聚合桶与哈希标识。
+
 ## 本地部署
 
 ### Docker 部署（推荐）
@@ -102,7 +110,9 @@ pnpm migrate      # 部署 Prisma 数据库迁移
 pnpm db:seed      # 生成一些 mock user 数据，用于开发
 pnpm dev:web      # 启动 Web 仪表盘
 pnpm dev:cli      # 启动 CLI 开发模式
+pnpm dev:desktop  # 启动 Tauri 桌面端开发模式
 pnpm build:cli    # 构建 CLI 工具
+pnpm build:desktop # 构建 Windows 桌面端 NSIS 安装包
 TOKEN_ARENA_API_URL=http://localhost:3000 node cli/dist/index.js init
 ```
 

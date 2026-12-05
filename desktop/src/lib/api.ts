@@ -1,0 +1,130 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type {
+  BootstrapState,
+  DesktopSettings,
+  DimensionStatRow,
+  RequestDetailResponse,
+  RequestLogsResponse,
+  SessionsResponse,
+  SyncProgressEvent,
+  ToolStatusRow,
+  UsageFilter,
+  UsageHeatmapResponse,
+  UsageOverviewResponse,
+} from "../types";
+
+export async function getBootstrapState(): Promise<BootstrapState> {
+  return invoke<BootstrapState>("get_bootstrap_state");
+}
+
+export async function showMainWindow(): Promise<void> {
+  return invoke("show_main_window");
+}
+
+export async function refreshUsage(): Promise<unknown> {
+  return invoke("refresh_usage");
+}
+
+export async function triggerSync(rebuild = false): Promise<unknown> {
+  return invoke("trigger_sync", { rebuild });
+}
+
+export async function verifyApiKey(
+  apiKey: string,
+  apiUrl: string,
+): Promise<{ valid: boolean }> {
+  return invoke<{ valid: boolean }>("verify_api_key", {
+    apiKey,
+    apiUrl,
+  });
+}
+
+export async function saveUploadConfig(input: {
+  uploadEnabled: boolean;
+  apiKey: string;
+  apiUrl: string;
+  syncIntervalMs: number;
+}): Promise<BootstrapState> {
+  return invoke<BootstrapState>("save_upload_config", { input });
+}
+
+export async function saveDesktopSettings(
+  input: Omit<DesktopSettings, "uploadEnabled">,
+): Promise<BootstrapState> {
+  return invoke<BootstrapState>("save_desktop_settings", { input });
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  return invoke("open_external_url", { url });
+}
+
+export async function openConfigDir(): Promise<void> {
+  return invoke("open_config_dir");
+}
+
+export async function queryUsageOverview(
+  filter: UsageFilter,
+): Promise<UsageOverviewResponse> {
+  return invoke<UsageOverviewResponse>("query_usage_overview", { filter });
+}
+
+export async function queryUsageHeatmap(
+  filter: UsageFilter,
+): Promise<UsageHeatmapResponse> {
+  return invoke<UsageHeatmapResponse>("query_usage_heatmap", { filter });
+}
+
+export async function queryRequestLogs(params: {
+  filter: UsageFilter;
+  sortBy: string;
+  sortDir: string;
+  page: number;
+  pageSize: number;
+}): Promise<RequestLogsResponse> {
+  return invoke<RequestLogsResponse>("query_request_logs", params);
+}
+
+export async function queryRequestDetail(
+  id: number,
+): Promise<RequestDetailResponse | null> {
+  return invoke<RequestDetailResponse | null>("query_request_detail", { id });
+}
+
+export async function querySessions(params: {
+  filter: UsageFilter;
+  sortBy: string;
+  sortDir: string;
+  page: number;
+  pageSize: number;
+}): Promise<SessionsResponse> {
+  return invoke<SessionsResponse>("query_sessions", params);
+}
+
+export async function queryDimensionStats(
+  filter: UsageFilter,
+  dimension: "model" | "tool" | "project",
+): Promise<DimensionStatRow[]> {
+  return invoke<DimensionStatRow[]>("query_dimension_stats", {
+    filter,
+    dimension,
+  });
+}
+
+export async function queryToolsStatus(): Promise<ToolStatusRow[]> {
+  return invoke<ToolStatusRow[]>("query_tools_status");
+}
+
+export function onStateChanged(cb: () => void): Promise<UnlistenFn> {
+  return listen("state-changed", () => cb());
+}
+
+export function onUsageUpdated(cb: () => void): Promise<UnlistenFn> {
+  return listen("usage-updated", () => cb());
+}
+
+export function onSyncProgress(
+  cb: (event: SyncProgressEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<SyncProgressEvent>("sync-progress", (ev) => cb(ev.payload));
+}

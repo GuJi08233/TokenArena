@@ -1,0 +1,583 @@
+import {
+  CheckCircle2,
+  CloudUpload,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  FolderOpen,
+  KeyRound,
+  RotateCcw,
+  ShieldCheck,
+} from "lucide-react";
+import { useEffect, useState } from "react";
+import {
+  openConfigDir,
+  openExternalUrl,
+  saveDesktopSettings,
+  saveUploadConfig,
+  verifyApiKey,
+} from "../lib/api";
+import { formatBytes, formatDateTime } from "../lib/format";
+import type {
+  BootstrapState,
+  SyncProgressEvent,
+  ThemePreference,
+} from "../types";
+
+interface SettingsPageProps {
+  bootstrap: BootstrapState;
+  syncProgress: SyncProgressEvent | null;
+  onStateUpdated: (next: BootstrapState) => void;
+  onSyncNow: (rebuild?: boolean) => Promise<void>;
+}
+
+const INTERVAL_OPTIONS = [
+  { label: "5 分钟", value: 5 * 60_000 },
+  { label: "15 分钟", value: 15 * 60_000 },
+  { label: "30 分钟（默认）", value: 30 * 60_000 },
+  { label: "60 分钟", value: 60 * 60_000 },
+];
+
+export function SettingsPage({
+  bootstrap,
+  syncProgress,
+  onStateUpdated,
+  onSyncNow,
+}: SettingsPageProps) {
+  const [uploadEnabled, setUploadEnabled] = useState(
+    bootstrap.desktopSettings.uploadEnabled,
+  );
+  const [apiKey, setApiKey] = useState(bootstrap.sharedConfig.apiKey);
+  const [showKey, setShowKey] = useState(false);
+  const [apiUrl, setApiUrl] = useState(bootstrap.sharedConfig.apiUrl);
+  const [syncIntervalMs, setSyncIntervalMs] = useState(
+    bootstrap.sharedConfig.syncIntervalMs,
+  );
+
+  const [verifying, setVerifying] = useState(false);
+  const [savingDesktop, setSavingDesktop] = useState(false);
+  const [confirmRebuild, setConfirmRebuild] = useState(false);
+  const [feedback, setFeedback] = useState<{
+    kind: "success" | "error";
+    text: string;
+  } | null>(null);
+
+  useEffect(() => {
+    setUploadEnabled(bootstrap.desktopSettings.uploadEnabled);
+    setApiKey(bootstrap.sharedConfig.apiKey);
+    setApiUrl(bootstrap.sharedConfig.apiUrl);
+    setSyncIntervalMs(bootstrap.sharedConfig.syncIntervalMs);
+  }, [bootstrap]);
+
+  const trimmedUrl =
+    apiUrl.trim().replace(/\/+$/, "") || "https://token.yishiguji.com";
+  const uploadReady =
+    bootstrap.desktopSettings.uploadEnabled && bootstrap.sharedConfig.hasApiKey;
+
+  async function handleSaveUpload(nextUploadEnabled = uploadEnabled) {
+    setFeedback(null);
+    const trimmedKey = apiKey.trim();
+
+    if (nextUploadEnabled && !trimmedKey) {
+      setFeedback({
+        kind: "error",
+        text: "开启定时上报前，请先填入有效的 API Key（ta_ 开头）。",
+      });
+      return;
+    }
+
+    setVerifying(true);
+    try {
+      if (trimmedKey) {
+        await verifyApiKey(trimmedKey, trimmedUrl);
+      }
+      const next = await saveUploadConfig({
+        uploadEnabled: nextUploadEnabled,
+        apiKey: trimmedKey,
+        apiUrl: trimmedUrl,
+        syncIntervalMs,
+      });
+      onStateUpdated(next);
+      setFeedback({
+        kind: "success",
+        text: trimmedKey
+          ? "API Key 校验通过并已保存到共享配置。"
+          : "已保存配置（当前为纯本地模式）。",
+      });
+    } catch (error) {
+      setFeedback({
+        kind: "error",
+        text: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      setVerifying(false);
+    }
+  }
+
+  async function handleToggleUpload(checked: boolean) {
+    setUploadEnabled(checked);
+    if (!checked) {
+      setVerifying(true);
+      setFeedback(null);
+      try {
+        const next = await saveUploadConfig({
+          uploadEnabled: false,
+          apiKey: apiKey.trim(),
+          apiUrl: trimmedUrl,
+          syncIntervalMs,
+        });
+        onStateUpdated(next);
+        setFeedback({
+          kind: "success",
+          text: "已切换为纯本地模式，后台不再定时上报。",
+        });
+      } catch (error) {
+        setFeedback({
+          kind: "error",
+          text: error instanceof Error ? error.message : String(error),
+        });
+      } finally {
+        setVerifying(false);
+      }
+    } else if (apiKey.trim()) {
+      await handleSaveUpload(true);
+    }
+  }
+
+  async function updateDesktopPref(
+    patch: Partial<{
+      autoStart: boolean;
+      startMinimized: boolean;
+      closeToTray: boolean;
+      theme: ThemePreference;
+      paused: boolean;
+      autoRefreshIntervalMs: number;
+    }>,
+  ) {
+    setSavingDesktop(true);
+    setFeedback(null);
+    try {
+      const next = await saveDesktopSettings({
+        autoStart: patch.autoStart ?? bootstrap.desktopSettings.autoStart,
+        startMinimized:
+          patch.startMinimized ?? bootstrap.desktopSettings.startMinimized,
+        closeToTray: patch.closeToTray ?? bootstrap.desktopSettings.closeToTray,
+        theme: patch.theme ?? bootstrap.desktopSettings.theme,
+        paused: patch.paused ?? bootstrap.desktopSettings.paused,
+        autoRefreshIntervalMs:
+          patch.autoRefreshIntervalMs ??
+          bootstrap.desktopSettings.autoRefreshIntervalMs,
+      });
+      onStateUpdated(next);
+    } catch (error) {
+      setFeedback({
+        kind: "error",
+        text: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      setSavingDesktop(false);
+    }
+  }
+
+  return (
+    <div className="space-y-4">
+      {feedback && (
+        <div
+          className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-xs ${
+            feedback.kind === "success"
+              ? "border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900/70 dark:bg-emerald-950/50 dark:text-emerald-300"
+              : "border-rose-200 bg-rose-50 text-rose-800 dark:border-rose-900/70 dark:bg-rose-950/50 dark:text-rose-300"
+          }`}
+        >
+          <CheckCircle2 className="h-4 w-4 shrink-0" />
+          <span>{feedback.text}</span>
+        </div>
+      )}
+
+      <section className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex items-start justify-between gap-4">
+          <div>
+            <h3 className="flex items-center gap-1.5 text-sm font-semibold text-slate-900 dark:text-slate-100">
+              <CloudUpload className="h-4 w-4 text-emerald-500" />
+              数据上报与云端同步（可选）
+            </h3>
+            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+              无需登录账号，仅使用 API Key 即可增量上报至服务端与 CLI
+              共用配置。关闭时完全离线运行。
+            </p>
+          </div>
+          <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-200">
+            <input
+              type="checkbox"
+              checked={uploadEnabled}
+              disabled={verifying}
+              onChange={(e) => void handleToggleUpload(e.target.checked)}
+              className="h-4 w-4 rounded accent-emerald-600"
+            />
+            开启定时上报
+          </label>
+        </div>
+
+        <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] leading-relaxed text-slate-600 dark:border-slate-800 dark:bg-slate-950/70 dark:text-slate-300">
+          <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+            本地与上传隐私边界：
+          </span>
+          逐条请求明细、明文项目路径与原始 Session ID 仅保存在本机{" "}
+          <code className="font-mono">desktop-analytics.sqlite</code>
+          ；云端上报严格沿用 CLI 脱敏策略，仅上传 30
+          分钟聚合桶与哈希后的项目/会话标识。
+        </div>
+
+        <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className="sm:col-span-2">
+            <label
+              htmlFor="desktop-api-key"
+              className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300"
+            >
+              API Key
+            </label>
+            <div className="flex gap-2">
+              <div className="relative flex-1">
+                <KeyRound className="pointer-events-none absolute top-2.5 left-2.5 h-3.5 w-3.5 text-slate-400" />
+                <input
+                  id="desktop-api-key"
+                  type={showKey ? "text" : "password"}
+                  value={apiKey}
+                  onChange={(e) => setApiKey(e.target.value)}
+                  placeholder="ta_..."
+                  className="w-full rounded-lg border border-slate-200 bg-slate-50 py-1.5 pr-9 pl-8 text-xs text-slate-900 outline-none focus:border-emerald-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowKey((prev) => !prev)}
+                  className="absolute top-2 right-2.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                >
+                  {showKey ? (
+                    <EyeOff className="h-3.5 w-3.5" />
+                  ) : (
+                    <Eye className="h-3.5 w-3.5" />
+                  )}
+                </button>
+              </div>
+              <button
+                type="button"
+                disabled={verifying}
+                onClick={() => void handleSaveUpload(uploadEnabled)}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+              >
+                <ShieldCheck className="h-3.5 w-3.5" />
+                {verifying ? "校验中..." : "校验并保存"}
+              </button>
+            </div>
+          </div>
+
+          <div>
+            <label
+              htmlFor="desktop-api-url"
+              className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300"
+            >
+              服务端地址
+            </label>
+            <input
+              id="desktop-api-url"
+              type="url"
+              value={apiUrl}
+              onChange={(e) => setApiUrl(e.target.value)}
+              placeholder="https://token.yishiguji.com"
+              className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs text-slate-900 outline-none focus:border-emerald-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor="desktop-sync-interval"
+              className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300"
+            >
+              自动上报间隔
+            </label>
+            <select
+              id="desktop-sync-interval"
+              value={syncIntervalMs}
+              onChange={(e) => setSyncIntervalMs(Number(e.target.value))}
+              className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs text-slate-900 outline-none focus:border-emerald-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+            >
+              {INTERVAL_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        {uploadReady && (
+          <div className="mt-4 space-y-3 border-t border-slate-100 pt-3 dark:border-slate-800">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="space-y-0.5 text-slate-600 dark:text-slate-300">
+                <div>
+                  同步状态：
+                  <span className="font-medium">
+                    {bootstrap.syncRunning
+                      ? "同步中"
+                      : bootstrap.syncState.status}
+                  </span>
+                  {bootstrap.syncState.lastSource && (
+                    <span className="ml-1.5 text-slate-400">
+                      ({bootstrap.syncState.lastSource})
+                    </span>
+                  )}
+                </div>
+                <div className="text-[11px] text-slate-400">
+                  上次成功：{formatDateTime(bootstrap.syncState.lastSuccessAt)}
+                  {bootstrap.syncState.lastResult &&
+                    ` · ${bootstrap.syncState.lastResult.buckets} buckets / ${bootstrap.syncState.lastResult.sessions} sessions`}
+                </div>
+                {bootstrap.syncState.lastError && (
+                  <div className="text-[11px] text-rose-500">
+                    错误：{bootstrap.syncState.lastError}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={bootstrap.syncRunning}
+                  onClick={() => void onSyncNow(false)}
+                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+                >
+                  {bootstrap.syncRunning ? "同步中..." : "立即上报"}
+                </button>
+
+                {!confirmRebuild ? (
+                  <button
+                    type="button"
+                    disabled={bootstrap.syncRunning}
+                    onClick={() => setConfirmRebuild(true)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs text-slate-600 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    重建快照
+                  </button>
+                ) : (
+                  <div className="inline-flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={bootstrap.syncRunning}
+                      onClick={() => {
+                        setConfirmRebuild(false);
+                        void onSyncNow(true);
+                      }}
+                      className="rounded-lg bg-amber-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-amber-500"
+                    >
+                      确认覆盖远端快照
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmRebuild(false)}
+                      className="rounded-lg border border-slate-200 px-2 py-1.5 text-xs text-slate-500 dark:border-slate-700"
+                    >
+                      取消
+                    </button>
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    void openExternalUrl(`${trimmedUrl}/leaderboard`)
+                  }
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  查看线上排行榜
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void openExternalUrl(`${trimmedUrl}/usage`)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  线上个人主页
+                </button>
+              </div>
+            </div>
+
+            {bootstrap.syncRunning && syncProgress && (
+              <div className="rounded-lg bg-slate-50 p-2.5 text-xs dark:bg-slate-950">
+                {syncProgress.type === "stage" ? (
+                  <span className="text-slate-600 dark:text-slate-300">
+                    阶段：{syncProgress.stage}
+                    {syncProgress.message ? ` · ${syncProgress.message}` : ""}
+                  </span>
+                ) : (
+                  <div className="space-y-1">
+                    <div className="flex justify-between text-[11px] tabular-nums text-slate-500">
+                      <span>
+                        上传批次 {syncProgress.batch}/
+                        {syncProgress.totalBatches}
+                      </span>
+                      <span>
+                        {formatBytes(syncProgress.sentBytes)} /{" "}
+                        {formatBytes(syncProgress.totalBytes)}
+                      </span>
+                    </div>
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                      <div
+                        style={{
+                          width: `${
+                            syncProgress.totalBytes > 0
+                              ? Math.min(
+                                  100,
+                                  Math.round(
+                                    (syncProgress.sentBytes /
+                                      syncProgress.totalBytes) *
+                                      100,
+                                  ),
+                                )
+                              : 100
+                          }%`,
+                        }}
+                        className="h-full bg-emerald-500 transition-all"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
+      <section className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+        <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+          轻量常驻与系统偏好
+        </h3>
+        <div className="mt-3 space-y-2.5 text-xs">
+          <label className="flex items-center justify-between gap-4">
+            <div>
+              <div className="font-medium text-slate-800 dark:text-slate-200">
+                开机自动启动
+              </div>
+              <div className="text-[11px] text-slate-400">
+                写入当前用户开机启动项，无需管理员权限与黑终端窗口
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={bootstrap.desktopSettings.autoStart}
+              disabled={savingDesktop}
+              onChange={(e) =>
+                void updateDesktopPref({ autoStart: e.target.checked })
+              }
+              className="h-4 w-4 rounded accent-emerald-600"
+            />
+          </label>
+
+          <label className="flex items-center justify-between gap-4">
+            <div>
+              <div className="font-medium text-slate-800 dark:text-slate-200">
+                开机自启时静默隐藏到托盘
+              </div>
+              <div className="text-[11px] text-slate-400">
+                不创建界面进程，仅在右下角托盘轻量驻留
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={bootstrap.desktopSettings.startMinimized}
+              disabled={savingDesktop}
+              onChange={(e) =>
+                void updateDesktopPref({ startMinimized: e.target.checked })
+              }
+              className="h-4 w-4 rounded accent-emerald-600"
+            />
+          </label>
+
+          <label className="flex items-center justify-between gap-4">
+            <div>
+              <div className="font-medium text-slate-800 dark:text-slate-200">
+                关闭窗口时最小化到托盘（轻量内存模式）
+              </div>
+              <div className="text-[11px] text-slate-400">
+                关闭主窗口后自动销毁 WebView 渲染进程以释放内存，点击托盘秒开
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={bootstrap.desktopSettings.closeToTray}
+              disabled={savingDesktop}
+              onChange={(e) =>
+                void updateDesktopPref({ closeToTray: e.target.checked })
+              }
+              className="h-4 w-4 rounded accent-emerald-600"
+            />
+          </label>
+
+          <div className="flex items-center justify-between gap-4 pt-1">
+            <div>
+              <div className="font-medium text-slate-800 dark:text-slate-200">
+                本地用量自动刷新间隔
+              </div>
+              <div className="text-[11px] text-slate-400">
+                仅在打开窗口期间生效，最小化到托盘后自动停止以保持极低资源占用
+              </div>
+            </div>
+            <select
+              aria-label="本地用量自动刷新间隔"
+              value={bootstrap.desktopSettings.autoRefreshIntervalMs}
+              disabled={savingDesktop}
+              onChange={(e) =>
+                void updateDesktopPref({
+                  autoRefreshIntervalMs: Number(e.target.value),
+                })
+              }
+              className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+            >
+              <option value={0}>关闭（仅手动）</option>
+              <option value={15_000}>每 15 秒</option>
+              <option value={30_000}>每 30 秒</option>
+              <option value={60_000}>每 1 分钟（默认）</option>
+              <option value={5 * 60_000}>每 5 分钟</option>
+            </select>
+          </div>
+
+          <div className="flex items-center justify-between gap-4 pt-1">
+            <div className="font-medium text-slate-800 dark:text-slate-200">
+              界面主题
+            </div>
+            <select
+              value={bootstrap.desktopSettings.theme}
+              disabled={savingDesktop}
+              onChange={(e) =>
+                void updateDesktopPref({
+                  theme: e.target.value as ThemePreference,
+                })
+              }
+              className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+            >
+              <option value="system">跟随系统</option>
+              <option value="light">浅色</option>
+              <option value="dark">深色</option>
+            </select>
+          </div>
+        </div>
+
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 text-[11px] text-slate-400 dark:border-slate-800">
+          <div className="truncate">
+            共享配置文件：{bootstrap.sharedConfig.configPath} · v
+            {bootstrap.appVersion}
+          </div>
+          <button
+            type="button"
+            onClick={() => void openConfigDir()}
+            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-200 px-2.5 py-1 text-xs text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+          >
+            <FolderOpen className="h-3.5 w-3.5" />
+            打开配置目录
+          </button>
+        </div>
+      </section>
+    </div>
+  );
+}
