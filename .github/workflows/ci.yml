@@ -149,3 +149,6 @@ jobs:
 
       - name: Build all workspaces
         run: pnpm build
+
+      - name: Build Desktop frontend
+        run: pnpm --filter ./desktop build

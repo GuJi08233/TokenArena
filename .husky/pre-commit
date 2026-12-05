@@ -3,4 +3,4 @@ if git diff --cached --name-only --diff-filter=ACMR | grep -q '^web/'; then
   git add README.md
 fi
 
-pnpm run lint:cli && pnpm run lint:web && pnpm run format:cli && pnpm run format:web
+pnpm run lint:cli && pnpm run lint:desktop && pnpm run lint:web && pnpm run format:cli && pnpm run format:desktop && pnpm run format:web

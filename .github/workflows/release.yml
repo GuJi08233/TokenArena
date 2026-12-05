@@ -70,6 +70,8 @@ jobs:
             "package.json",
             "cli/package.json",
             "web/package.json",
+            "desktop/package.json",
+            "desktop/src-tauri/tauri.conf.json",
           ];
 
           for (const file of packages) {
@@ -77,6 +79,11 @@ jobs:
             if (pkg.version !== version) {
               throw new Error(`${file} version ${pkg.version} does not match ${version}`);
             }
+          }
+          const cargoToml = fs.readFileSync("desktop/src-tauri/Cargo.toml", "utf8");
+          const cargoVersion = cargoToml.match(/^version\s*=\s*"([^"]+)"/m)?.[1];
+          if (cargoVersion !== version) {
+            throw new Error(`desktop/src-tauri/Cargo.toml version ${cargoVersion} does not match ${version}`);
           }
           NODE
 
@@ -140,6 +147,8 @@ jobs:
             "package.json",
             "cli/package.json",
             "web/package.json",
+            "desktop/package.json",
+            "desktop/src-tauri/tauri.conf.json",
           ];
 
           for (const file of packages) {
@@ -147,6 +156,11 @@ jobs:
             if (pkg.version !== version) {
               throw new Error(`${file} version ${pkg.version} does not match ${version}`);
             }
+          }
+          const cargoToml = fs.readFileSync("desktop/src-tauri/Cargo.toml", "utf8");
+          const cargoVersion = cargoToml.match(/^version\s*=\s*"([^"]+)"/m)?.[1];
+          if (cargoVersion !== version) {
+            throw new Error(`desktop/src-tauri/Cargo.toml version ${cargoVersion} does not match ${version}`);
           }
           NODE
 
@@ -244,3 +258,99 @@ jobs:
         uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: trivy-results.sarif
+
+  publish-desktop:
+    name: Publish Windows Desktop Installer
+    runs-on: windows-latest
+    needs: release
+    if: ${{ needs.release.outputs.release_created == 'true' }}
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.release.outputs.tag_name }}
+
+      - uses: pnpm/action-setup@v6
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "desktop/src-tauri -> target"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify desktop release versions
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ needs.release.outputs.tag_name }}
+          RELEASE_VERSION: ${{ needs.release.outputs.version }}
+          EXPECTED_SOURCE_SHA: ${{ github.sha }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ($env:RELEASE_TAG -ne "v$($env:RELEASE_VERSION)") {
+            throw "Release tag $env:RELEASE_TAG does not match v$($env:RELEASE_VERSION)"
+          }
+          $headSha = (git rev-parse HEAD).Trim()
+          if ($headSha -ne $env:EXPECTED_SOURCE_SHA) {
+            throw "HEAD $headSha does not match expected SHA $env:EXPECTED_SOURCE_SHA"
+          }
+          @'
+          const fs = require("node:fs");
+          const version = process.env.RELEASE_VERSION;
+          for (const file of [
+            "package.json",
+            "cli/package.json",
+            "desktop/package.json",
+            "desktop/src-tauri/tauri.conf.json",
+          ]) {
+            const actual = JSON.parse(fs.readFileSync(file, "utf8")).version;
+            if (actual !== version) {
+              throw new Error(`${file} version ${actual} does not match ${version}`);
+            }
+          }
+          const cargoToml = fs.readFileSync("desktop/src-tauri/Cargo.toml", "utf8");
+          const cargoVersion = cargoToml.match(/^version\s*=\s*"([^"]+)"/m)?.[1];
+          if (cargoVersion !== version) {
+            throw new Error(`desktop/src-tauri/Cargo.toml version ${cargoVersion} does not match ${version}`);
+          }
+          '@ | node -
+
+      - name: Build Desktop frontend
+        run: pnpm --filter ./desktop build
+
+      - name: Build standalone Windows worker sidecar
+        run: pnpm run build:desktop:worker
+
+      - name: Test Rust desktop backend
+        run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
+
+      - name: Build Windows Desktop NSIS installer
+        run: pnpm --filter ./desktop tauri build --bundles nsis
+
+      - name: Upload Windows installer to GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.release.outputs.tag_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bundleDir = "desktop/src-tauri/target/release/bundle/nsis"
+          $installer = Get-ChildItem -Path $bundleDir -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $installer) {
+            throw "No NSIS setup installer found in $bundleDir"
+          }
+          $hash = (Get-FileHash -Path $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          $shaFile = "$($installer.FullName).sha256"
+          "$hash  $($installer.Name)`n" | Set-Content -Path $shaFile -Encoding ascii -NoNewline
+          gh release upload $env:RELEASE_TAG $installer.FullName $shaFile --clobber

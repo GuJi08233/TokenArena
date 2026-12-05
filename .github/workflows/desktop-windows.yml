@@ -1,0 +1,71 @@
+name: Desktop Windows
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/desktop-windows.yml"
+      - "desktop/**"
+      - "cli/src/worker/**"
+      - "cli/scripts/**"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+    paths:
+      - ".github/workflows/desktop-windows.yml"
+      - "desktop/**"
+      - "cli/src/worker/**"
+      - "cli/scripts/**"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    name: Windows Desktop Check & Test
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: pnpm/action-setup@v6
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "desktop/src-tauri -> target"
+
+      - name: Install dependencies
+        run: pnpm install ${{ github.actor == 'dependabot[bot]' && '--no-frozen-lockfile' || '--frozen-lockfile' }}
+
+      - name: Lint and format check Desktop
+        run: pnpm run lint:desktop && pnpm run format:check:desktop
+
+      - name: Build Desktop frontend
+        run: pnpm --filter ./desktop build
+
+      - name: Build standalone Windows worker sidecar
+        run: pnpm run build:desktop:worker
+
+      - name: Test Rust desktop backend
+        run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
