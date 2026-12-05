@@ -21,9 +21,16 @@ vi.mock("next-intl", () => ({
         cost: "Est. Cost",
         totalTime: "Total Time",
         emptyCost: "No priced usage in this range.",
+        emptyHitRate: "No input-side usage in this range.",
+        hitRateBaseline: `Y-axis ${values?.floor ?? 0}% – 100%`,
+        cacheHitRate: "Cache hit rate",
+        chartTypeLabel: "Chart style",
+        "chartTypes.bar": "Bar",
+        "chartTypes.area": "Curve",
         "views.tokens": "Tokens",
         "views.cost": "Cost",
         "views.totalTime": "Time",
+        "views.hitRate": "Hit Rate",
       } as const;
 
       const heatmapMessages = {
@@ -271,5 +278,74 @@ describe("UsageVisualizationCard", () => {
 
     expect(modelMarkup).toContain("deepseek-v4.1-flash-1017");
     expect(modelMarkup).not.toContain(">Time</button>");
+    expect(modelMarkup).not.toContain(">Hit Rate</button>");
+    expect(modelMarkup).toContain("Bar");
+    expect(modelMarkup).toContain("Curve");
+  });
+
+  it("renders bar/curve switcher and cache hit rate view with baseline in trend mode", () => {
+    const areaMarkup = renderToStaticMarkup(
+      <UsageVisualizationCard
+        defaultMode="trend"
+        defaultMetricView="hitRate"
+        defaultChartType="area"
+        trendData={[
+          {
+            label: "2026-03-24",
+            start: "2026-03-24T00:00:00.000Z",
+            totalTokens: 1_000_000,
+            inputTokens: 50_000,
+            outputTokens: 50_000,
+            reasoningTokens: 0,
+            cachedTokens: 900_000,
+            cacheCreationTokens: 0,
+            estimatedCostUsd: 2.0,
+            totalSeconds: 600,
+          },
+        ]}
+        heatmapData={heatmapData}
+      />,
+    );
+
+    expect(areaMarkup).toContain("Chart style");
+    expect(areaMarkup).toContain("Bar");
+    expect(areaMarkup).toContain("Curve");
+    expect(areaMarkup).toContain("Hit Rate");
+    expect(areaMarkup).toContain("Cache hit rate");
+    expect(areaMarkup).toContain("Y-axis 90% – 100%");
+    expect(areaMarkup).toContain('aria-pressed="true"');
+
+    const emptyHitRateMarkup = renderToStaticMarkup(
+      <UsageVisualizationCard
+        defaultMode="trend"
+        defaultMetricView="hitRate"
+        trendData={[
+          {
+            label: "2026-03-24",
+            start: "2026-03-24T00:00:00.000Z",
+            totalTokens: 500,
+            inputTokens: 0,
+            outputTokens: 500,
+            reasoningTokens: 0,
+            cachedTokens: 0,
+            cacheCreationTokens: 0,
+            estimatedCostUsd: 0.1,
+            totalSeconds: 60,
+          },
+        ]}
+        heatmapData={heatmapData}
+      />,
+    );
+
+    expect(emptyHitRateMarkup).toContain("No input-side usage in this range.");
+
+    const heatmapMarkup = renderToStaticMarkup(
+      <UsageVisualizationCard
+        defaultMode="heatmap"
+        trendData={trendData}
+        heatmapData={heatmapData}
+      />,
+    );
+    expect(heatmapMarkup).not.toContain("Chart style");
   });
 });

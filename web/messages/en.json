@@ -334,7 +334,13 @@
       "views": {
         "tokens": "Tokens",
         "cost": "Cost",
-        "totalTime": "Time"
+        "totalTime": "Time",
+        "hitRate": "Hit Rate"
+      },
+      "chartTypeLabel": "Chart style",
+      "chartTypes": {
+        "bar": "Bar",
+        "area": "Curve"
       },
       "summary": {
         "tokens": "Tokens",
@@ -349,6 +355,8 @@
       "cost": "Est. Cost",
       "totalTime": "Total Time",
       "emptyCost": "No priced usage in this range.",
+      "emptyHitRate": "No input-side usage in this range to compute cache hit rate.",
+      "hitRateBaseline": "Y-axis {floor}% – 100%",
       "cacheCreation": "Cache write",
       "cacheHitRate": "Cache hit rate"
     },

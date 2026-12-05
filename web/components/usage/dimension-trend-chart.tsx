@@ -2,6 +2,8 @@
 
 import { useTranslations } from "next-intl";
 import {
+  Area,
+  AreaChart,
   Bar,
   BarChart,
   CartesianGrid,
@@ -22,6 +24,7 @@ import type {
   DimensionTrendMetric,
   DimensionTrendSeriesItem,
 } from "./dimension-trend-series";
+import type { TrendChartType } from "./trend-chart-utils";
 
 type DimensionTrendChartProps = {
   rows: DimensionTrendChartRow[];
@@ -29,6 +32,7 @@ type DimensionTrendChartProps = {
   metric: DimensionTrendMetric;
   locale: string;
   highlightedKey: string | null;
+  chartType?: TrendChartType;
 };
 
 const CHART_INITIAL_DIMENSION = {
@@ -133,6 +137,7 @@ export function DimensionTrendChart({
   metric,
   locale,
   highlightedKey,
+  chartType = "bar",
 }: DimensionTrendChartProps) {
   return (
     <ResponsiveContainer
@@ -140,48 +145,98 @@ export function DimensionTrendChart({
       height="100%"
       initialDimension={CHART_INITIAL_DIMENSION}
     >
-      <BarChart
-        data={rows}
-        margin={{ left: 8, right: 8, top: 8, bottom: 8 }}
-        barGap={0}
-        barCategoryGap="10%"
-      >
-        <CartesianGrid strokeDasharray="3 3" className="stroke-muted" />
-        <XAxis dataKey="label" minTickGap={24} tick={{ fontSize: 12 }} />
-        <YAxis
-          tick={{ fontSize: 12 }}
-          tickFormatter={(value) =>
-            formatDimensionValue(Number(value), metric, locale, true)
-          }
-        />
-        <Tooltip
-          cursor={{ fill: "var(--muted)", opacity: 0.45 }}
-          content={(props) => (
-            <DimensionTrendTooltipContent
-              {...props}
-              metric={metric}
-              locale={locale}
-            />
-          )}
-        />
-        {series.map((item, index) => {
-          const isTopSeries = index === series.length - 1;
-          const isDimmed =
-            highlightedKey !== null && highlightedKey !== item.key;
+      {chartType === "area" ? (
+        <AreaChart
+          data={rows}
+          margin={{ left: 8, right: 8, top: 8, bottom: 8 }}
+        >
+          <CartesianGrid strokeDasharray="3 3" className="stroke-muted" />
+          <XAxis dataKey="label" minTickGap={24} tick={{ fontSize: 12 }} />
+          <YAxis
+            tick={{ fontSize: 12 }}
+            tickFormatter={(value) =>
+              formatDimensionValue(Number(value), metric, locale, true)
+            }
+          />
+          <Tooltip
+            cursor={{
+              stroke: "var(--muted-foreground)",
+              strokeDasharray: "3 3",
+            }}
+            content={(props) => (
+              <DimensionTrendTooltipContent
+                {...props}
+                metric={metric}
+                locale={locale}
+              />
+            )}
+          />
+          {series.map((item) => {
+            const isDimmed =
+              highlightedKey !== null && highlightedKey !== item.key;
 
-          return (
-            <Bar
-              key={item.key}
-              dataKey={item.dataKey}
-              name={item.label}
-              stackId="dimension"
-              fill={item.color}
-              fillOpacity={isDimmed ? 0.18 : 1}
-              radius={isTopSeries ? TOP_RADIUS : SQUARE_RADIUS}
-            />
-          );
-        })}
-      </BarChart>
+            return (
+              <Area
+                key={item.key}
+                type="monotone"
+                dataKey={item.dataKey}
+                name={item.label}
+                stackId="dimension"
+                stroke={item.color}
+                strokeWidth={isDimmed ? 1 : 1.75}
+                strokeOpacity={isDimmed ? 0.25 : 1}
+                fill={item.color}
+                fillOpacity={isDimmed ? 0.08 : 0.3}
+                dot={rows.length === 1 ? { r: 3 } : false}
+                activeDot={{ r: 4 }}
+              />
+            );
+          })}
+        </AreaChart>
+      ) : (
+        <BarChart
+          data={rows}
+          margin={{ left: 8, right: 8, top: 8, bottom: 8 }}
+          barGap={0}
+          barCategoryGap="10%"
+        >
+          <CartesianGrid strokeDasharray="3 3" className="stroke-muted" />
+          <XAxis dataKey="label" minTickGap={24} tick={{ fontSize: 12 }} />
+          <YAxis
+            tick={{ fontSize: 12 }}
+            tickFormatter={(value) =>
+              formatDimensionValue(Number(value), metric, locale, true)
+            }
+          />
+          <Tooltip
+            cursor={{ fill: "var(--muted)", opacity: 0.45 }}
+            content={(props) => (
+              <DimensionTrendTooltipContent
+                {...props}
+                metric={metric}
+                locale={locale}
+              />
+            )}
+          />
+          {series.map((item, index) => {
+            const isTopSeries = index === series.length - 1;
+            const isDimmed =
+              highlightedKey !== null && highlightedKey !== item.key;
+
+            return (
+              <Bar
+                key={item.key}
+                dataKey={item.dataKey}
+                name={item.label}
+                stackId="dimension"
+                fill={item.color}
+                fillOpacity={isDimmed ? 0.18 : 1}
+                radius={isTopSeries ? TOP_RADIUS : SQUARE_RADIUS}
+              />
+            );
+          })}
+        </BarChart>
+      )}
     </ResponsiveContainer>
   );
 }

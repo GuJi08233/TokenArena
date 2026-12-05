@@ -1,12 +1,13 @@
 "use client";
 
-import { Activity } from "lucide-react";
+import { Activity, ChartColumn, ChartSpline } from "lucide-react";
 import dynamic from "next/dynamic";
 import { useLocale, useTranslations } from "next-intl";
 import { useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
+import { useLocalStorageFlag } from "@/hooks/use-local-storage-flag";
 import {
   formatDuration,
   formatPercentage,
@@ -16,12 +17,16 @@ import {
 } from "@/lib/usage/format";
 import type { TokenTrendPoint } from "@/lib/usage/types";
 import { TOKEN_TREND_SERIES } from "./token-trend-series";
-
-type TrendMetricView = "tokens" | "cost" | "totalTime";
+import {
+  TREND_CHART_CURVE_STORAGE_KEY,
+  type TrendChartType,
+  type TrendMetricView,
+} from "./trend-chart-utils";
 
 type TokenTrendCardProps = {
   data: TokenTrendPoint[];
   defaultMetricView?: TrendMetricView;
+  defaultChartType?: TrendChartType;
 };
 
 const TokenTrendChartInner = dynamic(
@@ -49,9 +54,10 @@ const TREND_VIEW_OPTIONS = [
   { value: "tokens", labelKey: "views.tokens" },
   { value: "cost", labelKey: "views.cost" },
   { value: "totalTime", labelKey: "views.totalTime" },
+  { value: "hitRate", labelKey: "views.hitRate" },
 ] as const satisfies Array<{
   value: TrendMetricView;
-  labelKey: "views.tokens" | "views.cost" | "views.totalTime";
+  labelKey: "views.tokens" | "views.cost" | "views.totalTime" | "views.hitRate";
 }>;
 
 const TOKEN_TREND_TOOLTIP_STYLES = {
@@ -112,6 +118,8 @@ function getTooltipRows(
   point: TokenTrendPoint,
   view: TrendMetricView,
 ): TokenTrendTooltipRow[] {
+  const cacheHitRate = getCacheHitRate(point);
+
   if (view === "cost") {
     return [
       { labelKey: "cost", kind: "currency", value: point.estimatedCostUsd },
@@ -128,7 +136,27 @@ function getTooltipRows(
     ];
   }
 
-  const cacheHitRate = getCacheHitRate(point);
+  if (view === "hitRate") {
+    return [
+      ...(cacheHitRate !== null
+        ? [
+            {
+              labelKey: "cacheHitRate" as const,
+              kind: "percentage" as const,
+              value: cacheHitRate,
+            },
+          ]
+        : []),
+      { labelKey: "cache", kind: "tokens", value: point.cachedTokens },
+      {
+        labelKey: "cacheCreation",
+        kind: "tokens",
+        value: point.cacheCreationTokens,
+      },
+      { labelKey: "input", kind: "tokens", value: point.inputTokens },
+      { labelKey: "total", kind: "tokens", value: point.totalTokens },
+    ];
+  }
 
   return [
     { labelKey: "total", kind: "tokens", value: point.totalTokens },
@@ -200,13 +228,28 @@ export function TokenTrendTooltipContent({
 export function TokenTrendCard({
   data,
   defaultMetricView = "tokens",
+  defaultChartType = "bar",
 }: TokenTrendCardProps) {
   const locale = useLocale();
   const t = useTranslations("usage.trend");
   // react-doctor-disable-next-line react-doctor/no-derived-useState -- metricView toggle button, initial value from prop
   const [metricView, setMetricView] =
     useState<TrendMetricView>(defaultMetricView);
+  const [storedCurve, setStoredCurve] = useLocalStorageFlag(
+    TREND_CHART_CURVE_STORAGE_KEY,
+  );
+  const [chartTypeOverride, setChartTypeOverride] =
+    useState<TrendChartType | null>(null);
+  const chartType: TrendChartType =
+    chartTypeOverride ?? (storedCurve ? "area" : defaultChartType);
+
+  const handleChartTypeChange = (next: TrendChartType) => {
+    setChartTypeOverride(next);
+    setStoredCurve(next === "area");
+  };
+
   const hasCostData = data.some((point) => point.estimatedCostUsd > 0);
+  const hasHitRateData = data.some((point) => getCacheHitRate(point) !== null);
 
   return (
     <Card>
@@ -240,6 +283,14 @@ export function TokenTrendCard({
                 />
                 <span>{t("totalTime")}</span>
               </div>
+            ) : metricView === "hitRate" ? (
+              <div className="flex shrink-0 items-center gap-2 text-sm text-muted-foreground">
+                <span
+                  className="size-3 rounded-sm"
+                  style={{ backgroundColor: "var(--chart-1)" }}
+                />
+                <span>{t("cacheHitRate")}</span>
+              </div>
             ) : (
               <div className="flex shrink-0 items-center gap-2 text-sm text-muted-foreground">
                 <span
@@ -250,18 +301,46 @@ export function TokenTrendCard({
               </div>
             )}
 
-            <div className="inline-flex shrink-0 items-center gap-1">
-              {TREND_VIEW_OPTIONS.map((view) => (
+            <div className="flex shrink-0 items-center gap-2">
+              <div className="inline-flex shrink-0 items-center gap-1">
+                {TREND_VIEW_OPTIONS.map((view) => (
+                  <Button
+                    key={view.value}
+                    type="button"
+                    size="xs"
+                    variant={metricView === view.value ? "secondary" : "ghost"}
+                    onClick={() => setMetricView(view.value)}
+                  >
+                    {t(view.labelKey)}
+                  </Button>
+                ))}
+              </div>
+
+              <fieldset
+                aria-label={t("chartTypeLabel")}
+                className="m-0 inline-flex shrink-0 items-center gap-0.5 rounded-md border border-border/70 bg-muted/40 p-0.5"
+              >
                 <Button
-                  key={view.value}
                   type="button"
                   size="xs"
-                  variant={metricView === view.value ? "secondary" : "ghost"}
-                  onClick={() => setMetricView(view.value)}
+                  aria-pressed={chartType === "bar"}
+                  variant={chartType === "bar" ? "secondary" : "ghost"}
+                  onClick={() => handleChartTypeChange("bar")}
                 >
-                  {t(view.labelKey)}
+                  <ChartColumn className="size-3.5" />
+                  <span>{t("chartTypes.bar")}</span>
                 </Button>
-              ))}
+                <Button
+                  type="button"
+                  size="xs"
+                  aria-pressed={chartType === "area"}
+                  variant={chartType === "area" ? "secondary" : "ghost"}
+                  onClick={() => handleChartTypeChange("area")}
+                >
+                  <ChartSpline className="size-3.5" />
+                  <span>{t("chartTypes.area")}</span>
+                </Button>
+              </fieldset>
             </div>
           </div>
         </div>
@@ -271,11 +350,16 @@ export function TokenTrendCard({
           <div className="flex h-72 items-center rounded-xl border border-dashed px-4 text-sm text-muted-foreground">
             {t("emptyCost")}
           </div>
+        ) : metricView === "hitRate" && !hasHitRateData ? (
+          <div className="flex h-72 items-center rounded-xl border border-dashed px-4 text-sm text-muted-foreground">
+            {t("emptyHitRate")}
+          </div>
         ) : (
           <div className="h-72 w-full min-w-0">
             <TokenTrendChartInner
               data={data}
               metricView={metricView}
+              chartType={chartType}
               locale={locale}
               t={t}
             />

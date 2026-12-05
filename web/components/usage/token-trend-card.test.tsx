@@ -18,9 +18,14 @@ vi.mock("next-intl", () => ({
       cost: "Est. Cost",
       totalTime: "Total Time",
       emptyCost: "No priced usage in this range.",
+      emptyHitRate: "No input-side usage in this range.",
+      chartTypeLabel: "Chart style",
+      "chartTypes.bar": "Bar",
+      "chartTypes.area": "Curve",
       "views.tokens": "Tokens",
       "views.cost": "Cost",
       "views.totalTime": "Time",
+      "views.hitRate": "Hit Rate",
       "summary.tokens": "Tokens",
       "summary.cost": "Cost",
       "summary.totalTime": "Time",
@@ -249,5 +254,64 @@ describe("TokenTrendCard", () => {
 
     expect(markup).toContain("Total");
     expect(markup).not.toContain("Cache hit rate");
+  });
+
+  it("supports bar/curve chart switcher and cache hit rate view & tooltip", () => {
+    const cardMarkup = renderToStaticMarkup(
+      <TokenTrendCard
+        defaultMetricView="hitRate"
+        defaultChartType="area"
+        data={[
+          {
+            label: "2026-03-24",
+            start: "2026-03-24T00:00:00.000Z",
+            totalTokens: 1000,
+            inputTokens: 100,
+            outputTokens: 100,
+            reasoningTokens: 0,
+            cachedTokens: 800,
+            cacheCreationTokens: 0,
+            estimatedCostUsd: 0.5,
+            totalSeconds: 120,
+          },
+        ]}
+      />,
+    );
+
+    expect(cardMarkup).toContain("Chart style");
+    expect(cardMarkup).toContain("Bar");
+    expect(cardMarkup).toContain("Curve");
+    expect(cardMarkup).toContain("Hit Rate");
+    expect(cardMarkup).toContain("Cache hit rate");
+
+    const tooltipMarkup = renderToStaticMarkup(
+      <TokenTrendTooltipContent
+        active
+        label="2026-03-24"
+        locale="en"
+        view="hitRate"
+        payload={[
+          {
+            payload: {
+              label: "2026-03-24",
+              start: "2026-03-24T00:00:00.000Z",
+              totalTokens: 1000,
+              inputTokens: 100,
+              outputTokens: 100,
+              cachedTokens: 800,
+              cacheCreationTokens: 0,
+              reasoningTokens: 0,
+              estimatedCostUsd: 0.5,
+              totalSeconds: 120,
+            },
+          },
+        ]}
+      />,
+    );
+
+    expect(tooltipMarkup).toContain("Cache hit rate");
+    expect(tooltipMarkup).toContain("88.9%");
+    expect(tooltipMarkup).toContain("Cache");
+    expect(tooltipMarkup).toContain("Input");
   });
 });

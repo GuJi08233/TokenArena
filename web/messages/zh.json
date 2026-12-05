@@ -334,7 +334,13 @@
       "views": {
         "tokens": "Token",
         "cost": "费用",
-        "totalTime": "时长"
+        "totalTime": "时长",
+        "hitRate": "命中率"
+      },
+      "chartTypeLabel": "图表样式",
+      "chartTypes": {
+        "bar": "柱状图",
+        "area": "曲线图"
       },
       "summary": {
         "tokens": "Tokens",
@@ -349,6 +355,8 @@
       "cost": "预估费用",
       "totalTime": "总时长",
       "emptyCost": "这个时间范围内没有可定价的模型使用数据。",
+      "emptyHitRate": "这个时间范围内暂无可计算命中率的输入数据。",
+      "hitRateBaseline": "Y 轴基线 {floor}% – 100%",
       "cacheCreation": "缓存写入",
       "cacheHitRate": "缓存命中率"
     },

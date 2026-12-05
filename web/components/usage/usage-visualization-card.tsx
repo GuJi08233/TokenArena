@@ -1,6 +1,14 @@
 "use client";
 
-import { Activity, Calendar, CalendarRange, Cpu, Wrench } from "lucide-react";
+import {
+  Activity,
+  Calendar,
+  CalendarRange,
+  ChartColumn,
+  ChartSpline,
+  Cpu,
+  Wrench,
+} from "lucide-react";
 import dynamic from "next/dynamic";
 import { useLocale, useTranslations } from "next-intl";
 import { Fragment, useState } from "react";
@@ -9,12 +17,14 @@ import { ProfileHeatmap } from "@/components/social/profile-heatmap";
 import { ProfileHeatmapMarkdownButton } from "@/components/social/profile-heatmap-markdown-button";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
+import { useLocalStorageFlag } from "@/hooks/use-local-storage-flag";
 import type { ProfileHeatmapDay } from "@/lib/social/queries";
 import {
   formatDuration,
   formatPercentage,
   formatTokenCount,
   formatUsdAmount,
+  getCacheHitRate,
 } from "@/lib/usage/format";
 import type {
   DimensionTrendData,
@@ -29,6 +39,12 @@ import {
   type DimensionTrendSeriesItem,
 } from "./dimension-trend-series";
 import { TOKEN_TREND_SERIES } from "./token-trend-series";
+import {
+  hitRateAxisFloor,
+  TREND_CHART_CURVE_STORAGE_KEY,
+  type TrendChartType,
+  type TrendMetricView,
+} from "./trend-chart-utils";
 
 type VisualizationMode =
   | "trend"
@@ -36,8 +52,7 @@ type VisualizationMode =
   | "modelTrend"
   | "heatmap"
   | "yearly";
-type VisualizationMetricView = "tokens" | "cost" | "time";
-type TrendMetricView = "tokens" | "cost" | "totalTime";
+type VisualizationMetricView = "tokens" | "cost" | "time" | "hitRate";
 
 type YearlyHeatmapProps = {
   locale: string;
@@ -55,15 +70,26 @@ type UsageVisualizationCardProps = {
   yearlyHeatmap?: YearlyHeatmapProps;
   defaultMode?: VisualizationMode;
   defaultMetricView?: VisualizationMetricView;
+  defaultChartType?: TrendChartType;
 };
 
 const METRIC_OPTIONS = [
   { value: "tokens", labelKey: "views.tokens" },
   { value: "cost", labelKey: "views.cost" },
   { value: "time", labelKey: "views.totalTime" },
+  { value: "hitRate", labelKey: "views.hitRate" },
 ] as const satisfies Array<{
   value: VisualizationMetricView;
-  labelKey: "views.tokens" | "views.cost" | "views.totalTime";
+  labelKey: "views.tokens" | "views.cost" | "views.totalTime" | "views.hitRate";
+}>;
+
+const CHART_TYPE_OPTIONS = [
+  { value: "bar", labelKey: "chartTypes.bar", icon: ChartColumn },
+  { value: "area", labelKey: "chartTypes.area", icon: ChartSpline },
+] as const satisfies Array<{
+  value: TrendChartType;
+  labelKey: "chartTypes.bar" | "chartTypes.area";
+  icon: typeof ChartColumn;
 }>;
 
 const VISUALIZATION_PANEL_HEIGHT_CLASS = "h-[21rem]";
@@ -140,7 +166,10 @@ function getHeatmapMetric(
 function getTrendMetricView(
   metricView: VisualizationMetricView,
 ): TrendMetricView {
-  return metricView === "time" ? "totalTime" : metricView;
+  if (metricView === "time") {
+    return "totalTime";
+  }
+  return metricView;
 }
 
 function formatHeatmapMetricValue(
@@ -259,9 +288,11 @@ function buildHeatmapTooltipLabel(input: {
 
 function TrendLegend({
   metricView,
+  hitRateFloorPct,
   className,
 }: {
   metricView: VisualizationMetricView;
+  hitRateFloorPct?: number;
   className?: string;
 }) {
   const tTrend = useTranslations("usage.trend");
@@ -283,6 +314,30 @@ function TrendLegend({
             <span>{tTrend(series.labelKey)}</span>
           </div>
         ))}
+      </div>
+    );
+  }
+
+  if (metricView === "hitRate") {
+    return (
+      <div
+        className={cn(
+          "flex min-h-6 flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground",
+          className,
+        )}
+      >
+        <div className="flex items-center gap-1.5">
+          <span
+            className="size-2.5 rounded-xs"
+            style={{ backgroundColor: "var(--chart-1)" }}
+          />
+          <span>{tTrend("cacheHitRate")}</span>
+        </div>
+        {hitRateFloorPct != null ? (
+          <span className="tabular-nums text-muted-foreground/80">
+            {tTrend("hitRateBaseline", { floor: hitRateFloorPct })}
+          </span>
+        ) : null}
       </div>
     );
   }
@@ -517,6 +572,7 @@ export function UsageVisualizationCard({
   yearlyHeatmap,
   defaultMode = "trend",
   defaultMetricView = "tokens",
+  defaultChartType = "bar",
 }: UsageVisualizationCardProps) {
   const locale = useLocale();
   const tTrend = useTranslations("usage.trend");
@@ -526,8 +582,21 @@ export function UsageVisualizationCard({
   // react-doctor-disable-next-line react-doctor/no-derived-useState -- metricView toggle button, initial value from prop
   const [metricView, setMetricView] =
     useState<VisualizationMetricView>(defaultMetricView);
+  const [storedCurve, setStoredCurve] = useLocalStorageFlag(
+    TREND_CHART_CURVE_STORAGE_KEY,
+  );
+  const [chartTypeOverride, setChartTypeOverride] =
+    useState<TrendChartType | null>(null);
   const [hoveredSeriesKey, setHoveredSeriesKey] = useState<string | null>(null);
   const [pinnedSeriesKey, setPinnedSeriesKey] = useState<string | null>(null);
+
+  const chartType: TrendChartType =
+    chartTypeOverride ?? (storedCurve ? "area" : defaultChartType);
+
+  const handleChartTypeChange = (next: TrendChartType) => {
+    setChartTypeOverride(next);
+    setStoredCurve(next === "area");
+  };
 
   const effectiveMode: VisualizationMode =
     mode === "yearly" && !yearlyHeatmap
@@ -538,18 +607,38 @@ export function UsageVisualizationCard({
           ? "trend"
           : mode;
   const effectiveMetricView: VisualizationMetricView =
-    effectiveMode === "modelTrend" && metricView === "time"
+    effectiveMode !== "trend" && metricView === "hitRate"
       ? "tokens"
-      : metricView;
-  const visibleMetricOptions =
-    effectiveMode === "modelTrend"
-      ? METRIC_OPTIONS.filter((option) => option.value !== "time")
-      : METRIC_OPTIONS;
+      : effectiveMode === "modelTrend" && metricView === "time"
+        ? "tokens"
+        : metricView;
+  const visibleMetricOptions = METRIC_OPTIONS.filter((option) => {
+    if (option.value === "hitRate" && effectiveMode !== "trend") {
+      return false;
+    }
+    if (option.value === "time" && effectiveMode === "modelTrend") {
+      return false;
+    }
+    return true;
+  });
+  const supportsChartTypeToggle =
+    effectiveMode === "trend" ||
+    effectiveMode === "toolTrend" ||
+    effectiveMode === "modelTrend";
+
   const trendMetricView = getTrendMetricView(effectiveMetricView);
   const heatmapMetric = getHeatmapMetric(effectiveMetricView);
   const showTrendEmptyCostState =
     effectiveMetricView === "cost" &&
     trendData.every((point) => point.estimatedCostUsd <= 0);
+  const hitRates = trendData.map((point) => getCacheHitRate(point));
+  const showTrendEmptyHitRateState =
+    effectiveMetricView === "hitRate" &&
+    hitRates.every((rate) => rate === null);
+  const hitRateFloorPct =
+    effectiveMetricView === "hitRate" && !showTrendEmptyHitRateState
+      ? Math.round(hitRateAxisFloor(hitRates) * 100)
+      : undefined;
   const showHeatmapEmptyCostState =
     effectiveMetricView === "cost" &&
     heatmapData.every((cell) => cell.estimatedCostUsd <= 0);
@@ -560,10 +649,14 @@ export function UsageVisualizationCard({
       : effectiveMode === "modelTrend"
         ? modelTrend
         : undefined;
+  const dimensionMetric: DimensionTrendMetric =
+    effectiveMetricView === "cost" || effectiveMetricView === "time"
+      ? effectiveMetricView
+      : "tokens";
   const dimensionModel = activeDimensionData
     ? buildDimensionTrendChartModel(
         activeDimensionData,
-        effectiveMetricView,
+        dimensionMetric,
         tTrend("others"),
       )
     : null;
@@ -664,27 +757,60 @@ export function UsageVisualizationCard({
               ) : null}
             </div>
           ) : (
-            <div className="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-border/70 bg-muted/40 p-0.5">
-              {visibleMetricOptions.map((option) => {
-                const isActive = effectiveMetricView === option.value;
-                return (
-                  <Button
-                    key={option.value}
-                    type="button"
-                    size="sm"
-                    variant={isActive ? "secondary" : "ghost"}
-                    className={cn(
-                      "h-7 rounded-md px-2.5 text-xs font-medium",
-                      isActive
-                        ? "bg-background text-foreground shadow-xs hover:bg-background"
-                        : "text-muted-foreground hover:text-foreground",
-                    )}
-                    onClick={() => setMetricView(option.value)}
-                  >
-                    {tTrend(option.labelKey)}
-                  </Button>
-                );
-              })}
+            <div className="flex flex-wrap items-center gap-2">
+              {supportsChartTypeToggle ? (
+                <fieldset
+                  aria-label={tTrend("chartTypeLabel")}
+                  className="m-0 inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-border/70 bg-muted/40 p-0.5"
+                >
+                  {CHART_TYPE_OPTIONS.map((option) => {
+                    const Icon = option.icon;
+                    const isActive = chartType === option.value;
+                    return (
+                      <Button
+                        key={option.value}
+                        type="button"
+                        size="sm"
+                        aria-pressed={isActive}
+                        variant={isActive ? "secondary" : "ghost"}
+                        className={cn(
+                          "h-7 gap-1 rounded-md px-2 text-xs font-medium",
+                          isActive
+                            ? "bg-background text-foreground shadow-xs hover:bg-background"
+                            : "text-muted-foreground hover:text-foreground",
+                        )}
+                        onClick={() => handleChartTypeChange(option.value)}
+                      >
+                        <Icon className="size-3.5" />
+                        <span>{tTrend(option.labelKey)}</span>
+                      </Button>
+                    );
+                  })}
+                </fieldset>
+              ) : null}
+
+              <div className="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-border/70 bg-muted/40 p-0.5">
+                {visibleMetricOptions.map((option) => {
+                  const isActive = effectiveMetricView === option.value;
+                  return (
+                    <Button
+                      key={option.value}
+                      type="button"
+                      size="sm"
+                      variant={isActive ? "secondary" : "ghost"}
+                      className={cn(
+                        "h-7 rounded-md px-2.5 text-xs font-medium",
+                        isActive
+                          ? "bg-background text-foreground shadow-xs hover:bg-background"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                      onClick={() => setMetricView(option.value)}
+                    >
+                      {tTrend(option.labelKey)}
+                    </Button>
+                  );
+                })}
+              </div>
             </div>
           )}
         </div>
@@ -702,6 +828,15 @@ export function UsageVisualizationCard({
               >
                 {tTrend("emptyCost")}
               </div>
+            ) : showTrendEmptyHitRateState ? (
+              <div
+                className={cn(
+                  "flex items-center rounded-xl border border-dashed px-4 text-sm text-muted-foreground",
+                  VISUALIZATION_PANEL_HEIGHT_CLASS,
+                )}
+              >
+                {tTrend("emptyHitRate")}
+              </div>
             ) : (
               <div
                 className={cn(
@@ -713,11 +848,13 @@ export function UsageVisualizationCard({
                   data={trendData}
                   locale={locale}
                   view={trendMetricView}
+                  chartType={chartType}
                 />
               </div>
             )}
             <TrendLegend
               metricView={effectiveMetricView}
+              hitRateFloorPct={hitRateFloorPct}
               className="justify-end"
             />
           </>
@@ -745,15 +882,16 @@ export function UsageVisualizationCard({
                 <DimensionTrendChart
                   rows={dimensionModel.rows}
                   series={dimensionModel.series}
-                  metric={effectiveMetricView}
+                  metric={dimensionMetric}
                   locale={locale}
                   highlightedKey={highlightedSeriesKey}
+                  chartType={chartType}
                 />
               </div>
             )}
             <DimensionTrendLegend
               series={dimensionModel.series}
-              metric={effectiveMetricView}
+              metric={dimensionMetric}
               locale={locale}
               highlightedKey={highlightedSeriesKey}
               pinnedKey={activePinnedKey}
