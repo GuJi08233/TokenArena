@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.33.1](https://github.com/GuJi08233/TokenArena/compare/v0.33.0...v0.33.1) (2026-12-05)
+
+
+### Bug Fixes
+
+* **cli:** track stale bucket drift for rebuild hints and mark Antigravity timing estimated ([2fb3e0c](https://github.com/GuJi08233/TokenArena/commit/2fb3e0cf79f7ebeb72d7e2ebfe102b4b88b90173))
+* **desktop:** add smart rebuild-hint banner and calibrate session-log speed ([34f9c4d](https://github.com/GuJi08233/TokenArena/commit/34f9c4d17d744cc0341c9b84363b2839b01a7a7d))
+* **web:** upgrade Next.js 16.5, better-auth 1.7, and patch high/critical advisories ([aa4cc8f](https://github.com/GuJi08233/TokenArena/commit/aa4cc8fb8a877b2f16911cb9a9fd91cc55256cc9))
+
 ## [0.33.0](https://github.com/GuJi08233/TokenArena/compare/v0.32.1...v0.33.0) (2026-12-05)
 
 
