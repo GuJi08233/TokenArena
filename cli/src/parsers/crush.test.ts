@@ -2,7 +2,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { useTempDirs } from "../testing/temp-dir";
-import { CrushParser, getCrushDbPaths } from "./crush";
+import { CrushParser, getCrushDbPaths, resolveCrushProjectName } from "./crush";
 
 const makeTempDir = useTempDirs("tokenarena-crush-");
 
@@ -228,6 +228,21 @@ describe("CrushParser", () => {
 
     writeCrushDb(dataDir);
     expect(parser.isInstalled()).toBe(true);
+  });
+
+  it("resolves project names from projects.json path or parent of .crush directory", () => {
+    expect(resolveCrushProjectName("/work/my-app/.crush/crush.db")).toBe(
+      "my-app",
+    );
+    expect(
+      resolveCrushProjectName(
+        "/tmp/custom-data/crush.db",
+        "/work/awesome-repo/",
+      ),
+    ).toBe("awesome-repo");
+    expect(resolveCrushProjectName("/tmp/standalone/crush.db")).toBe(
+      "standalone",
+    );
   });
 
   it("lists existing databases as cache inputs", () => {

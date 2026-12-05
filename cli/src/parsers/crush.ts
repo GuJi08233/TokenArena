@@ -106,6 +106,60 @@ function getOverrideDbPaths(env: NodeJS.ProcessEnv = process.env): string[] {
   return [join(explicit, DB_FILENAME)];
 }
 
+export function getCrushProjectMap(
+  resolveHomeDirs: () => string[] = getCrushHomeDirs,
+): Map<string, string> {
+  const map = new Map<string, string>();
+
+  for (const homeDir of resolveHomeDirs()) {
+    const projectsPath = join(homeDir, PROJECTS_FILE);
+    if (!existsSync(projectsPath)) continue;
+    for (const project of readProjectsFile(projectsPath)) {
+      const dataDir =
+        typeof project.data_dir === "string" && project.data_dir.trim()
+          ? project.data_dir.trim()
+          : null;
+      const projectPath =
+        typeof project.path === "string" && project.path.trim()
+          ? project.path.trim()
+          : null;
+      if (!dataDir || !projectPath) continue;
+      const dbPath = join(dataDir, DB_FILENAME);
+      if (!map.has(dbPath)) {
+        map.set(dbPath, projectPath);
+      }
+    }
+  }
+
+  return map;
+}
+
+export function resolveCrushProjectName(
+  dbPath: string,
+  indexedProjectPath?: string,
+): string {
+  if (indexedProjectPath) {
+    const trimmed = indexedProjectPath.replace(/[\\/]+$/, "");
+    const leaf = basename(trimmed);
+    if (leaf && !/^[A-Za-z]:$/.test(leaf)) {
+      return leaf;
+    }
+  }
+
+  const dataDir = dirname(dbPath);
+  const dataDirName = basename(dataDir);
+  if (dataDirName === ".crush") {
+    const parentName = basename(dirname(dataDir));
+    if (parentName && !/^[A-Za-z]:$/.test(parentName)) {
+      return parentName;
+    }
+  }
+
+  return dataDirName && !/^[A-Za-z]:$/.test(dataDirName)
+    ? dataDirName
+    : "unknown";
+}
+
 export class CrushParser implements IParser {
   readonly tool: ToolDefinition;
 
@@ -118,6 +172,8 @@ export class CrushParser implements IParser {
       dbPath: string,
       query: string,
     ) => Promise<unknown[]>,
+    private readonly resolveProjectMap: () => Map<string, string> = () =>
+      getCrushProjectMap(),
   ) {
     this.tool = {
       id: TOOL_ID,
@@ -129,12 +185,13 @@ export class CrushParser implements IParser {
   async parse(): Promise<ParseResult> {
     const entries: TokenUsageEntry[] = [];
     const sessionEvents: SessionEvent[] = [];
+    const projectMap = this.resolveProjectMap();
     let incomplete = false;
 
     for (const dbPath of new Set(this.resolveDbPaths())) {
       if (!existsSync(dbPath)) continue;
       try {
-        const result = await this.parseDb(dbPath);
+        const result = await this.parseDb(dbPath, projectMap);
         entries.push(...result.entries);
         sessionEvents.push(...result.sessionEvents);
       } catch (err) {
@@ -163,14 +220,17 @@ export class CrushParser implements IParser {
     };
   }
 
-  private async parseDb(dbPath: string): Promise<{
+  private async parseDb(
+    dbPath: string,
+    projectMap: ReadonlyMap<string, string>,
+  ): Promise<{
     entries: TokenUsageEntry[];
     sessionEvents: SessionEvent[];
   }> {
     const rows = await this.querySessions(dbPath);
     const messages = await this.queryMessages(dbPath);
 
-    const project = basename(dirname(dbPath));
+    const project = resolveCrushProjectName(dbPath, projectMap.get(dbPath));
 
     const modelBySession = new Map<string, string>();
     const lastAssistantAtBySession = new Map<string, number>();
