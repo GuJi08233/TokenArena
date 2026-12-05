@@ -15,8 +15,8 @@ import type { FileParseCache, ParseCacheInputs } from "../parsers/types";
  * Bump when the cached shape changes. Old files then fail to match and the
  * tool falls back to a full scan instead of being read with the wrong meaning.
  */
-const CACHE_FORMAT_VERSION = 2;
-const FILE_CACHE_FORMAT_VERSION = 2;
+const CACHE_FORMAT_VERSION = 3;
+const FILE_CACHE_FORMAT_VERSION = 3;
 
 /**
  * A file modified within this window is treated as still changing.

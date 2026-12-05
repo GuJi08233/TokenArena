@@ -269,8 +269,11 @@ export function extractAntigravityStepTimestamps(
 }
 
 /**
- * Extract exact timing from `gen_metadata.data` field 1:
+ * Extract timing from `gen_metadata.data` field 1:
  * field 11 = first-token Duration, field 12 = streaming Duration.
+ * Marked `timingEstimated = true` because Antigravity's `outputTokens` includes
+ * thinking tokens generated during `firstTokenMs`, so throughput must be
+ * computed over the full generation duration rather than `streamingMs` alone.
  */
 export function extractAntigravityGeneratorTiming(
   bytes: Uint8Array | null,
@@ -282,13 +285,13 @@ export function extractAntigravityGeneratorTiming(
     const firstTokenMs = decodeProtobufDurationMs(response, 11);
     const streamingMs = decodeProtobufDurationMs(response, 12);
     if (firstTokenMs === null || streamingMs === null) return {};
-    return normalizeTiming(firstTokenMs + streamingMs, firstTokenMs, false);
+    return normalizeTiming(firstTokenMs + streamingMs, firstTokenMs, true);
   } catch {
     return {};
   }
 }
 
-/** Compute step timing from began/first/ended timestamps. */
+/** Compute step timing from began/first/ended session-log timestamps. */
 export function computeAntigravityStepTiming(
   beganMs: number | null,
   firstMs: number | null,
@@ -302,5 +305,5 @@ export function computeAntigravityStepTiming(
     firstMs !== null && firstMs >= beganMs && firstMs <= endedMs
       ? Math.max(0, firstMs - beganMs)
       : undefined;
-  return normalizeTiming(durationMs, ttftMs, false);
+  return normalizeTiming(durationMs, ttftMs, true);
 }

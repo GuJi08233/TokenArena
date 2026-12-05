@@ -260,6 +260,7 @@ interface CachedAgyEntry {
   cacheCreationTokens: number;
   durationMs?: number;
   ttftMs?: number;
+  timingEstimated?: boolean;
 }
 
 interface CachedAgyEvent {
@@ -864,6 +865,7 @@ export class AgyParser implements IParser {
               ? { durationMs: item.durationMs }
               : {}),
             ...(item.ttftMs !== undefined ? { ttftMs: item.ttftMs } : {}),
+            ...(item.timingEstimated ? { timingEstimated: true } : {}),
           });
         }
         for (const event of cached.sessionEvents) {
@@ -901,6 +903,9 @@ export class AgyParser implements IParser {
             if (timing?.ttftMs !== undefined) {
               item.ttftMs = timing.ttftMs;
             }
+            if (timing?.timingEstimated) {
+              item.timingEstimated = true;
+            }
           }
         }
       }
@@ -932,6 +937,7 @@ export class AgyParser implements IParser {
             ? { durationMs: item.durationMs }
             : {}),
           ...(item.ttftMs !== undefined ? { ttftMs: item.ttftMs } : {}),
+          ...(item.timingEstimated ? { timingEstimated: true } : {}),
         });
       }
       for (const event of parsed.sessionEvents) {

@@ -129,6 +129,7 @@ describe("parsers/shared/antigravity-meta", () => {
     ).toEqual({
       durationMs: 6000,
       ttftMs: 1400,
+      timingEstimated: true,
     });
   });
 
@@ -144,6 +145,7 @@ describe("parsers/shared/antigravity-meta", () => {
     expect(extractAntigravityGeneratorTiming(genMeta)).toEqual({
       durationMs: 6000,
       ttftMs: 1250,
+      timingEstimated: true,
     });
   });
 });

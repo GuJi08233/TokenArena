@@ -625,8 +625,17 @@ export async function runSync(
       // 与旧清单只差 updatedAt，只有旧记录消失时才需要落盘。
       if (uploadDiff.removedBuckets > 0 || uploadDiff.removedSessions > 0) {
         persistUploadManifest(uploadDiff.nextManifest, quiet);
+        markSyncSucceeded(
+          source,
+          { buckets: 0, sessions: 0 },
+          {
+            removedBuckets: uploadDiff.removedBuckets,
+            removedSessions: uploadDiff.removedSessions,
+          },
+        );
+      } else {
+        markSyncSucceeded(source, { buckets: 0, sessions: 0 });
       }
-      markSyncSucceeded(source, { buckets: 0, sessions: 0 });
       emitEvent({
         type: "stage",
         stage: "completed",
@@ -830,10 +839,36 @@ export async function runSync(
     }
 
     persistUploadManifest(uploadDiff.nextManifest, quiet);
-    markSyncSucceeded(source, {
-      buckets: totalIngested,
-      sessions: totalSessionsSynced,
-    });
+    if (snapshotResetDeviceId) {
+      markSyncSucceeded(
+        source,
+        {
+          buckets: totalIngested,
+          sessions: totalSessionsSynced,
+        },
+        { rebuild: true },
+      );
+    } else if (
+      uploadDiff.removedBuckets > 0 ||
+      uploadDiff.removedSessions > 0
+    ) {
+      markSyncSucceeded(
+        source,
+        {
+          buckets: totalIngested,
+          sessions: totalSessionsSynced,
+        },
+        {
+          removedBuckets: uploadDiff.removedBuckets,
+          removedSessions: uploadDiff.removedSessions,
+        },
+      );
+    } else {
+      markSyncSucceeded(source, {
+        buckets: totalIngested,
+        sessions: totalSessionsSynced,
+      });
+    }
     emitEvent({
       type: "stage",
       stage: "completed",

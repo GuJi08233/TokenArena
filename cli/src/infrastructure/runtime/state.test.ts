@@ -120,4 +120,38 @@ describe("runtime/state", () => {
     const state = loadSyncState();
     expect(state.status).toBe("auth_error");
   });
+
+  it("tracks, preserves, and clears pendingRebuildHint across syncs", async () => {
+    const tmp = makeTempDir("ta-state-");
+    process.env.XDG_STATE_HOME = tmp;
+    process.env.XDG_RUNTIME_DIR = tmp;
+    const { markSyncSucceeded, loadSyncState } = await importState();
+
+    markSyncSucceeded(
+      "desktop",
+      { buckets: 12, sessions: 3 },
+      { removedBuckets: 9, removedSessions: 1 },
+    );
+    const afterDrift = loadSyncState();
+    expect(afterDrift.pendingRebuildHint).toMatchObject({
+      removedBuckets: 9,
+      removedSessions: 1,
+    });
+    const firstDetectedAt = afterDrift.pendingRebuildHint?.detectedAt;
+    expect(firstDetectedAt).toBeTruthy();
+
+    // Subsequent clean incremental sync preserves the hint until rebuild.
+    markSyncSucceeded("desktop", { buckets: 1, sessions: 0 });
+    expect(loadSyncState().pendingRebuildHint).toEqual(
+      afterDrift.pendingRebuildHint,
+    );
+
+    // Rebuild sync clears the hint.
+    markSyncSucceeded(
+      "desktop",
+      { buckets: 20, sessions: 4 },
+      { rebuild: true },
+    );
+    expect(loadSyncState().pendingRebuildHint).toBeUndefined();
+  });
 });

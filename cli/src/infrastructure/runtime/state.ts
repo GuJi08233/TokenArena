@@ -11,6 +11,12 @@ export type SyncStateStatus =
   | "skipped_locked"
   | "syncing";
 
+export interface PendingRebuildHint {
+  removedBuckets: number;
+  removedSessions: number;
+  detectedAt: string;
+}
+
 export interface SyncState {
   pid?: number;
   lastAttemptAt?: string;
@@ -23,6 +29,7 @@ export interface SyncState {
   };
   lastSource?: SyncSource;
   lastSuccessAt?: string;
+  pendingRebuildHint?: PendingRebuildHint;
   status: SyncStateStatus;
 }
 
@@ -62,12 +69,35 @@ export function markSyncStarted(source: SyncSource): void {
   });
 }
 
+export interface MarkSyncSucceededOptions {
+  rebuild?: boolean;
+  removedBuckets?: number;
+  removedSessions?: number;
+}
+
 export function markSyncSucceeded(
   source: SyncSource,
   result: { buckets: number; sessions: number },
+  options?: MarkSyncSucceededOptions,
 ): void {
   const now = new Date().toISOString();
   const current = loadSyncState();
+  const removedBuckets = Math.max(0, options?.removedBuckets ?? 0);
+  const removedSessions = Math.max(0, options?.removedSessions ?? 0);
+
+  let pendingRebuildHint = current.pendingRebuildHint;
+  if (options?.rebuild) {
+    pendingRebuildHint = undefined;
+  } else if (removedBuckets > 0 || removedSessions > 0) {
+    pendingRebuildHint = {
+      removedBuckets:
+        (current.pendingRebuildHint?.removedBuckets ?? 0) + removedBuckets,
+      removedSessions:
+        (current.pendingRebuildHint?.removedSessions ?? 0) + removedSessions,
+      detectedAt: now,
+    };
+  }
+
   saveSyncState({
     ...current,
     lastCompletedAt: now,
@@ -76,6 +106,7 @@ export function markSyncSucceeded(
     lastResult: result,
     lastSource: source,
     lastSuccessAt: now,
+    pendingRebuildHint,
     pid: undefined,
     status: "idle",
   });

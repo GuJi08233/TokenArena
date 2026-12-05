@@ -368,6 +368,7 @@ interface CachedAntigravityEntry {
   cacheCreationTokens: number;
   durationMs?: number;
   ttftMs?: number;
+  timingEstimated?: boolean;
 }
 
 interface CachedAntigravityDbData {
@@ -560,6 +561,7 @@ export class AntigravityParser implements IParser {
               ? { durationMs: item.durationMs }
               : {}),
             ...(item.ttftMs !== undefined ? { ttftMs: item.ttftMs } : {}),
+            ...(item.timingEstimated ? { timingEstimated: true } : {}),
           });
         }
         if (cached.link.parentStem || cached.link.rootStem) {
@@ -625,6 +627,7 @@ export class AntigravityParser implements IParser {
               ? { durationMs: entry.durationMs }
               : {}),
             ...(entry.ttftMs !== undefined ? { ttftMs: entry.ttftMs } : {}),
+            ...(entry.timingEstimated ? { timingEstimated: true } : {}),
           });
         }
         fileCache.set<CachedAntigravityDbData>(cacheKey, dbFingerprint, {
@@ -726,7 +729,7 @@ export class AntigravityParser implements IParser {
     const decodedModels = new Map<number, string>();
     const decodedGenTimings = new Map<
       number,
-      { durationMs?: number; ttftMs?: number }
+      { durationMs?: number; ttftMs?: number; timingEstimated?: boolean }
     >();
     let partial = false;
     const markPartial = () => {
@@ -867,6 +870,7 @@ export class AntigravityParser implements IParser {
           ? { durationMs: timing.durationMs }
           : {}),
         ...(timing.ttftMs !== undefined ? { ttftMs: timing.ttftMs } : {}),
+        ...(timing.timingEstimated ? { timingEstimated: true } : {}),
       };
       // Later non-empty steps replace earlier snapshots for the same response.
       entries.set(key, entry);
