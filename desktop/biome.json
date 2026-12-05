@@ -40,7 +40,7 @@
   },
   "overrides": [
     {
-      "includes": ["package.json"],
+      "includes": ["package.json", "src-tauri/tauri.conf.json"],
       "formatter": {
         "enabled": false
       }
