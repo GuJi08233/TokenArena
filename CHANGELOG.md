@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.33.0](https://github.com/GuJi08233/TokenArena/compare/v0.32.1...v0.33.0) (2026-12-05)
+
+
+### Features
+
+* **cli:** add Crush agent usage support ([#96](https://github.com/GuJi08233/TokenArena/issues/96)) ([abd6ce7](https://github.com/GuJi08233/TokenArena/commit/abd6ce78728d1104c9f59d6633cd02d1262be67f))
+* **cli:** extract request timing, TTFT, and workspace project names for local analytics ([117295f](https://github.com/GuJi08233/TokenArena/commit/117295fd200cbdf212254c6d1a913cdf2f991dc0))
+* **desktop:** add lightweight Windows Tauri desktop tracker with auto-refresh ([f15af97](https://github.com/GuJi08233/TokenArena/commit/f15af97634165c9efb16274d508195e8c86e6c2d))
+* **web:** add bar/curve chart switching and cache hit rate trend view ([36aad2b](https://github.com/GuJi08233/TokenArena/commit/36aad2bf52d3a9ead504f30bbb4b826bb525b041))
+
+
+### Bug Fixes
+
+* **cli:** resolve Crush project names from workspace path ([7c343d5](https://github.com/GuJi08233/TokenArena/commit/7c343d5ecf0d92bd8c59364b3ec7f8bba6dc9313))
+
 ## [0.32.1](https://github.com/GuJi08233/TokenArena/compare/v0.32.0...v0.32.1) (2026-12-03)
 
 
