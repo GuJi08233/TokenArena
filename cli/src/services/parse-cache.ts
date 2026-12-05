@@ -2,7 +2,7 @@ import { createHash, type Hash } from "node:crypto";
 import { closeSync, openSync, readFileSync, readSync, statSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
-import type { ParseResult } from "../domain/types";
+import type { ParseResult, TokenUsageEntry } from "../domain/types";
 import {
   ensurePrivateDir,
   writePrivateFile,
@@ -15,8 +15,8 @@ import type { FileParseCache, ParseCacheInputs } from "../parsers/types";
  * Bump when the cached shape changes. Old files then fail to match and the
  * tool falls back to a full scan instead of being read with the wrong meaning.
  */
-const CACHE_FORMAT_VERSION = 1;
-const FILE_CACHE_FORMAT_VERSION = 1;
+const CACHE_FORMAT_VERSION = 2;
+const FILE_CACHE_FORMAT_VERSION = 2;
 
 /**
  * A file modified within this window is treated as still changing.
@@ -430,5 +430,140 @@ export function saveCachedParseResult(
     writePrivateFile(getParseCachePath(toolId), JSON.stringify(envelope));
   } catch {
     // A cache that cannot be written just means the next sync rescans.
+  }
+}
+
+export const RAW_ENTRY_RETENTION_DAYS = 90;
+const RAW_ENTRY_RETENTION_MS = RAW_ENTRY_RETENTION_DAYS * 24 * 60 * 60_000;
+
+export interface CachedRequestEntry {
+  ts: number;
+  source: string;
+  model: string;
+  project: string;
+  sessionId?: string;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  cacheCreationTokens: number;
+  reasoningTokens: number;
+  totalTokens: number;
+  durationMs?: number;
+  ttftMs?: number;
+  timingEstimated?: boolean;
+}
+
+type RawEntriesCacheEnvelope = {
+  formatVersion: number;
+  fingerprint: string;
+  entries: CachedRequestEntry[];
+};
+
+export function getRawEntriesCachePath(toolId: string): string {
+  return join(getParseCacheDir(), "desktop-entries", `${toolId}.json`);
+}
+
+export function toCachedRequestEntry(
+  entry: TokenUsageEntry,
+): CachedRequestEntry | null {
+  const ts = entry.timestamp.getTime();
+  if (!Number.isFinite(ts)) {
+    return null;
+  }
+  const inputTokens = entry.inputTokens || 0;
+  const outputTokens = entry.outputTokens || 0;
+  const cachedTokens = entry.cachedTokens || 0;
+  const cacheCreationTokens = entry.cacheCreationTokens ?? 0;
+  const reasoningTokens = entry.reasoningTokens || 0;
+  const durationMs =
+    typeof entry.durationMs === "number" &&
+    Number.isFinite(entry.durationMs) &&
+    entry.durationMs > 0
+      ? Math.round(entry.durationMs)
+      : undefined;
+  const ttftMs =
+    typeof entry.ttftMs === "number" &&
+    Number.isFinite(entry.ttftMs) &&
+    entry.ttftMs >= 0 &&
+    (durationMs === undefined || entry.ttftMs <= durationMs)
+      ? Math.round(entry.ttftMs)
+      : undefined;
+  return {
+    ts,
+    source: entry.source,
+    model: entry.model || "unknown",
+    project: entry.project || "unknown",
+    ...(entry.sessionId ? { sessionId: entry.sessionId } : {}),
+    inputTokens,
+    outputTokens,
+    cachedTokens,
+    cacheCreationTokens,
+    reasoningTokens,
+    totalTokens:
+      inputTokens +
+      outputTokens +
+      cachedTokens +
+      cacheCreationTokens +
+      reasoningTokens,
+    ...(durationMs !== undefined ? { durationMs } : {}),
+    ...(ttftMs !== undefined ? { ttftMs } : {}),
+    ...(entry.timingEstimated ? { timingEstimated: true } : {}),
+  };
+}
+
+export function filterRetainedRawEntries(
+  entries: CachedRequestEntry[],
+  now = Date.now(),
+): CachedRequestEntry[] {
+  const cutoff = now - RAW_ENTRY_RETENTION_MS;
+  return entries.filter((entry) => entry.ts >= cutoff);
+}
+
+export function loadCachedRawEntries(
+  toolId: string,
+  fingerprint: string | null,
+): CachedRequestEntry[] | null {
+  if (!fingerprint) {
+    return null;
+  }
+
+  try {
+    const envelope = JSON.parse(
+      readFileSync(getRawEntriesCachePath(toolId), "utf-8"),
+    ) as Partial<RawEntriesCacheEnvelope>;
+    if (
+      envelope.formatVersion !== CACHE_FORMAT_VERSION ||
+      envelope.fingerprint !== fingerprint ||
+      !Array.isArray(envelope.entries)
+    ) {
+      return null;
+    }
+    return envelope.entries;
+  } catch {
+    return null;
+  }
+}
+
+export function saveCachedRawEntries(
+  toolId: string,
+  fingerprint: string | null,
+  entries: CachedRequestEntry[],
+  incompleteOrPartial = false,
+): void {
+  if (!fingerprint || incompleteOrPartial) {
+    return;
+  }
+
+  const envelope: RawEntriesCacheEnvelope = {
+    formatVersion: CACHE_FORMAT_VERSION,
+    fingerprint,
+    entries: filterRetainedRawEntries(entries),
+  };
+
+  try {
+    ensurePrivateDir(join(getParseCacheDir(), "desktop-entries"));
+    writePrivateFile(getRawEntriesCachePath(toolId), JSON.stringify(envelope));
+  } catch {
+    // Best-effort local analytics cache.
   }
 }

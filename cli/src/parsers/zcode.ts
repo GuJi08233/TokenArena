@@ -16,6 +16,7 @@ import {
   withSqliteReadonlySession,
 } from "../infrastructure/sqlite";
 import { registerParser } from "./registry";
+import { normalizeTiming } from "./shared/antigravity-meta";
 import type { IParser, ParseCacheInputs, ToolDefinition } from "./types";
 
 const TOOL_ID = "zcode";
@@ -23,6 +24,26 @@ const TOOL_NAME = "ZCode";
 const DEFAULT_DB_PATH = join(homedir(), ".zcode", "cli", "db", "db.sqlite");
 
 const MODEL_USAGE_QUERY = `SELECT
+  model_usage.session_id as sessionId,
+  session.directory as directory,
+  model_usage.model_id as model,
+  model_usage.started_at as startedAt,
+  model_usage.duration_ms as durationMs,
+  model_usage.time_to_first_token_ms as ttftMs,
+  model_usage.input_tokens as inputTokens,
+  model_usage.output_tokens as outputTokens,
+  model_usage.reasoning_tokens as reasoningTokens,
+  model_usage.cache_read_input_tokens as cacheReadInputTokens,
+  model_usage.cache_creation_input_tokens as cacheCreationInputTokens
+  FROM model_usage
+  LEFT JOIN session ON session.id = model_usage.session_id
+  WHERE model_usage.input_tokens > 0
+    OR model_usage.output_tokens > 0
+    OR model_usage.reasoning_tokens > 0
+    OR model_usage.cache_read_input_tokens > 0
+    OR model_usage.cache_creation_input_tokens > 0`;
+
+const LEGACY_MODEL_USAGE_QUERY = `SELECT
   model_usage.session_id as sessionId,
   session.directory as directory,
   model_usage.model_id as model,
@@ -73,6 +94,8 @@ interface ZCodeModelUsageRow {
   directory?: unknown;
   model?: unknown;
   startedAt?: unknown;
+  durationMs?: unknown;
+  ttftMs?: unknown;
   inputTokens?: unknown;
   outputTokens?: unknown;
   reasoningTokens?: unknown;
@@ -553,7 +576,19 @@ export class ZCodeParser implements IParser {
     }
 
     return withSqliteReadonlySession(this.dbPath, (session) => {
-      const usageRows = session.query<ZCodeModelUsageRow>(MODEL_USAGE_QUERY);
+      let usageRows: ZCodeModelUsageRow[];
+      try {
+        usageRows = session.query<ZCodeModelUsageRow>(MODEL_USAGE_QUERY);
+      } catch (error) {
+        const message = (error as Error).message ?? "";
+        if (message.includes("no such column")) {
+          usageRows = session.query<ZCodeModelUsageRow>(
+            LEGACY_MODEL_USAGE_QUERY,
+          );
+        } else {
+          throw error;
+        }
+      }
       try {
         let sessionRows: ZCodeSessionRow[];
         try {
@@ -619,6 +654,16 @@ export class ZCodeParser implements IParser {
         continue;
       }
 
+      const rawDuration =
+        row.durationMs !== null && row.durationMs !== undefined
+          ? Number(row.durationMs)
+          : undefined;
+      const rawTtft =
+        row.ttftMs !== null && row.ttftMs !== undefined
+          ? Number(row.ttftMs)
+          : undefined;
+      const timing = normalizeTiming(rawDuration, rawTtft, false);
+
       entries.push({
         sessionId: getString(row.sessionId) ?? undefined,
         source: TOOL_ID,
@@ -630,6 +675,10 @@ export class ZCodeParser implements IParser {
         reasoningTokens,
         cachedTokens,
         cacheCreationTokens,
+        ...(timing.durationMs !== undefined
+          ? { durationMs: timing.durationMs }
+          : {}),
+        ...(timing.ttftMs !== undefined ? { ttftMs: timing.ttftMs } : {}),
       });
     }
 

@@ -110,4 +110,17 @@ describe("getCliVersion", () => {
 
     expect(resolveFrom(join(dir, "dist"))).toBe("6.0.0");
   });
+
+  it("falls back to embedded version when package.json is absent", () => {
+    const dir = createTempDir();
+    (
+      globalThis as { __TOKEN_ARENA_EMBEDDED_VERSION__?: string }
+    ).__TOKEN_ARENA_EMBEDDED_VERSION__ = "0.32.1";
+    try {
+      expect(resolveFrom(join(dir, "dist"))).toBe("0.32.1");
+    } finally {
+      delete (globalThis as { __TOKEN_ARENA_EMBEDDED_VERSION__?: string })
+        .__TOKEN_ARENA_EMBEDDED_VERSION__;
+    }
+  });
 });

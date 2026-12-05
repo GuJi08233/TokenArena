@@ -1,3 +1,4 @@
+import { withRawEntriesCollector } from "../domain/aggregator";
 import type {
   ParseResult,
   SessionMetadata,
@@ -7,11 +8,16 @@ import { detectInstalledTools, getAllParsers } from "../parsers/registry";
 import type { IParser } from "../parsers/types";
 import { logger } from "../utils/logger";
 import {
+  type CachedRequestEntry,
   computeCompositeFingerprint,
   computeScanFingerprint,
   createFileParseCache,
+  filterRetainedRawEntries,
   loadCachedParseResult,
+  loadCachedRawEntries,
   saveCachedParseResult,
+  saveCachedRawEntries,
+  toCachedRequestEntry,
 } from "./parse-cache";
 
 export interface ParserResult {
@@ -22,11 +28,17 @@ export interface ParserResult {
   cached?: boolean;
 }
 
+export interface RunAllParsersOptions {
+  /** Local desktop analytics only: captures per-request entries alongside buckets. */
+  captureEntries?: boolean;
+}
+
 export interface AllParsersResult {
   buckets: TokenBucket[];
   sessions: SessionMetadata[];
   parserResults: ParserResult[];
   failedSources?: string[];
+  entries?: CachedRequestEntry[];
 }
 
 /**
@@ -38,7 +50,12 @@ export interface AllParsersResult {
 const PARSER_CONCURRENCY = 8;
 
 type SettledParse =
-  | { status: "ok"; result: ParseResult; cached: boolean }
+  | {
+      status: "ok";
+      result: ParseResult;
+      cached: boolean;
+      entries?: CachedRequestEntry[];
+    }
   | { status: "failed"; message: string };
 
 /**
@@ -49,7 +66,10 @@ type SettledParse =
  * and size, plus the CLI version and hostname, so a logic change or a machine
  * rename invalidates it too.
  */
-async function parseWithCache(parser: IParser): Promise<SettledParse> {
+async function parseWithCache(
+  parser: IParser,
+  captureEntries = false,
+): Promise<SettledParse> {
   try {
     let fingerprint: string | null = null;
     if (parser.listSourceFiles) {
@@ -62,20 +82,60 @@ async function parseWithCache(parser: IParser): Promise<SettledParse> {
 
     const cached = loadCachedParseResult(parser.tool.id, fingerprint);
     if (cached) {
-      return { status: "ok", result: cached, cached: true };
+      if (!captureEntries) {
+        return { status: "ok", result: cached, cached: true };
+      }
+      const cachedEntries = loadCachedRawEntries(parser.tool.id, fingerprint);
+      if (cachedEntries) {
+        return {
+          status: "ok",
+          result: cached,
+          cached: true,
+          entries: cachedEntries,
+        };
+      }
     }
+
+    const runParser = async (): Promise<ParseResult> => {
+      if (parser.parseWithFileCache) {
+        const fileCache = createFileParseCache(parser.tool.id);
+        const parsed = await parser.parseWithFileCache(fileCache);
+        fileCache.flush();
+        return parsed;
+      }
+      return parser.parse();
+    };
 
     let result: ParseResult;
-    if (parser.parseWithFileCache) {
-      const fileCache = createFileParseCache(parser.tool.id);
-      result = await parser.parseWithFileCache(fileCache);
-      fileCache.flush();
+    let capturedEntries: CachedRequestEntry[] | undefined;
+
+    if (captureEntries) {
+      const collected = await withRawEntriesCollector(runParser);
+      result = collected.result;
+      const compactEntries = filterRetainedRawEntries(
+        collected.entries
+          .map(toCachedRequestEntry)
+          .filter((item): item is CachedRequestEntry => item !== null),
+      );
+      capturedEntries = compactEntries;
+      saveCachedRawEntries(
+        parser.tool.id,
+        fingerprint,
+        compactEntries,
+        Boolean(result.incomplete || result.partial),
+      );
     } else {
-      result = await parser.parse();
+      result = await runParser();
     }
+
     saveCachedParseResult(parser.tool.id, fingerprint, result);
 
-    return { status: "ok", result, cached: false };
+    return {
+      status: "ok",
+      result,
+      cached: false,
+      ...(capturedEntries ? { entries: capturedEntries } : {}),
+    };
   } catch (err) {
     return {
       status: "failed",
@@ -115,9 +175,13 @@ async function mapWithConcurrency<T, R>(
 /**
  * Run all registered parsers and collect results
  */
-export async function runAllParsers(): Promise<AllParsersResult> {
+export async function runAllParsers(
+  options: RunAllParsersOptions = {},
+): Promise<AllParsersResult> {
+  const captureEntries = Boolean(options.captureEntries);
   const allBuckets: TokenBucket[] = [];
   const allSessions: SessionMetadata[] = [];
+  const allEntries: CachedRequestEntry[] = [];
   const parserResults: ParserResult[] = [];
   const failedSources = new Set<string>();
 
@@ -125,7 +189,7 @@ export async function runAllParsers(): Promise<AllParsersResult> {
   const settled = await mapWithConcurrency<IParser, SettledParse>(
     parsers,
     PARSER_CONCURRENCY,
-    parseWithCache,
+    (parser) => parseWithCache(parser, captureEntries),
   );
 
   // 收集与日志留在注册顺序上，与并发之前的输出逐字节一致。
@@ -160,6 +224,9 @@ export async function runAllParsers(): Promise<AllParsersResult> {
 
     if (buckets.length > 0) allBuckets.push(...buckets);
     if (sessions.length > 0) allSessions.push(...sessions);
+    if (captureEntries && outcome.entries && outcome.entries.length > 0) {
+      allEntries.push(...outcome.entries);
+    }
 
     if (buckets.length > 0 || sessions.length > 0) {
       parserResults.push({
@@ -176,6 +243,7 @@ export async function runAllParsers(): Promise<AllParsersResult> {
     sessions: allSessions,
     parserResults,
     failedSources: Array.from(failedSources),
+    ...(captureEntries ? { entries: allEntries } : {}),
   };
 }
 

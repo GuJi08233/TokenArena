@@ -13,6 +13,7 @@ import {
   trimTrailingSeparators,
 } from "../infrastructure/fs/utils";
 import { registerParser } from "./registry";
+import { normalizeTiming, type RequestTiming } from "./shared/antigravity-meta";
 import type { IParser, ToolDefinition } from "./types";
 
 const TOOL_ID = "kimi-code";
@@ -58,6 +59,12 @@ interface KimiEvent {
   timestamp?: string | number;
   time?: number; // Unix timestamp in milliseconds for usage.record
   payload?: KimiPayload;
+  event?: {
+    type?: string;
+    usage?: KimiTokenUsage;
+    llmFirstTokenLatencyMs?: unknown;
+    llmStreamDurationMs?: unknown;
+  };
   // New format fields for usage.record and llm.request
   model?: string;
   modelAlias?: string;
@@ -245,6 +252,11 @@ export class KimiCodeParser implements IParser {
       const project = projectMap.get(workDirHash) || workDirHash;
       let currentModel = "unknown";
       let lastTimestampRaw: string | number | undefined;
+      const pendingTimingsByUsage = new Map<string, RequestTiming[]>();
+      const pendingEntriesByUsage = new Map<string, TokenUsageEntry[]>();
+
+      const makeUsageKey = (u: KimiTokenUsage) =>
+        `${toSafeNumber(u.input_other ?? u.inputOther)}|${toSafeNumber(u.output)}|${toSafeNumber(u.input_cache_read ?? u.inputCacheRead)}|${toSafeNumber(u.input_cache_creation ?? u.inputCacheCreation)}`;
 
       for (const line of content.split("\n")) {
         if (!line.trim()) continue;
@@ -253,6 +265,36 @@ export class KimiCodeParser implements IParser {
         try {
           obj = JSON.parse(line) as KimiEvent;
         } catch {
+          continue;
+        }
+
+        // Capture native step.end timing (`llmFirstTokenLatencyMs` + `llmStreamDurationMs`)
+        if (
+          obj.type === "context.append_loop_event" &&
+          obj.event?.type === "step.end"
+        ) {
+          const firstRaw = Number(obj.event.llmFirstTokenLatencyMs);
+          const streamRaw = Number(obj.event.llmStreamDurationMs);
+          const timing =
+            Number.isFinite(firstRaw) &&
+            firstRaw >= 0 &&
+            Number.isFinite(streamRaw) &&
+            streamRaw >= 0
+              ? normalizeTiming(firstRaw + streamRaw, firstRaw, false)
+              : {};
+          if (timing.durationMs !== undefined && obj.event.usage) {
+            const key = makeUsageKey(obj.event.usage);
+            const waitingEntries = pendingEntriesByUsage.get(key);
+            const target = waitingEntries?.shift();
+            if (target) {
+              target.durationMs = timing.durationMs;
+              if (timing.ttftMs !== undefined) target.ttftMs = timing.ttftMs;
+            } else {
+              const queue = pendingTimingsByUsage.get(key) ?? [];
+              queue.push(timing);
+              pendingTimingsByUsage.set(key, queue);
+            }
+          }
           continue;
         }
 
@@ -306,7 +348,9 @@ export class KimiCodeParser implements IParser {
               ? obj.model
               : currentModel;
 
-          entries.push({
+          const key = makeUsageKey(usage);
+          const matchedTiming = pendingTimingsByUsage.get(key)?.shift();
+          const entry: TokenUsageEntry = {
             sessionId,
             source: TOOL_ID,
             model,
@@ -317,7 +361,19 @@ export class KimiCodeParser implements IParser {
             reasoningTokens: 0,
             cachedTokens,
             cacheCreationTokens,
-          });
+            ...(matchedTiming?.durationMs !== undefined
+              ? { durationMs: matchedTiming.durationMs }
+              : {}),
+            ...(matchedTiming?.ttftMs !== undefined
+              ? { ttftMs: matchedTiming.ttftMs }
+              : {}),
+          };
+          entries.push(entry);
+          if (!matchedTiming) {
+            const waiting = pendingEntriesByUsage.get(key) ?? [];
+            waiting.push(entry);
+            pendingEntriesByUsage.set(key, waiting);
+          }
           continue;
         }
 

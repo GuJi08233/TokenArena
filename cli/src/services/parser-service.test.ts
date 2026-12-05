@@ -71,10 +71,44 @@ const cacheMocks = vi.hoisted(() => ({
     prune: vi.fn(),
     flush: vi.fn(),
   })),
+  filterRetainedRawEntries: vi.fn((entries: unknown[]) => entries),
   loadCachedParseResult: vi.fn(
     (): { buckets: unknown[]; sessions: unknown[] } | null => null,
   ),
+  loadCachedRawEntries: vi.fn((): unknown[] | null => null),
   saveCachedParseResult: vi.fn(),
+  saveCachedRawEntries: vi.fn(),
+  toCachedRequestEntry: vi.fn(
+    (entry: {
+      timestamp: Date;
+      source: string;
+      model: string;
+      project: string;
+      sessionId?: string;
+      inputTokens: number;
+      outputTokens: number;
+      cachedTokens: number;
+      cacheCreationTokens?: number;
+      reasoningTokens: number;
+    }) => ({
+      ts: entry.timestamp.getTime(),
+      source: entry.source,
+      model: entry.model,
+      project: entry.project,
+      ...(entry.sessionId ? { sessionId: entry.sessionId } : {}),
+      inputTokens: entry.inputTokens,
+      outputTokens: entry.outputTokens,
+      cachedTokens: entry.cachedTokens,
+      cacheCreationTokens: entry.cacheCreationTokens ?? 0,
+      reasoningTokens: entry.reasoningTokens,
+      totalTokens:
+        entry.inputTokens +
+        entry.outputTokens +
+        entry.cachedTokens +
+        (entry.cacheCreationTokens ?? 0) +
+        entry.reasoningTokens,
+    }),
+  ),
 }));
 
 vi.mock("./parse-cache", () => cacheMocks);
@@ -383,6 +417,75 @@ describe("parser-service", () => {
       expect(parser.parseWithFileCache).toHaveBeenCalledOnce();
       expect(flush).toHaveBeenCalledOnce();
       expect(result.buckets).toEqual([bucket]);
+    });
+
+    it("captures raw entries via aggregateToBuckets when captureEntries is true", async () => {
+      const { aggregateToBuckets } = await import("../domain/aggregator");
+      const parser = {
+        tool: { id: "raw-tool", name: "Raw Tool", dataDir: "/tmp/raw" },
+        listSourceFiles: vi.fn(() => ["/tmp/raw/a.jsonl"]),
+        parse: vi.fn(async () => {
+          const entries = [
+            {
+              sessionId: "sess-1",
+              source: "raw-tool",
+              model: "gpt-5.4",
+              project: "demo",
+              timestamp: new Date(),
+              inputTokens: 10,
+              outputTokens: 20,
+              reasoningTokens: 5,
+              cachedTokens: 3,
+              cacheCreationTokens: 2,
+            },
+          ];
+          return { buckets: aggregateToBuckets(entries), sessions: [] };
+        }),
+      };
+      vi.mocked(getAllParsers).mockReturnValueOnce([parser]);
+
+      const result = await runAllParsers({ captureEntries: true });
+
+      expect(result.entries).toHaveLength(1);
+      expect(result.entries?.[0]).toMatchObject({
+        source: "raw-tool",
+        sessionId: "sess-1",
+        totalTokens: 40,
+      });
+      expect(cacheMocks.saveCachedRawEntries).toHaveBeenCalledOnce();
+    });
+
+    it("replays cached raw entries when both parse cache and entry cache hit", async () => {
+      cacheMocks.loadCachedParseResult.mockReturnValueOnce({
+        buckets: [bucket],
+        sessions: [],
+      });
+      cacheMocks.loadCachedRawEntries.mockReturnValueOnce([
+        {
+          ts: Date.now(),
+          source: "cached-tool",
+          model: "gpt-5.4",
+          project: "demo",
+          inputTokens: 1,
+          outputTokens: 2,
+          cachedTokens: 0,
+          cacheCreationTokens: 0,
+          reasoningTokens: 0,
+          totalTokens: 3,
+        },
+      ]);
+      const parser = {
+        tool: { id: "cached-tool", name: "Cached Tool", dataDir: "/tmp/c" },
+        listSourceFiles: vi.fn(() => ["/tmp/c/a.jsonl"]),
+        parse: vi.fn(),
+      };
+      vi.mocked(getAllParsers).mockReturnValueOnce([parser]);
+
+      const result = await runAllParsers({ captureEntries: true });
+
+      expect(parser.parse).not.toHaveBeenCalled();
+      expect(result.entries).toHaveLength(1);
+      expect(result.entries?.[0]?.source).toBe("cached-tool");
     });
   });
 

@@ -1,15 +1,78 @@
 import { execFileSync } from "node:child_process";
-import { statSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { resolveCommandPath } from "../utils/command";
 import { logger } from "../utils/logger";
 
 type SqliteDatabaseSync<TRow = unknown> = {
   close(): void;
+  exec?(sql: string): void;
   prepare(sql: string): {
     all(): TRow[];
   };
 };
+
+const SQLITE_BUSY_TIMEOUT_MS = 3000;
+
+function applyBusyTimeout(db: SqliteDatabaseSync): void {
+  if (typeof db.exec !== "function") {
+    return;
+  }
+  try {
+    db.exec(`PRAGMA busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS}`);
+  } catch {
+    // Best effort on read-only or mock connections.
+  }
+}
+
+export function isSqliteBusyError(error: unknown): boolean {
+  if (!(error instanceof Error)) {
+    return false;
+  }
+  const code = (error as NodeJS.ErrnoException).code ?? "";
+  const message = error.message.toLowerCase();
+  return (
+    code === "SQLITE_BUSY" ||
+    code === "SQLITE_LOCKED" ||
+    message.includes("sqlite_busy") ||
+    message.includes("sqlite_locked") ||
+    message.includes("database is locked") ||
+    message.includes("database table is locked") ||
+    message.includes("database schema is locked")
+  );
+}
+
+async function withTempSqliteSnapshot<T>(
+  dbPath: string,
+  run: (snapshotPath: string) => Promise<T>,
+): Promise<T> {
+  const tempDir = mkdtempSync(join(tmpdir(), "tokenarena-sqlite-snap-"));
+  const snapshotPath = join(tempDir, basename(dbPath));
+  try {
+    copyFileSync(dbPath, snapshotPath);
+    for (const suffix of ["-wal", "-shm"]) {
+      const sidecar = `${dbPath}${suffix}`;
+      if (existsSync(sidecar)) {
+        try {
+          copyFileSync(sidecar, `${snapshotPath}${suffix}`);
+        } catch {
+          // Optional sidecar copy failure should not hide primary snapshot.
+        }
+      }
+    }
+    return await run(snapshotPath);
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+}
 
 export interface SqliteReadonlySession {
   /** True when backed by `node:sqlite`, which returns BLOB columns natively as `Uint8Array`. */
@@ -146,6 +209,7 @@ async function readSqliteRowsWithBuiltin<TRow>(
     let db: SqliteDatabaseSync | null = null;
     try {
       db = new sqlite.DatabaseSync(location);
+      applyBusyTimeout(db);
       const rows = db.prepare(query).all() as TRow[];
       if (location === immutableLocation) {
         warnWhenWalSkipped(dbPath);
@@ -238,6 +302,22 @@ export async function withSqliteReadonlySession<T>(
   dbPath: string,
   run: (session: SqliteReadonlySession) => T | Promise<T>,
 ): Promise<T> {
+  try {
+    return await withSqliteReadonlySessionDirect(dbPath, run);
+  } catch (error) {
+    if (!isSqliteBusyError(error) || !existsSync(dbPath)) {
+      throw error;
+    }
+    return withTempSqliteSnapshot(dbPath, (snapshotPath) =>
+      withSqliteReadonlySessionDirect(snapshotPath, run),
+    );
+  }
+}
+
+async function withSqliteReadonlySessionDirect<T>(
+  dbPath: string,
+  run: (session: SqliteReadonlySession) => T | Promise<T>,
+): Promise<T> {
   const builtin = await withSuppressedSqliteWarning(async () => {
     const sqliteModuleId = "node:sqlite";
     let sqlite: {
@@ -285,6 +365,7 @@ export async function withSqliteReadonlySession<T>(
 
   const db = new builtin.DatabaseSync(dbPath, { readOnly: true });
   try {
+    applyBusyTimeout(db);
     return await run({
       nativeBlobs: true,
       query: <TRow>(sql: string) => db.prepare(sql).all() as TRow[],
@@ -312,6 +393,22 @@ export async function withSqliteSession<T>(
   dbPath: string,
   run: (session: SqliteReadonlySession) => T | Promise<T>,
 ): Promise<T> {
+  try {
+    return await withSqliteSessionDirect(dbPath, run);
+  } catch (error) {
+    if (!isSqliteBusyError(error) || !existsSync(dbPath)) {
+      throw error;
+    }
+    return withTempSqliteSnapshot(dbPath, (snapshotPath) =>
+      withSqliteSessionDirect(snapshotPath, run),
+    );
+  }
+}
+
+async function withSqliteSessionDirect<T>(
+  dbPath: string,
+  run: (session: SqliteReadonlySession) => T | Promise<T>,
+): Promise<T> {
   const sqlite = await loadBuiltinSqlite();
   if (!sqlite) {
     return run({
@@ -329,6 +426,7 @@ export async function withSqliteSession<T>(
     try {
       const openDb = new sqlite.DatabaseSync(location);
       db = openDb;
+      applyBusyTimeout(openDb);
       const result = await run({
         nativeBlobs: true,
         query: <TRow>(sql: string) => openDb.prepare(sql).all() as TRow[],
@@ -360,6 +458,19 @@ export async function readSqliteRows<TRow>(
   dbPath: string,
   query: string,
 ): Promise<TRow[]> {
-  const builtinRows = await readSqliteRowsWithBuiltin<TRow>(dbPath, query);
-  return builtinRows ?? readSqliteRowsWithCli<TRow>(dbPath, query);
+  try {
+    const builtinRows = await readSqliteRowsWithBuiltin<TRow>(dbPath, query);
+    return builtinRows ?? readSqliteRowsWithCli<TRow>(dbPath, query);
+  } catch (error) {
+    if (!isSqliteBusyError(error) || !existsSync(dbPath)) {
+      throw error;
+    }
+    return withTempSqliteSnapshot(dbPath, async (snapshotPath) => {
+      const builtinRows = await readSqliteRowsWithBuiltin<TRow>(
+        snapshotPath,
+        query,
+      );
+      return builtinRows ?? readSqliteRowsWithCli<TRow>(snapshotPath, query);
+    });
+  }
 }

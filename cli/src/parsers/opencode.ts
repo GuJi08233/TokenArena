@@ -10,6 +10,7 @@ import type {
 } from "../domain/types";
 import { readSqliteRowsReadonly } from "../infrastructure/sqlite";
 import { registerParser } from "./registry";
+import { normalizeTiming } from "./shared/antigravity-meta";
 import type { IParser, ParseCacheInputs, ToolDefinition } from "./types";
 
 const DEFAULT_DATA_DIR = join(homedir(), ".local", "share", "opencode");
@@ -40,6 +41,7 @@ interface OpenCodeMessage {
   };
   time?: {
     created?: string | number;
+    completed?: string | number;
   };
 }
 
@@ -49,6 +51,7 @@ interface SqliteRow {
   parentSessionID?: string | null;
   role: string;
   created: string | number;
+  completed?: string | number | null;
   modelID: string | null;
   tokens: string | null;
   rootPath: string | null;
@@ -96,6 +99,7 @@ const SQLITE_MESSAGE_WITH_SESSION_QUERY = `SELECT
   s.parent_id as parentSessionID,
   json_extract(m.data, '$.role') as role,
   json_extract(m.data, '$.time.created') as created,
+  json_extract(m.data, '$.time.completed') as completed,
   json_extract(m.data, '$.modelID') as modelID,
   json_extract(m.data, '$.tokens') as tokens,
   json_extract(m.data, '$.path.root') as rootPath
@@ -107,6 +111,7 @@ const SQLITE_LEGACY_MESSAGE_QUERY = `SELECT
   session_id as sessionID,
   json_extract(data, '$.role') as role,
   json_extract(data, '$.time.created') as created,
+  json_extract(data, '$.time.completed') as completed,
   json_extract(data, '$.modelID') as modelID,
   json_extract(data, '$.tokens') as tokens,
   json_extract(data, '$.path.root') as rootPath
@@ -330,6 +335,19 @@ export class OpenCodeParser implements IParser {
       }
       if (!tokens || !hasTokens(tokens)) continue;
 
+      const completedAt =
+        row.completed !== null && row.completed !== undefined
+          ? new Date(row.completed)
+          : null;
+      const timing =
+        completedAt && !Number.isNaN(completedAt.getTime())
+          ? normalizeTiming(
+              completedAt.getTime() - timestamp.getTime(),
+              undefined,
+              false,
+            )
+          : {};
+
       entries.push({
         sessionId: rootSessionId,
         source: "opencode",
@@ -341,6 +359,9 @@ export class OpenCodeParser implements IParser {
         reasoningTokens: tokens.reasoning || 0,
         cachedTokens: tokens.cache?.read || 0,
         cacheCreationTokens: tokens.cache?.write || 0,
+        ...(timing.durationMs !== undefined
+          ? { durationMs: timing.durationMs }
+          : {}),
       });
     }
 
@@ -409,6 +430,18 @@ export class OpenCodeParser implements IParser {
         const tokens = data.tokens;
         if (!tokens || !hasTokens(tokens)) continue;
 
+        const completedAt = data.time?.completed
+          ? new Date(data.time.completed)
+          : null;
+        const timing =
+          completedAt && !Number.isNaN(completedAt.getTime())
+            ? normalizeTiming(
+                completedAt.getTime() - timestamp.getTime(),
+                undefined,
+                false,
+              )
+            : {};
+
         entries.push({
           sessionId: sessionDir.name,
           source: "opencode",
@@ -420,6 +453,9 @@ export class OpenCodeParser implements IParser {
           reasoningTokens: tokens.reasoning || 0,
           cachedTokens: tokens.cache?.read || 0,
           cacheCreationTokens: tokens.cache?.write || 0,
+          ...(timing.durationMs !== undefined
+            ? { durationMs: timing.durationMs }
+            : {}),
         });
       }
     }

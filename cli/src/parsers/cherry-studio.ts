@@ -13,6 +13,7 @@ import {
   withSqliteReadonlySession,
 } from "../infrastructure/sqlite";
 import { registerParser } from "./registry";
+import { normalizeTiming } from "./shared/antigravity-meta";
 import type { IParser, ParseCacheInputs, ToolDefinition } from "./types";
 
 const TOOL_ID = "cherry-studio";
@@ -23,6 +24,22 @@ const DB_RELATIVE = join("Data", "cherrystudio.sqlite");
 // Cherry Studio shows in its sidebar, so the join recovers the session id.
 // Agent-session records point elsewhere and come back with a null topic.
 const USAGE_QUERY = `SELECT
+  u.model_id as modelId,
+  u.no_cache_tokens as noCacheTokens,
+  u.input_tokens as inputTokens,
+  u.output_tokens as outputTokens,
+  u.reasoning_tokens as reasoningTokens,
+  u.cache_read_tokens as cacheReadTokens,
+  u.cache_write_tokens as cacheWriteTokens,
+  u.created_at as createdAt,
+  u.source_name as sourceName,
+  u.time_completion_ms as durationMs,
+  u.time_first_token_ms as ttftMs,
+  m.topic_id as sessionId
+  FROM ai_usage_record u
+  LEFT JOIN message m ON m.id = u.message_id`;
+
+const LEGACY_USAGE_QUERY = `SELECT
   u.model_id as modelId,
   u.no_cache_tokens as noCacheTokens,
   u.input_tokens as inputTokens,
@@ -55,6 +72,9 @@ interface CherryStudioUsageRow {
   cacheReadTokens?: unknown;
   cacheWriteTokens?: unknown;
   createdAt?: unknown;
+  sourceName?: unknown;
+  durationMs?: unknown;
+  ttftMs?: unknown;
   sessionId?: unknown;
 }
 
@@ -192,7 +212,17 @@ export class CherryStudioParser implements IParser {
     }
 
     return withSqliteReadonlySession(dbPath, (session) => {
-      const usageRows = session.query<CherryStudioUsageRow>(USAGE_QUERY);
+      let usageRows: CherryStudioUsageRow[];
+      try {
+        usageRows = session.query<CherryStudioUsageRow>(USAGE_QUERY);
+      } catch (error) {
+        const message = (error as Error).message ?? "";
+        if (message.includes("no such column")) {
+          usageRows = session.query<CherryStudioUsageRow>(LEGACY_USAGE_QUERY);
+        } else {
+          throw error;
+        }
+      }
       if (!processUsage(usageRows)) {
         return null;
       }
@@ -212,6 +242,7 @@ export class CherryStudioParser implements IParser {
 
     const entries: TokenUsageEntry[] = [];
     const usageSessionIds = new Set<string>();
+    const projectBySession = new Map<string, string>();
 
     const messageRows = await this.runQueries(dbPath, (usageRows) => {
       for (const row of usageRows) {
@@ -248,22 +279,35 @@ export class CherryStudioParser implements IParser {
         }
 
         const sessionId = getNonEmptyString(row.sessionId) ?? undefined;
+        const project = getNonEmptyString(row.sourceName)?.trim() || "unknown";
+        const timing = normalizeTiming(
+          toOptionalCount(row.durationMs),
+          toOptionalCount(row.ttftMs),
+          false,
+        );
         entries.push({
           // Rows the topic join could not resolve still count toward buckets,
           // they just cannot take part in session timing.
           sessionId,
           source: TOOL_ID,
           model: getNonEmptyString(row.modelId) ?? "unknown",
-          project: "unknown",
+          project,
           timestamp,
           inputTokens,
           outputTokens,
           reasoningTokens,
           cachedTokens,
           cacheCreationTokens,
+          ...(timing.durationMs !== undefined
+            ? { durationMs: timing.durationMs }
+            : {}),
+          ...(timing.ttftMs !== undefined ? { ttftMs: timing.ttftMs } : {}),
         });
         if (sessionId) {
           usageSessionIds.add(sessionId);
+          if (project !== "unknown" && !projectBySession.has(sessionId)) {
+            projectBySession.set(sessionId, project);
+          }
         }
       }
 
@@ -294,7 +338,7 @@ export class CherryStudioParser implements IParser {
       sessionEvents.push({
         sessionId,
         source: TOOL_ID,
-        project: "unknown",
+        project: projectBySession.get(sessionId) ?? "unknown",
         timestamp,
         role,
       });

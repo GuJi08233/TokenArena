@@ -3,7 +3,9 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useTempDirs } from "../testing/temp-dir";
 import {
+  isSqliteBusyError,
   readSqliteRows,
+  readSqliteRowsReadonly,
   warnWhenWalSkipped,
   withSuppressedSqliteWarning,
 } from "./sqlite";
@@ -175,4 +177,38 @@ describe.skipIf(!sqliteModule)("readSqliteRows", () => {
       readSqliteRows(dbPath, "SELECT id FROM missing_table"),
     ).rejects.toThrow(/no such table/i);
   });
+
+  it("classifies SQLITE_BUSY/locked errors and falls back to a temp snapshot when exclusively locked", async () => {
+    expect(isSqliteBusyError(new Error("database is locked"))).toBe(true);
+    expect(
+      isSqliteBusyError(
+        Object.assign(new Error("busy"), { code: "SQLITE_BUSY" }),
+      ),
+    ).toBe(true);
+    expect(isSqliteBusyError(new Error("no such table: x"))).toBe(false);
+
+    const DatabaseSync = sqliteModule?.DatabaseSync;
+    if (!DatabaseSync) return;
+
+    const dbPath = join(makeTempDir(), "locked.sqlite");
+    const setup = new DatabaseSync(dbPath);
+    setup.exec("CREATE TABLE usage(id TEXT); INSERT INTO usage VALUES ('ok');");
+    setup.close();
+
+    // Hold an exclusive write transaction so a normal read with busy_timeout hits SQLITE_BUSY,
+    // exercising the temporary snapshot copy fallback.
+    const blocker = new DatabaseSync(dbPath);
+    blocker.exec("BEGIN EXCLUSIVE; INSERT INTO usage VALUES ('uncommitted');");
+
+    try {
+      const rows = await readSqliteRowsReadonly<{ id: string }>(
+        dbPath,
+        "SELECT id FROM usage",
+      );
+      expect(rows).toEqual([{ id: "ok" }]);
+    } finally {
+      blocker.exec("ROLLBACK;");
+      blocker.close();
+    }
+  }, 15_000);
 });

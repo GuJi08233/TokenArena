@@ -9,8 +9,11 @@ import {
 import { ensureAppDirs, getSyncLockPath } from "./paths";
 import type { SyncSource } from "./state";
 
+export const SYNC_LOCK_TIMEOUT_MS = 10 * 60_000;
+
 interface LockMetadata {
   createdAt: string;
+  startedAt?: string;
   pid: number;
   source: SyncSource;
 }
@@ -41,14 +44,23 @@ function readLockMetadata(lockPath: string): LockMetadata | null {
   }
 }
 
-function removeStaleLock(lockPath: string): void {
+function isLockExpired(metadata: LockMetadata, now = Date.now()): boolean {
+  const timestamp = metadata.startedAt ?? metadata.createdAt;
+  const startedMs = Date.parse(timestamp);
+  if (!Number.isFinite(startedMs)) {
+    return true;
+  }
+  return now - startedMs > SYNC_LOCK_TIMEOUT_MS;
+}
+
+function removeStaleLock(lockPath: string, now = Date.now()): void {
   const metadata = readLockMetadata(lockPath);
   if (!metadata) {
     rmSync(lockPath, { force: true });
     return;
   }
 
-  if (!isProcessAlive(metadata.pid)) {
+  if (!isProcessAlive(metadata.pid) || isLockExpired(metadata, now)) {
     rmSync(lockPath, { force: true });
   }
 }
@@ -58,9 +70,11 @@ export function tryAcquireSyncLock(source: SyncSource): SyncLock | null {
   const lockPath = getSyncLockPath();
 
   try {
+    const nowIso = new Date().toISOString();
     const fd = openSync(lockPath, "wx", 0o600);
     const metadata: LockMetadata = {
-      createdAt: new Date().toISOString(),
+      createdAt: nowIso,
+      startedAt: nowIso,
       pid: process.pid,
       source,
     };
@@ -82,9 +96,11 @@ export function tryAcquireSyncLock(source: SyncSource): SyncLock | null {
   removeStaleLock(lockPath);
 
   try {
+    const nowIso = new Date().toISOString();
     const fd = openSync(lockPath, "wx", 0o600);
     const metadata: LockMetadata = {
-      createdAt: new Date().toISOString(),
+      createdAt: nowIso,
+      startedAt: nowIso,
       pid: process.pid,
       source,
     };

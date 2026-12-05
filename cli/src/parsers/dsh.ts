@@ -12,6 +12,7 @@ import type {
 import { parseJsonl } from "../infrastructure/fs/utils";
 import { logger } from "../utils/logger";
 import { registerParser } from "./registry";
+import { normalizeTiming } from "./shared/antigravity-meta";
 import type { IParser, ToolDefinition } from "./types";
 
 const TOOL_ID = "dsh";
@@ -62,6 +63,9 @@ interface DshLine {
   /** v0 header: how many leading events a fork inherited. */
   seedLength?: number;
   data?: {
+    turn?: number;
+    step?: number;
+    stream?: Array<{ time?: number; time0?: number }>;
     /** `user/message` rows carry the UserMessage inline: `data.source.kind`. */
     source?: DshMessageSource;
     message?: {
@@ -423,7 +427,15 @@ export class DshParser implements IParser {
       let delegatedTaskPending = (header?.delegationDepth ?? 0) > 0;
 
       let currentModel = "unknown";
+      const stepStarts = new Map<string, number>();
       for (const [index, row] of rows.entries()) {
+        if (row.type === "step/start") {
+          const stepKey = `${row.data?.turn ?? "x"}:${row.data?.step ?? "x"}`;
+          if (typeof row.time === "number" && Number.isFinite(row.time)) {
+            stepStarts.set(stepKey, row.time);
+          }
+          continue;
+        }
         if (row.type === "request/context") {
           const model = row.data?.model;
           if (typeof model === "string" && model) currentModel = model;
@@ -529,6 +541,36 @@ export class DshParser implements IParser {
         if (seenEntryKeys.has(entryKey)) continue;
         seenEntryKeys.add(entryKey);
 
+        const stepKey = `${row.data?.turn ?? "x"}:${row.data?.step ?? "x"}`;
+        const stepStartMs = stepStarts.get(stepKey);
+        if (stepStartMs !== undefined) {
+          stepStarts.delete(stepKey);
+        }
+        let firstOutputMs: number | undefined;
+        if (Array.isArray(row.data?.stream)) {
+          for (const chunk of row.data.stream) {
+            for (const candidate of [chunk?.time, chunk?.time0]) {
+              if (
+                typeof candidate === "number" &&
+                Number.isFinite(candidate) &&
+                (firstOutputMs === undefined || candidate < firstOutputMs)
+              ) {
+                firstOutputMs = candidate;
+              }
+            }
+          }
+        }
+        const timing =
+          stepStartMs !== undefined && typeof row.time === "number"
+            ? normalizeTiming(
+                row.time - stepStartMs,
+                firstOutputMs !== undefined
+                  ? firstOutputMs - stepStartMs
+                  : undefined,
+                true,
+              )
+            : {};
+
         entries.push({
           sessionId,
           source: TOOL_ID,
@@ -540,6 +582,11 @@ export class DshParser implements IParser {
           reasoningTokens,
           cachedTokens,
           cacheCreationTokens,
+          ...(timing.durationMs !== undefined
+            ? { durationMs: timing.durationMs }
+            : {}),
+          ...(timing.ttftMs !== undefined ? { ttftMs: timing.ttftMs } : {}),
+          ...(timing.timingEstimated ? { timingEstimated: true } : {}),
         });
       }
     }

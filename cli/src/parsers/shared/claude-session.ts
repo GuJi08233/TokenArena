@@ -19,6 +19,7 @@ import {
 } from "../../infrastructure/fs/utils";
 import { computeFileFingerprint } from "../../services/parse-cache";
 import type { FileParseCache, IParser, ToolDefinition } from "../types";
+import { normalizeTiming } from "./antigravity-meta";
 
 export const CLAUDE_DESKTOP_ENTRYPOINTS: ReadonlySet<string> = new Set([
   "claude-desktop",
@@ -283,6 +284,70 @@ interface CachedClaudeSnapshot {
   outputTokens: number;
   cachedTokens: number;
   cacheCreationTokens: number;
+  durationMs?: number;
+  ttftMs?: number;
+  timingEstimated?: boolean;
+}
+
+interface ClaudeChainNode {
+  parentUuid: string | null;
+  timestampMs: number;
+  isAttachment: boolean;
+}
+
+interface ClaudeMessageTiming {
+  firstParent: string | null;
+  requestRef: string | null;
+  startsAtFirstBlock: boolean;
+  firstOutputMs: number | null;
+  endMs: number;
+}
+
+const MAX_CLAUDE_CHAIN_HOPS = 32;
+
+function resolveClaudeStartMs(
+  chainNodes: ReadonlyMap<string, ClaudeChainNode>,
+  apiRequests: ReadonlyMap<string, number>,
+  timing: ClaudeMessageTiming,
+): number | null {
+  let chainStart: number | null = null;
+  let cursor = timing.firstParent;
+  for (let hop = 0; hop < MAX_CLAUDE_CHAIN_HOPS && cursor; hop++) {
+    const node = chainNodes.get(cursor);
+    if (!node) break;
+    if (!node.isAttachment) {
+      chainStart = node.timestampMs;
+      break;
+    }
+    cursor = node.parentUuid;
+  }
+  const sentMs = timing.requestRef
+    ? (apiRequests.get(timing.requestRef) ?? null)
+    : null;
+  if (chainStart !== null && sentMs !== null) {
+    return Math.max(chainStart, sentMs);
+  }
+  return chainStart ?? sentMs;
+}
+
+function thinkingBlockStartMs(
+  record: JsonRecord,
+  message: JsonRecord,
+  blockEndMs: number,
+): number | null {
+  const duration = record.thinkingDurationMs;
+  if (
+    typeof duration !== "number" ||
+    !Number.isFinite(duration) ||
+    duration <= 0
+  ) {
+    return null;
+  }
+  const content = message.content;
+  if (!Array.isArray(content) || content.length === 0) return null;
+  const firstBlock = asRecord(content[0]);
+  if (firstBlock?.type !== "thinking") return null;
+  return blockEndMs - duration;
 }
 
 interface CachedClaudeFileData {
@@ -319,6 +384,9 @@ function scanClaudeFile(
     string,
     { snapshot: UsageSnapshot; eventKey: string }
   >();
+  const chainNodes = new Map<string, ClaudeChainNode>();
+  const apiRequests = new Map<string, number>();
+  const messageTimings = new Map<string, ClaudeMessageTiming>();
   let localOrder = 0;
 
   let start = 0;
@@ -349,6 +417,9 @@ function scanClaudeFile(
       !line.includes('"user"') &&
       !line.includes('"tool_use"') &&
       !line.includes('"tool_result"') &&
+      !line.includes('"api-request"') &&
+      !line.includes('"attachment"') &&
+      !line.includes('"system"') &&
       !line.includes("\\u00")
     ) {
       continue;
@@ -383,6 +454,21 @@ function scanClaudeFile(
         getIdentifier(record.request_id) ??
         "";
       const uuid = getIdentifier(record.uuid);
+      const parentUuid = getIdentifier(record.parentUuid);
+      if (uuid) {
+        chainNodes.set(uuid, {
+          parentUuid,
+          timestampMs,
+          isAttachment: record.type === "attachment",
+        });
+      }
+      if (record.type === "api-request") {
+        const apiReqId = getIdentifier(record.id);
+        if (apiReqId) {
+          apiRequests.set(apiReqId, timestampMs);
+        }
+        continue;
+      }
       // 无 ID 的旧记录用文件相对位置和内容识别副本，保留同文件内独立的相同行。
       const anonymousId =
         uuid || messageId
@@ -462,6 +548,27 @@ function scanClaudeFile(
           ? JSON.stringify(["uuid", uuid])
           : JSON.stringify(["anonymous", anonymousId]);
       const pairKey = `${messageKey}\u0000${requestId}`;
+
+      const existingTiming = messageTimings.get(pairKey);
+      if (existingTiming) {
+        if (timestampMs > existingTiming.endMs) {
+          existingTiming.endMs = timestampMs;
+        }
+      } else {
+        const apiBlockIndex = record.apiBlockIndex;
+        const startsAtFirstBlock =
+          apiBlockIndex === undefined || apiBlockIndex === 0;
+        messageTimings.set(pairKey, {
+          firstParent: parentUuid,
+          requestRef: getIdentifier(record.requestRef),
+          startsAtFirstBlock,
+          firstOutputMs: startsAtFirstBlock
+            ? thinkingBlockStartMs(record, message, timestampMs)
+            : null,
+          endMs: timestampMs,
+        });
+      }
+
       const existingPair = fileSnapshots.get(pairKey);
       const nextSnapshot = selectSnapshot(existingPair?.snapshot, {
         entry,
@@ -482,6 +589,25 @@ function scanClaudeFile(
     const sepIndex = pairKey.indexOf("\u0000");
     const messageKey = pairKey.slice(0, sepIndex);
     const requestId = pairKey.slice(sepIndex + 1);
+    const msgTiming = messageTimings.get(pairKey);
+    let durationMs: number | undefined;
+    let ttftMs: number | undefined;
+    let timingEstimated: boolean | undefined;
+    if (msgTiming?.startsAtFirstBlock) {
+      const startMs = resolveClaudeStartMs(chainNodes, apiRequests, msgTiming);
+      if (startMs !== null) {
+        const computed = normalizeTiming(
+          msgTiming.endMs - startMs,
+          msgTiming.firstOutputMs !== null
+            ? msgTiming.firstOutputMs - startMs
+            : undefined,
+          true,
+        );
+        durationMs = computed.durationMs;
+        ttftMs = computed.ttftMs;
+        timingEstimated = computed.timingEstimated;
+      }
+    }
     snapshots.push({
       messageKey,
       requestId,
@@ -495,6 +621,9 @@ function scanClaudeFile(
       outputTokens: snapshot.entry.outputTokens,
       cachedTokens: snapshot.entry.cachedTokens,
       cacheCreationTokens: snapshot.entry.cacheCreationTokens ?? 0,
+      ...(durationMs !== undefined ? { durationMs } : {}),
+      ...(ttftMs !== undefined ? { ttftMs } : {}),
+      ...(timingEstimated ? { timingEstimated: true } : {}),
     });
   }
 
@@ -587,6 +716,11 @@ export class ClaudeSessionParser implements IParser {
           reasoningTokens: 0,
           cachedTokens: item.cachedTokens,
           cacheCreationTokens: item.cacheCreationTokens,
+          ...(item.durationMs !== undefined
+            ? { durationMs: item.durationMs }
+            : {}),
+          ...(item.ttftMs !== undefined ? { ttftMs: item.ttftMs } : {}),
+          ...(item.timingEstimated ? { timingEstimated: true } : {}),
         };
         let requests = snapshots.get(item.messageKey);
         if (!requests) {

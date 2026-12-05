@@ -126,11 +126,26 @@ function persistUploadManifest(manifest: UploadManifest, quiet: boolean): void {
   }
 }
 
+export type SyncProgressEvent =
+  | {
+      type: "stage";
+      stage: "scanning" | "settings" | "uploading" | "completed" | "skipped";
+      message?: string;
+    }
+  | {
+      type: "progress";
+      sentBytes: number;
+      totalBytes: number;
+      batch: number;
+      totalBatches: number;
+    };
+
 export interface SyncOptions {
   source?: SyncSource;
   throws?: boolean;
   quiet?: boolean;
   rebuild?: boolean;
+  onEvent?: (event: SyncProgressEvent) => void;
 }
 
 export interface SyncResult {
@@ -376,7 +391,15 @@ export async function runSync(
     source = "manual",
     throws = false,
     rebuild = false,
+    onEvent,
   } = opts;
+  const emitEvent = (event: SyncProgressEvent) => {
+    try {
+      onEvent?.(event);
+    } catch {
+      // Never let a listener error abort sync state transitions.
+    }
+  };
 
   const lock = tryAcquireSyncLock(source);
   if (!lock) {
@@ -387,6 +410,7 @@ export async function runSync(
 
     markSyncFailed(source, message, "skipped_locked");
     logger.info(message);
+    emitEvent({ type: "stage", stage: "skipped", message });
     return {
       buckets: 0,
       sessions: 0,
@@ -395,6 +419,7 @@ export async function runSync(
   }
 
   markSyncStarted(source);
+  emitEvent({ type: "stage", stage: "scanning" });
 
   let totalIngested = 0;
   let totalSessionsSynced = 0;
@@ -449,6 +474,11 @@ export async function runSync(
         logger.info("No new usage data found.");
       }
       markSyncSucceeded(source, { buckets: 0, sessions: 0 });
+      emitEvent({
+        type: "stage",
+        stage: "completed",
+        message: "No new usage data found.",
+      });
       return { buckets: 0, sessions: 0 };
     }
 
@@ -467,6 +497,7 @@ export async function runSync(
       throw new SyncFailure(insecureUrlReason, "error");
     }
 
+    emitEvent({ type: "stage", stage: "settings" });
     let settings: ApiSettings | null;
     try {
       if (prefetchedSettings) {
@@ -596,6 +627,11 @@ export async function runSync(
         persistUploadManifest(uploadDiff.nextManifest, quiet);
       }
       markSyncSucceeded(source, { buckets: 0, sessions: 0 });
+      emitEvent({
+        type: "stage",
+        stage: "completed",
+        message: "No new or updated usage data to upload.",
+      });
       return { buckets: 0, sessions: 0 };
     }
 
@@ -659,6 +695,7 @@ export async function runSync(
     const batchSentBytes = new Array<number>(totalBatches).fill(0);
     let completedBatches = 0;
     let lastProgressWriteAt = 0;
+    emitEvent({ type: "stage", stage: "uploading" });
 
     const reportProgress = (
       batchIdx: number,
@@ -680,7 +717,21 @@ export async function runSync(
         displayTotal,
       );
       const displayBatch = Math.min(totalBatches, completedBatches + 1);
-      writeUploadProgress(totalSent, displayTotal, displayBatch, totalBatches);
+      emitEvent({
+        type: "progress",
+        sentBytes: totalSent,
+        totalBytes: displayTotal,
+        batch: displayBatch,
+        totalBatches,
+      });
+      if (!quiet) {
+        writeUploadProgress(
+          totalSent,
+          displayTotal,
+          displayBatch,
+          totalBatches,
+        );
+      }
     };
 
     const uploadSingleBatch = async (batchIdx: number) => {
@@ -693,7 +744,7 @@ export async function runSync(
         device,
         batch,
         batchSessions.length > 0 ? batchSessions : undefined,
-        quiet
+        quiet && !onEvent
           ? undefined
           : (sent, total) => reportProgress(batchIdx, sent, total),
         {
@@ -708,6 +759,16 @@ export async function runSync(
       totalSessionsSynced += result.sessions ?? batchSessions.length;
       batchSentBytes[batchIdx] = batchPayloadSizes[batchIdx] ?? 0;
       completedBatches += 1;
+      emitEvent({
+        type: "progress",
+        sentBytes: Math.min(
+          batchSentBytes.reduce((sum, n) => sum + n, 0),
+          totalPayloadBytes,
+        ),
+        totalBytes: totalPayloadBytes,
+        batch: completedBatches,
+        totalBatches,
+      });
     };
 
     // Upload intermediate batches (syncAchievements: false) with bounded
@@ -772,6 +833,11 @@ export async function runSync(
     markSyncSucceeded(source, {
       buckets: totalIngested,
       sessions: totalSessionsSynced,
+    });
+    emitEvent({
+      type: "stage",
+      stage: "completed",
+      message: `Synced ${syncParts.join(" + ")}.`,
     });
 
     return {

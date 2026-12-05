@@ -16,6 +16,7 @@ import {
 import { computeFileFingerprint } from "../services/parse-cache";
 import { logger } from "../utils/logger";
 import { registerParser } from "./registry";
+import { normalizeTiming } from "./shared/antigravity-meta";
 import type { FileParseCache, IParser, ToolDefinition } from "./types";
 
 const TOOL_ID = "codex";
@@ -36,11 +37,14 @@ interface CodexEvent {
   timestamp?: string;
   payload?: {
     type?: string;
+    role?: string;
     id?: string;
     thread_id?: string;
     threadId?: string;
     forked_from_id?: string;
     forked_from_ordinal_exclusive?: number;
+    started_at_ms?: number;
+    item?: { type?: string };
     source?: { subagent?: { thread_spawn?: { parent_thread_id?: string } } };
     model?: string;
     cwd?: string;
@@ -64,6 +68,8 @@ interface TokenEvent {
   snapshotSource: string;
   total: Usage | null;
   last: Usage | null;
+  durationMs?: number;
+  ttftMs?: number;
 }
 
 interface Rollout {
@@ -210,6 +216,16 @@ function readRollout(path: string): Rollout | null {
   let maxOrdinal: number | null = null;
   let start = 0;
   const contentLength = content.length;
+  // Lightweight per-rollout request timer modeled on cc-switch's RequestTimer.
+  let lastBoundaryMs: number | null = null;
+  let lastTokenCountMs: number | null = null;
+  let requestStartMs: number | null = null;
+  let lastModelOutputMs: number | null = null;
+  let toolOutputAfterModelOutputMs: number | null = null;
+  let usageRecordEndMs: number | null = null;
+  let firstOutputMs: number | null = null;
+  const SAME_FLUSH_SLACK_MS = 100;
+
   while (start <= contentLength) {
     const newlineIndex = content.indexOf("\n", start);
     const end = newlineIndex === -1 ? contentLength : newlineIndex;
@@ -228,6 +244,7 @@ function readRollout(path: string): Rollout | null {
         maxOrdinal = event.ordinal;
       }
       const timestamp = readTimestamp(event.timestamp);
+      const tsMs = timestamp ? timestamp.getTime() : null;
       const order = timestampOrder(event.timestamp, timestamp);
       if (order !== null) {
         if (order > latestTimestampOrder) latestTimestampOrder = order;
@@ -242,7 +259,74 @@ function readRollout(path: string): Rollout | null {
           model;
         if (timestamp && order !== null)
           prompts.push({ line, timestamp, timestampOrder: order });
+        if (tsMs !== null) {
+          lastBoundaryMs =
+            lastBoundaryMs === null ? tsMs : Math.max(lastBoundaryMs, tsMs);
+        }
+      } else if (event.type === "token_usage_record" && tsMs !== null) {
+        usageRecordEndMs = tsMs;
+      } else if (event.type === "response_item" && tsMs !== null) {
+        const itemType = event.payload?.type ?? "";
+        if (itemType === "message") {
+          if (event.payload?.role === "assistant") {
+            const trailsTokenCount =
+              requestStartMs === null &&
+              lastTokenCountMs !== null &&
+              tsMs - lastTokenCountMs <= SAME_FLUSH_SLACK_MS;
+            if (!trailsTokenCount) {
+              requestStartMs ??= lastBoundaryMs;
+              lastModelOutputMs = tsMs;
+              toolOutputAfterModelOutputMs = null;
+            }
+          } else {
+            lastBoundaryMs =
+              lastBoundaryMs === null ? tsMs : Math.max(lastBoundaryMs, tsMs);
+          }
+        } else if (itemType === "reasoning" || itemType.endsWith("_call")) {
+          const trailsTokenCount =
+            requestStartMs === null &&
+            lastTokenCountMs !== null &&
+            tsMs - lastTokenCountMs <= SAME_FLUSH_SLACK_MS;
+          if (!trailsTokenCount) {
+            requestStartMs ??= lastBoundaryMs;
+            lastModelOutputMs = tsMs;
+            toolOutputAfterModelOutputMs = null;
+          }
+        } else if (itemType.endsWith("_output")) {
+          lastBoundaryMs =
+            lastBoundaryMs === null ? tsMs : Math.max(lastBoundaryMs, tsMs);
+          if (lastModelOutputMs !== null) {
+            toolOutputAfterModelOutputMs = tsMs;
+          }
+        }
+      } else if (event.type === "event_msg") {
+        const msgType = event.payload?.type;
+        if (msgType === "task_started" || msgType === "turn_aborted") {
+          requestStartMs = null;
+          lastModelOutputMs = null;
+          toolOutputAfterModelOutputMs = null;
+          usageRecordEndMs = null;
+          firstOutputMs = null;
+          if (tsMs !== null) {
+            lastBoundaryMs =
+              lastBoundaryMs === null ? tsMs : Math.max(lastBoundaryMs, tsMs);
+          }
+        } else if (msgType === "item_completed") {
+          const itemType = event.payload?.item?.type;
+          const startedAt = event.payload?.started_at_ms;
+          if (
+            (itemType === "Reasoning" || itemType === "AgentMessage") &&
+            typeof startedAt === "number" &&
+            Number.isFinite(startedAt)
+          ) {
+            firstOutputMs =
+              firstOutputMs === null
+                ? startedAt
+                : Math.min(firstOutputMs, startedAt);
+          }
+        }
       }
+
       if (event.type !== "event_msg" || event.payload?.type !== "token_count")
         continue;
       const info = event.payload.info;
@@ -255,6 +339,30 @@ function readRollout(path: string): Rollout | null {
         readId(info.model_name) ||
         readId(event.payload.model) ||
         model;
+
+      const reqStart = requestStartMs ?? lastBoundaryMs;
+      const reqEnd =
+        usageRecordEndMs ??
+        (toolOutputAfterModelOutputMs !== null ? lastModelOutputMs : tsMs);
+      const timing =
+        reqStart !== null && reqEnd !== null
+          ? normalizeTiming(
+              reqEnd - reqStart,
+              firstOutputMs !== null ? firstOutputMs - reqStart : undefined,
+              true,
+            )
+          : {};
+      if (tsMs !== null) {
+        lastTokenCountMs = tsMs;
+        lastBoundaryMs =
+          lastBoundaryMs === null ? tsMs : Math.max(lastBoundaryMs, tsMs);
+      }
+      requestStartMs = null;
+      lastModelOutputMs = null;
+      toolOutputAfterModelOutputMs = null;
+      usageRecordEndMs = null;
+      firstOutputMs = null;
+
       tokens.push({
         line,
         timestamp,
@@ -264,6 +372,10 @@ function readRollout(path: string): Rollout | null {
         last,
         signature: JSON.stringify([total, last]),
         snapshotSource: readId(event.payload.rate_limits?.limit_id) || "",
+        ...(timing.durationMs !== undefined
+          ? { durationMs: timing.durationMs }
+          : {}),
+        ...(timing.ttftMs !== undefined ? { ttftMs: timing.ttftMs } : {}),
       });
     } catch {
       // 活跃日志的末行可能尚未写完；其他损坏行也不会阻塞后续记录。
@@ -357,6 +469,8 @@ interface CachedCodexTokenEvent {
   snapshotSource: string;
   total: Usage | null;
   last: Usage | null;
+  durationMs?: number;
+  ttftMs?: number;
 }
 
 interface CachedCodexRollout {
@@ -404,6 +518,10 @@ function serializeRollout(rollout: Rollout): CachedCodexRollout {
       snapshotSource: token.snapshotSource,
       total: token.total,
       last: token.last,
+      ...(token.durationMs !== undefined
+        ? { durationMs: token.durationMs }
+        : {}),
+      ...(token.ttftMs !== undefined ? { ttftMs: token.ttftMs } : {}),
     })),
     prompts: rollout.prompts.map((prompt) => ({
       line: prompt.line,
@@ -443,6 +561,10 @@ function deserializeRollout(cached: CachedCodexRollout): Rollout {
       snapshotSource: token.snapshotSource,
       total: token.total,
       last: token.last,
+      ...(token.durationMs !== undefined
+        ? { durationMs: token.durationMs }
+        : {}),
+      ...(token.ttftMs !== undefined ? { ttftMs: token.ttftMs } : {}),
     })),
     prompts: cached.prompts.map((prompt) => ({
       line: prompt.line,
@@ -690,6 +812,10 @@ export class CodexParser implements IParser {
             outputTokens: usage.output - reasoningTokens,
             reasoningTokens,
             cachedTokens,
+            ...(token.durationMs !== undefined
+              ? { durationMs: token.durationMs, timingEstimated: true }
+              : {}),
+            ...(token.ttftMs !== undefined ? { ttftMs: token.ttftMs } : {}),
           });
         }
         for (let index = ownPrefix; index < file.tokens.length; index++)

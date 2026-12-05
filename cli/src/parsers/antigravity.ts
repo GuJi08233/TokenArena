@@ -15,6 +15,14 @@ import {
 import { computeWalDbFingerprint } from "../services/parse-cache";
 import { registerParser } from "./registry";
 import {
+  type AntigravityConversationSummary,
+  computeAntigravityStepTiming,
+  extractAntigravityGeneratorTiming,
+  extractAntigravityStepTimestamps,
+  loadAntigravitySummaries,
+  resolveSummaryProject,
+} from "./shared/antigravity-meta";
+import {
   decodeProtobuf,
   getProtobufBytes,
   getProtobufMessage,
@@ -358,6 +366,8 @@ interface CachedAntigravityEntry {
   outputTokens: number;
   cachedTokens: number;
   cacheCreationTokens: number;
+  durationMs?: number;
+  ttftMs?: number;
 }
 
 interface CachedAntigravityDbData {
@@ -389,7 +399,19 @@ export class AntigravityParser implements IParser {
   listCacheInputs(): ParseCacheInputs | null {
     const { sources, incomplete } = discoverDatabases(this.homeDir);
     if (incomplete) return null;
-    return { sqliteDbs: sources.map((source) => source.dbPath) };
+    const sqliteDbs = sources.map((source) => source.dbPath);
+    for (const { directory } of CHANNELS) {
+      const summariesDb = join(
+        this.homeDir,
+        ".gemini",
+        directory,
+        "conversation_summaries.db",
+      );
+      if (existsSync(summariesDb)) {
+        sqliteDbs.push(summariesDb);
+      }
+    }
+    return { sqliteDbs };
   }
 
   private async queryDatabase(dbPath: string): Promise<{
@@ -479,6 +501,20 @@ export class AntigravityParser implements IParser {
       stems.add(source.stem);
     }
 
+    const summariesByNamespace = new Map<
+      string,
+      Map<string, AntigravityConversationSummary>
+    >();
+    if (!this.customQueryRows) {
+      for (const { directory, namespace } of CHANNELS) {
+        const channelDir = join(this.homeDir, ".gemini", directory);
+        const summaries = await loadAntigravitySummaries(channelDir);
+        if (summaries.size > 0) {
+          summariesByNamespace.set(namespace, summaries);
+        }
+      }
+    }
+
     const linksByNamespace = new Map<
       string,
       Map<string, TrajectoryParentLink>
@@ -520,6 +556,10 @@ export class AntigravityParser implements IParser {
             reasoningTokens: 0,
             cachedTokens: item.cachedTokens,
             cacheCreationTokens: item.cacheCreationTokens,
+            ...(item.durationMs !== undefined
+              ? { durationMs: item.durationMs }
+              : {}),
+            ...(item.ttftMs !== undefined ? { ttftMs: item.ttftMs } : {}),
           });
         }
         if (cached.link.parentStem || cached.link.rootStem) {
@@ -581,6 +621,10 @@ export class AntigravityParser implements IParser {
             outputTokens: entry.outputTokens,
             cachedTokens: entry.cachedTokens,
             cacheCreationTokens: entry.cacheCreationTokens ?? 0,
+            ...(entry.durationMs !== undefined
+              ? { durationMs: entry.durationMs }
+              : {}),
+            ...(entry.ttftMs !== undefined ? { ttftMs: entry.ttftMs } : {}),
           });
         }
         fileCache.set<CachedAntigravityDbData>(cacheKey, dbFingerprint, {
@@ -613,15 +657,32 @@ export class AntigravityParser implements IParser {
     const selected = new Map<string, TokenUsageEntry>();
     for (const { source, entries: sourceEntries } of parsedSources) {
       const rootSessionId = resolveSessionId(source);
+      const summaries = summariesByNamespace.get(source.namespace);
+      const link = linksByNamespace.get(source.namespace)?.get(source.stem);
+      const rootStem =
+        source.namespace && rootSessionId.startsWith(source.namespace)
+          ? rootSessionId.slice(source.namespace.length)
+          : rootSessionId;
+      const summaryProject = summaries
+        ? (resolveSummaryProject(
+            source.stem,
+            summaries,
+            link?.parentStem ?? link?.rootStem,
+          ) ?? resolveSummaryProject(rootStem, summaries))
+        : null;
       for (const [key, entry] of sourceEntries) {
         // Per-database maps already retain the last step for a response. Across
         // databases the first response wins, with stable preceding Insiders.
         if (!selected.has(key)) {
+          const nextProject =
+            summaryProject && entry.project === "unknown"
+              ? summaryProject
+              : entry.project;
           selected.set(
             key,
-            rootSessionId === entry.sessionId
+            rootSessionId === entry.sessionId && nextProject === entry.project
               ? entry
-              : { ...entry, sessionId: rootSessionId },
+              : { ...entry, sessionId: rootSessionId, project: nextProject },
           );
         }
       }
@@ -657,8 +718,16 @@ export class AntigravityParser implements IParser {
     steps: StepRow[],
   ): { entries: Map<string, TokenUsageEntry>; partial: boolean } {
     const entries = new Map<string, TokenUsageEntry>();
+    const stepSpans = new Map<
+      string,
+      { beganMs: number | null; firstMs: number | null; endedMs: number | null }
+    >();
     const generatorData = new Map<number, unknown>();
     const decodedModels = new Map<number, string>();
+    const decodedGenTimings = new Map<
+      number,
+      { durationMs?: number; ttftMs?: number }
+    >();
     let partial = false;
     const markPartial = () => {
       partial = true;
@@ -670,6 +739,16 @@ export class AntigravityParser implements IParser {
       const model = readModel(generatorData, index, markPartial);
       decodedModels.set(index, model);
       return model;
+    };
+    const resolveGeneratorTiming = (index: number | undefined) => {
+      if (index === undefined || !generatorData.has(index)) return {};
+      const cached = decodedGenTimings.get(index);
+      if (cached !== undefined) return cached;
+      const timing = extractAntigravityGeneratorTiming(
+        toBytes(generatorData.get(index)),
+      );
+      decodedGenTimings.set(index, timing);
+      return timing;
     };
 
     for (const row of generators) {
@@ -748,6 +827,31 @@ export class AntigravityParser implements IParser {
         continue;
       }
 
+      const key = usage.responseId
+        ? `response:${namespace}${usage.responseId}`
+        : `step:${sessionId}:${stepIndex}`;
+
+      const rawSpan = extractAntigravityStepTimestamps(metadata);
+      const prevSpan = stepSpans.get(key);
+      const mergedSpan = prevSpan
+        ? {
+            beganMs: prevSpan.beganMs ?? rawSpan.beganMs,
+            firstMs: prevSpan.firstMs ?? rawSpan.firstMs,
+            endedMs: rawSpan.endedMs ?? prevSpan.endedMs,
+          }
+        : rawSpan;
+      stepSpans.set(key, mergedSpan);
+
+      const stepTiming = computeAntigravityStepTiming(
+        mergedSpan.beganMs,
+        mergedSpan.firstMs,
+        mergedSpan.endedMs,
+      );
+      const timing =
+        stepTiming.durationMs !== undefined
+          ? stepTiming
+          : resolveGeneratorTiming(modelIndex);
+
       const entry: TokenUsageEntry = {
         sessionId,
         source: TOOL_ID,
@@ -759,10 +863,11 @@ export class AntigravityParser implements IParser {
         reasoningTokens: 0,
         cachedTokens: usage.cachedTokens,
         cacheCreationTokens: usage.cacheCreationTokens,
+        ...(timing.durationMs !== undefined
+          ? { durationMs: timing.durationMs }
+          : {}),
+        ...(timing.ttftMs !== undefined ? { ttftMs: timing.ttftMs } : {}),
       };
-      const key = usage.responseId
-        ? `response:${namespace}${usage.responseId}`
-        : `step:${sessionId}:${stepIndex}`;
       // Later non-empty steps replace earlier snapshots for the same response.
       entries.set(key, entry);
     }

@@ -2,6 +2,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readFileSafe } from "../fs/utils";
 
+declare const __TOKEN_ARENA_VERSION__: string | undefined;
+
 const FALLBACK_VERSION = "0.0.0";
 
 const versionCache = new Map<string, string>();
@@ -43,6 +45,26 @@ function readPackageVersion(startDir: string): string | undefined {
   }
 }
 
+function getEmbeddedVersion(): string | undefined {
+  try {
+    if (
+      typeof __TOKEN_ARENA_VERSION__ === "string" &&
+      __TOKEN_ARENA_VERSION__.length > 0
+    ) {
+      return __TOKEN_ARENA_VERSION__;
+    }
+  } catch {
+    // Not defined in unbundled/Node CLI builds.
+  }
+
+  const globalVersion = (
+    globalThis as { __TOKEN_ARENA_EMBEDDED_VERSION__?: unknown }
+  ).__TOKEN_ARENA_EMBEDDED_VERSION__;
+  return typeof globalVersion === "string" && globalVersion.length > 0
+    ? globalVersion
+    : undefined;
+}
+
 /**
  * Resolves the CLI version from the nearest owning package.json.
  *
@@ -59,7 +81,8 @@ export function getCliVersion(metaUrl = import.meta.url): string {
     return cached;
   }
 
-  const version = readPackageVersion(startDir) ?? FALLBACK_VERSION;
+  const version =
+    readPackageVersion(startDir) ?? getEmbeddedVersion() ?? FALLBACK_VERSION;
   versionCache.set(startDir, version);
 
   return version;

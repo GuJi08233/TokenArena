@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { writePrivateFile } from "../fs/private-files";
 import { ensureAppDirs, getSyncStatePath } from "./paths";
 
-export type SyncSource = "daemon" | "default" | "init" | "manual";
+export type SyncSource = "daemon" | "default" | "desktop" | "init" | "manual";
 
 export type SyncStateStatus =
   | "auth_error"

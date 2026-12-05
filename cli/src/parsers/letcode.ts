@@ -15,6 +15,10 @@ import {
   readFileSafe,
 } from "../infrastructure/fs/utils";
 import { registerParser } from "./registry";
+import {
+  normalizeTiming,
+  projectFromWorkspaceUri,
+} from "./shared/antigravity-meta";
 import type { IParser, ToolDefinition } from "./types";
 
 const TOOL_ID = "letcode";
@@ -28,6 +32,9 @@ interface LetcodeEvent {
   phase?: string;
   usage_completeness?: string;
   session_id?: string;
+  logical_request_id?: string;
+  attempt?: number | string;
+  root?: string;
   model?: string;
   timestamp_ms?: number | string;
   provider_input_tokens?: number | string;
@@ -181,6 +188,20 @@ export class LetcodeParser implements IParser {
 
         const fallbackSessionId =
           extractSessionId(filePath) || basename(filePath);
+        let project = "unknown";
+        for (const row of rows) {
+          if (
+            row.kind === "session_workspace" &&
+            typeof row.root === "string"
+          ) {
+            const resolved = projectFromWorkspaceUri(row.root);
+            if (resolved) {
+              project = resolved;
+              break;
+            }
+          }
+        }
+        const requestStartMs = new Map<string, number>();
 
         for (const row of rows) {
           const sessionId =
@@ -190,12 +211,21 @@ export class LetcodeParser implements IParser {
           const timestamp = parseTimestamp(row.timestamp_ms);
           if (!timestamp) continue;
 
+          if (
+            row.kind === "llm_request_telemetry" &&
+            row.phase === "started" &&
+            row.logical_request_id
+          ) {
+            const reqKey = `${sessionId}|${row.logical_request_id}|${row.attempt ?? 1}`;
+            requestStartMs.set(reqKey, timestamp.getTime());
+          }
+
           const role = toSessionRole(row.kind);
           if (role) {
             sessionEvents.push({
               sessionId,
               source: TOOL_ID,
-              project: "unknown",
+              project,
               timestamp,
               role,
             });
@@ -233,16 +263,34 @@ export class LetcodeParser implements IParser {
           }
           seenEntryKeys.add(entryKey);
 
+          let durationMs: number | undefined;
+          let timingEstimated: boolean | undefined;
+          if (row.logical_request_id) {
+            const reqKey = `${sessionId}|${row.logical_request_id}|${row.attempt ?? 1}`;
+            const startMs = requestStartMs.get(reqKey);
+            if (startMs !== undefined) {
+              const timing = normalizeTiming(
+                timestamp.getTime() - startMs,
+                undefined,
+                true,
+              );
+              durationMs = timing.durationMs;
+              timingEstimated = timing.timingEstimated;
+            }
+          }
+
           entries.push({
             sessionId,
             source: TOOL_ID,
             model,
-            project: "unknown",
+            project,
             timestamp,
             inputTokens,
             outputTokens,
             reasoningTokens,
             cachedTokens,
+            ...(durationMs !== undefined ? { durationMs } : {}),
+            ...(timingEstimated ? { timingEstimated } : {}),
           });
         }
       }

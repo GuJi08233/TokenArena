@@ -1,6 +1,21 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { hostname } from "node:os";
 import { hasInvalidTokenCounts } from "./token-usage";
 import type { TokenBucket, TokenUsageEntry } from "./types";
+
+const rawEntriesCollectorStorage = new AsyncLocalStorage<TokenUsageEntry[]>();
+
+/**
+ * Runs an async parser operation while capturing all valid raw `TokenUsageEntry`
+ * records passed through `aggregateToBuckets()` inside the current async scope.
+ */
+export async function withRawEntriesCollector<T>(
+  fn: () => Promise<T>,
+): Promise<{ result: T; entries: TokenUsageEntry[] }> {
+  const entries: TokenUsageEntry[] = [];
+  const result = await rawEntriesCollectorStorage.run(entries, fn);
+  return { result, entries };
+}
 
 /**
  * Round a date down to the nearest 30-minute bucket
@@ -21,10 +36,15 @@ export function aggregateToBuckets(entries: TokenUsageEntry[]): TokenBucket[] {
   const map = new Map<string, TokenBucket>();
   const bucketStartCache = new Map<number, string>();
   const host = hostname().replace(/\.local$/, "");
+  const collector = rawEntriesCollectorStorage.getStore();
 
   for (const e of entries) {
     if (hasInvalidTokenCounts(e)) {
       continue;
+    }
+
+    if (collector) {
+      collector.push(e);
     }
 
     const ms = e.timestamp.getTime();

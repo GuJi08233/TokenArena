@@ -24,6 +24,8 @@
   "scripts": {
     "dev": "tsx src/index.ts",
     "build": "tsup",
+    "build:worker:exe": "node scripts/build-worker.mjs exe",
+    "build:worker:mjs": "node scripts/build-worker.mjs mjs",
     "prepack": "pnpm run build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",

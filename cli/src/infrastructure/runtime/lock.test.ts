@@ -109,4 +109,37 @@ describe("runtime/lock", () => {
     expect(lock).not.toBeNull();
     lock?.release();
   });
+
+  it("reclaims locks older than SYNC_LOCK_TIMEOUT_MS even if PID is alive", async () => {
+    const tmp = makeTempDir("ta-lock-");
+    process.env.XDG_RUNTIME_DIR = tmp;
+    process.env.XDG_STATE_HOME = tmp;
+    const { getSyncLockPath } = await import("./paths");
+    const { SYNC_LOCK_TIMEOUT_MS, tryAcquireSyncLock } = await importLock();
+    const lockPath = getSyncLockPath();
+    const { mkdirSync, readFileSync } = await import("node:fs");
+    mkdirSync(join(tmp, "tokenarena"), { recursive: true });
+    const expiredAt = new Date(
+      Date.now() - SYNC_LOCK_TIMEOUT_MS - 5_000,
+    ).toISOString();
+    writeFileSync(
+      lockPath,
+      JSON.stringify({
+        createdAt: expiredAt,
+        startedAt: expiredAt,
+        pid: process.pid,
+        source: "daemon",
+      }),
+    );
+
+    const lock = tryAcquireSyncLock("desktop");
+    expect(lock).not.toBeNull();
+    const written = JSON.parse(readFileSync(lockPath, "utf-8")) as {
+      startedAt?: string;
+      source?: string;
+    };
+    expect(written.startedAt).toBeTruthy();
+    expect(written.source).toBe("desktop");
+    lock?.release();
+  });
 });

@@ -14,6 +14,7 @@ import {
   trimTrailingSeparators,
 } from "../../infrastructure/fs/utils";
 import type { IParser, ToolDefinition } from "../types";
+import { normalizeTiming } from "./antigravity-meta";
 
 interface PiUsage {
   input?: number;
@@ -41,6 +42,9 @@ interface PiEvent {
   message?: {
     role?: string;
     timestamp?: string | number;
+    durationMs?: number;
+    duration?: number;
+    ttft?: number;
     model?: string;
     responseModel?: string;
     provider?: string;
@@ -345,6 +349,18 @@ export function parsePiSessions(
         role: "assistant",
       });
 
+      const rawDur =
+        typeof message?.durationMs === "number" && message.durationMs > 0
+          ? message.durationMs
+          : typeof message?.duration === "number" && message.duration > 0
+            ? message.duration
+            : undefined;
+      const rawTtft =
+        typeof message?.ttft === "number" && message.ttft >= 0
+          ? message.ttft
+          : undefined;
+      const timing = normalizeTiming(rawDur, rawTtft, false);
+
       entries.push({
         sessionId,
         source: toolId,
@@ -359,6 +375,10 @@ export function parsePiSessions(
         reasoningTokens,
         cachedTokens,
         cacheCreationTokens,
+        ...(timing.durationMs !== undefined
+          ? { durationMs: timing.durationMs }
+          : {}),
+        ...(timing.ttftMs !== undefined ? { ttftMs: timing.ttftMs } : {}),
       });
     }
   }

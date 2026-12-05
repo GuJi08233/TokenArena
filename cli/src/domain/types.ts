@@ -12,6 +12,12 @@ export interface TokenUsageEntry {
   reasoningTokens: number;
   cachedTokens: number;
   cacheCreationTokens?: number;
+  /** Total request duration in ms (local analytics only, never uploaded). */
+  durationMs?: number;
+  /** Time to first token in ms (local analytics only, never uploaded). */
+  ttftMs?: number;
+  /** True when timing was estimated from session-log timestamps rather than natively measured. */
+  timingEstimated?: boolean;
 }
 
 export interface SessionModelUsage {

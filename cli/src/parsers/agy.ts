@@ -21,8 +21,23 @@ import {
   readFileSafe,
   trimTrailingSeparators,
 } from "../infrastructure/fs/utils";
+import { withSqliteReadonlySession } from "../infrastructure/sqlite";
 import { computeFileFingerprint } from "../services/parse-cache";
 import { registerParser } from "./registry";
+import {
+  type AntigravityConversationSummary,
+  computeAntigravityStepTiming,
+  extractAntigravityGeneratorTiming,
+  extractAntigravityStepTimestamps,
+  loadAntigravitySummaries,
+  type RequestTiming,
+  resolveSummaryProject,
+} from "./shared/antigravity-meta";
+import {
+  decodeProtobuf,
+  getProtobufMessage,
+  getProtobufVarint,
+} from "./shared/protobuf";
 import type { FileParseCache, IParser, ToolDefinition } from "./types";
 
 const TOOL_ID = "agy";
@@ -234,6 +249,7 @@ function sessionIdFromTranscript(filePath: string, brainRoot: string): string {
 }
 
 interface CachedAgyEntry {
+  stepIndex?: number;
   sessionId: string;
   model: string;
   project: string;
@@ -242,6 +258,8 @@ interface CachedAgyEntry {
   outputTokens: number;
   cachedTokens: number;
   cacheCreationTokens: number;
+  durationMs?: number;
+  ttftMs?: number;
 }
 
 interface CachedAgyEvent {
@@ -294,6 +312,109 @@ function findTranscriptFilesInSessionDir(sessionDir: string): string[] {
   };
   walk(sessionDir);
   return results;
+}
+
+function toNativeBytes(value: unknown): Uint8Array | null {
+  if (value instanceof Uint8Array) return value;
+  if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(trimmed)) {
+      return null;
+    }
+    return Buffer.from(trimmed, "hex");
+  }
+  return null;
+}
+
+async function loadCompanionStepTimings(
+  brainRoot: string,
+  sessionId: string,
+): Promise<Map<number, RequestTiming>> {
+  const timings = new Map<number, RequestTiming>();
+  const dbPath = join(dirname(brainRoot), "conversations", `${sessionId}.db`);
+  if (!existsSync(dbPath)) {
+    return timings;
+  }
+
+  try {
+    await withSqliteReadonlySession(dbPath, (session) => {
+      const genSql = session.nativeBlobs
+        ? "SELECT idx, data FROM gen_metadata WHERE data IS NOT NULL"
+        : "SELECT idx, hex(data) AS data FROM gen_metadata WHERE data IS NOT NULL";
+      const stepSql = session.nativeBlobs
+        ? "SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL"
+        : "SELECT idx, hex(metadata) AS metadata FROM steps WHERE metadata IS NOT NULL";
+
+      const genTimings = new Map<number, RequestTiming>();
+      try {
+        for (const row of session.query<{ idx?: unknown; data?: unknown }>(
+          genSql,
+        )) {
+          const idx = Number(row.idx);
+          if (!Number.isSafeInteger(idx) || idx < 0) continue;
+          const timing = extractAntigravityGeneratorTiming(
+            toNativeBytes(row.data),
+          );
+          if (timing.durationMs !== undefined) {
+            genTimings.set(idx, timing);
+          }
+        }
+      } catch {
+        // Ignore missing gen_metadata table.
+      }
+
+      try {
+        for (const row of session.query<{ idx?: unknown; metadata?: unknown }>(
+          stepSql,
+        )) {
+          const idx = Number(row.idx);
+          if (!Number.isSafeInteger(idx) || idx < 0) continue;
+          const bytes = toNativeBytes(row.metadata);
+          if (!bytes) continue;
+          try {
+            const fields = decodeProtobuf(bytes);
+            const span = extractAntigravityStepTimestamps(fields);
+            const stepTiming = computeAntigravityStepTiming(
+              span.beganMs,
+              span.firstMs,
+              span.endedMs,
+            );
+            if (stepTiming.durationMs !== undefined) {
+              timings.set(idx, stepTiming);
+              continue;
+            }
+            const genRef = getProtobufMessage(fields, 20);
+            if (genRef) {
+              const genIdx = Number(getProtobufVarint(genRef, 3) ?? 0n);
+              const fallback = genTimings.get(genIdx);
+              if (fallback?.durationMs !== undefined) {
+                timings.set(idx, fallback);
+              }
+            }
+          } catch {
+            // Skip malformed step metadata.
+          }
+        }
+      } catch {
+        // Ignore missing steps table.
+      }
+    });
+  } catch {
+    // Companion DB timing lookup is best-effort.
+  }
+
+  return timings;
+}
+
+function projectFromWorkspaceText(content: string): string | null {
+  const match =
+    /(?:Active Workspaces|Command Working Directory):\s*(?:\r?\n\s*-\s*)?([^\r\n]+)/i.exec(
+      content,
+    );
+  const raw = match?.[1]?.trim();
+  if (!raw) return null;
+  return pathLeaf(raw) || null;
 }
 
 function parseAgyTranscriptFile(
@@ -358,11 +479,15 @@ function parseAgyTranscriptFile(
   let currentModel: string | null = null;
   let project = "unknown";
 
-  for (const [, record] of ordered) {
+  for (const [stepIndex, record] of ordered) {
     if (record.type === "USER_INPUT") {
       const cwd = getString(record.cwd);
       if (cwd) project = pathLeaf(cwd) || project;
       const textContent = getString(record.content);
+      if (project === "unknown" && textContent) {
+        const wsProject = projectFromWorkspaceText(textContent);
+        if (wsProject) project = wsProject;
+      }
       const selected = textContent
         ? modelFromSettingsChange(textContent)
         : null;
@@ -439,6 +564,7 @@ function parseAgyTranscriptFile(
       continue;
     }
     entries.push({
+      stepIndex,
       sessionId,
       model,
       project,
@@ -688,10 +814,25 @@ export class AgyParser implements IParser {
     const entries: TokenUsageEntry[] = [];
     const sessionEvents: SessionEvent[] = [];
     const activeCacheKeys = fileCache ? new Set<string>() : null;
+    const summariesByChannel = new Map<
+      string,
+      Map<string, AntigravityConversationSummary>
+    >();
     let partial = false;
     let incomplete = false;
 
-    for (const { filePath, sessionId } of this.sourceFiles()) {
+    const getSummaries = async (brainRoot: string) => {
+      const channelDir = dirname(brainRoot);
+      const existing = summariesByChannel.get(channelDir);
+      if (existing) return existing;
+      const loaded = await loadAntigravitySummaries(channelDir);
+      summariesByChannel.set(channelDir, loaded);
+      return loaded;
+    };
+
+    for (const { filePath, brainRoot, sessionId } of this.sourceFiles()) {
+      const summaries = await getSummaries(brainRoot);
+      const summaryProject = resolveSummaryProject(sessionId, summaries);
       let cached: CachedAgyFileData | undefined;
       let fingerprint: string | null = null;
       const cacheKey = `${filePath}\u0000${sessionId}`;
@@ -704,24 +845,36 @@ export class AgyParser implements IParser {
 
       if (cached) {
         for (const item of cached.entries) {
+          const project =
+            item.project === "unknown" && summaryProject
+              ? summaryProject
+              : item.project;
           entries.push({
             sessionId: item.sessionId,
             source: TOOL_ID,
             model: item.model,
-            project: item.project,
+            project,
             timestamp: new Date(item.timestampMs),
             inputTokens: item.inputTokens,
             outputTokens: item.outputTokens,
             reasoningTokens: 0,
             cachedTokens: item.cachedTokens,
             cacheCreationTokens: item.cacheCreationTokens,
+            ...(item.durationMs !== undefined
+              ? { durationMs: item.durationMs }
+              : {}),
+            ...(item.ttftMs !== undefined ? { ttftMs: item.ttftMs } : {}),
           });
         }
         for (const event of cached.sessionEvents) {
+          const project =
+            event.project === "unknown" && summaryProject
+              ? summaryProject
+              : event.project;
           sessionEvents.push({
             sessionId: event.sessionId,
             source: TOOL_ID,
-            project: event.project,
+            project,
             timestamp: new Date(event.timestampMs),
             role: event.role,
           });
@@ -733,6 +886,25 @@ export class AgyParser implements IParser {
       if (parsed.incomplete) incomplete = true;
       if (parsed.partial) partial = true;
 
+      if (parsed.entries.length > 0) {
+        const stepTimings = await loadCompanionStepTimings(
+          brainRoot,
+          sessionId,
+        );
+        if (stepTimings.size > 0) {
+          for (const item of parsed.entries) {
+            if (item.stepIndex === undefined) continue;
+            const timing = stepTimings.get(item.stepIndex);
+            if (timing?.durationMs !== undefined) {
+              item.durationMs = timing.durationMs;
+            }
+            if (timing?.ttftMs !== undefined) {
+              item.ttftMs = timing.ttftMs;
+            }
+          }
+        }
+      }
+
       if (fileCache && !parsed.incomplete && !parsed.partial) {
         fileCache.set<CachedAgyFileData>(cacheKey, fingerprint, {
           entries: parsed.entries,
@@ -741,24 +913,36 @@ export class AgyParser implements IParser {
       }
 
       for (const item of parsed.entries) {
+        const project =
+          item.project === "unknown" && summaryProject
+            ? summaryProject
+            : item.project;
         entries.push({
           sessionId: item.sessionId,
           source: TOOL_ID,
           model: item.model,
-          project: item.project,
+          project,
           timestamp: new Date(item.timestampMs),
           inputTokens: item.inputTokens,
           outputTokens: item.outputTokens,
           reasoningTokens: 0,
           cachedTokens: item.cachedTokens,
           cacheCreationTokens: item.cacheCreationTokens,
+          ...(item.durationMs !== undefined
+            ? { durationMs: item.durationMs }
+            : {}),
+          ...(item.ttftMs !== undefined ? { ttftMs: item.ttftMs } : {}),
         });
       }
       for (const event of parsed.sessionEvents) {
+        const project =
+          event.project === "unknown" && summaryProject
+            ? summaryProject
+            : event.project;
         sessionEvents.push({
           sessionId: event.sessionId,
           source: TOOL_ID,
-          project: event.project,
+          project,
           timestamp: new Date(event.timestampMs),
           role: event.role,
         });
