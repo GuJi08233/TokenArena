@@ -5,9 +5,13 @@ const mocks = vi.hoisted(() => ({
   post: vi.fn<(request: Request) => Promise<Response>>(),
 }));
 
-vi.mock("@/lib/auth", () => ({
-  auth: {},
-}));
+vi.mock("@/lib/auth", () => {
+  const mockAuth = {};
+  return {
+    auth: mockAuth,
+    getDynamicAuth: async () => mockAuth,
+  };
+});
 
 vi.mock("better-auth/next-js", () => ({
   toNextJsHandler: () => ({

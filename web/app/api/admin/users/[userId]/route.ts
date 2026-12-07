@@ -1,7 +1,10 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { isEnvAdmin, requireAdminApiSession } from "@/lib/admin-auth";
-import { ageAllLeaderboardSnapshots } from "@/lib/leaderboard/aggregates";
+import {
+  applyLeaderboardExclusionAndRecompute,
+  revokeLeaderboardExclusionAndRecompute,
+} from "@/lib/leaderboard/exclusions";
 import { prisma } from "@/lib/prisma";
 
 const NO_STORE_HEADERS = {
@@ -108,37 +111,31 @@ export async function PATCH(request: Request, context: RouteContext) {
     });
 
     if (!existingWholeAccount) {
-      await prisma.leaderboardExclusion.create({
-        data: {
-          userId,
-          source: null,
-          windowStart: null,
-          windowEnd: null,
-          reason: parsed.data.exclusionReason || "Excluded by admin",
-          createdById: auth.session.user.id,
-          active: true,
-        },
-      });
-    }
-
-    await prisma.leaderboardUserDay.deleteMany({
-      where: { userId },
-    });
-    await ageAllLeaderboardSnapshots();
-  } else if (parsed.data.leaderboardExcluded === false) {
-    await prisma.leaderboardExclusion.updateMany({
-      where: {
+      await applyLeaderboardExclusionAndRecompute({
         userId,
-        active: true,
         source: null,
         windowStart: null,
         windowEnd: null,
-      },
-      data: {
-        active: false,
-      },
-    });
-    await ageAllLeaderboardSnapshots();
+        reason: parsed.data.exclusionReason || "Excluded by admin",
+        createdById: auth.session.user.id,
+      });
+    }
+  } else if (parsed.data.leaderboardExcluded === false) {
+    const activeWholeAccountExclusions =
+      await prisma.leaderboardExclusion.findMany({
+        where: {
+          userId,
+          active: true,
+          source: null,
+          windowStart: null,
+          windowEnd: null,
+        },
+        select: { id: true },
+      });
+
+    for (const exclusion of activeWholeAccountExclusions) {
+      await revokeLeaderboardExclusionAndRecompute(exclusion.id);
+    }
   }
 
   const [activeExclusions, recentReviewCount] = await Promise.all([

@@ -5,10 +5,15 @@ const mocks = vi.hoisted(() => ({
   requireAdminApiSession: vi.fn(),
   getAdminSettingsView: vi.fn(),
   saveSystemSettings: vi.fn(),
+  invalidateAuthInstanceCache: vi.fn(),
 }));
 
 vi.mock("@/lib/admin-auth", () => ({
   requireAdminApiSession: mocks.requireAdminApiSession,
+}));
+
+vi.mock("@/lib/auth", () => ({
+  invalidateAuthInstanceCache: mocks.invalidateAuthInstanceCache,
 }));
 
 vi.mock("@/lib/system-settings", async (importOriginal) => {

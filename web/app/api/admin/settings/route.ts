@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { requireAdminApiSession } from "@/lib/admin-auth";
+import { invalidateAuthInstanceCache } from "@/lib/auth";
 import {
   getAdminSettingsView,
   SYSTEM_SETTING_KEYS,
@@ -161,6 +162,7 @@ export async function PATCH(request: Request) {
   }
 
   await saveSystemSettings(updates, auth.session.user.id);
+  invalidateAuthInstanceCache();
 
   const settings = await getAdminSettingsView();
   return NextResponse.json(

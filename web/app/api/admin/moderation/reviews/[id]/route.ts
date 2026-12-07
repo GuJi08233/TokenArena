@@ -1,7 +1,10 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { requireAdminApiSession } from "@/lib/admin-auth";
-import { ageAllLeaderboardSnapshots } from "@/lib/leaderboard/aggregates";
+import {
+  applyLeaderboardExclusionAndRecompute,
+  revokeLeaderboardExclusionAndRecompute,
+} from "@/lib/leaderboard/exclusions";
 import { prisma } from "@/lib/prisma";
 
 const NO_STORE_HEADERS = {
@@ -96,21 +99,16 @@ export async function POST(request: Request, context: RouteContext) {
     });
 
     if (!existingExclusion) {
-      await prisma.leaderboardExclusion.create({
-        data: {
-          userId: existing.userId,
-          source: existing.source,
-          windowStart: existing.windowStart,
-          windowEnd: existing.windowEnd,
-          reason: note || existing.triggeredReason || "Quarantined by admin",
-          reviewId: existing.id,
-          createdById: auth.session.user.id,
-          active: true,
-        },
+      await applyLeaderboardExclusionAndRecompute({
+        userId: existing.userId,
+        source: existing.source,
+        windowStart: existing.windowStart,
+        windowEnd: existing.windowEnd,
+        reason: note || existing.triggeredReason || "Quarantined by admin",
+        reviewId: existing.id,
+        createdById: auth.session.user.id,
       });
     }
-
-    await ageAllLeaderboardSnapshots();
 
     return NextResponse.json(
       { review: updated },
@@ -138,17 +136,17 @@ export async function POST(request: Request, context: RouteContext) {
     },
   });
 
-  await prisma.leaderboardExclusion.updateMany({
+  const activeReviewExclusions = await prisma.leaderboardExclusion.findMany({
     where: {
       reviewId: existing.id,
       active: true,
     },
-    data: {
-      active: false,
-    },
+    select: { id: true },
   });
 
-  await ageAllLeaderboardSnapshots();
+  for (const exclusion of activeReviewExclusions) {
+    await revokeLeaderboardExclusionAndRecompute(exclusion.id);
+  }
 
   return NextResponse.json({ review: updated }, { headers: NO_STORE_HEADERS });
 }
