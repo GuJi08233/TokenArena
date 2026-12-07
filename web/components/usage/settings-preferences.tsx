@@ -1,7 +1,7 @@
 "use client";
 
 import { useTranslations } from "next-intl";
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Label } from "@/components/ui/label";
 import {
@@ -12,10 +12,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { emitPreferenceSavedNotice } from "@/lib/usage/preference-notice";
-import {
-  hasPreferenceChanges,
-  projectModeOptions,
-} from "@/lib/usage/settings-view";
+import { projectModeOptions } from "@/lib/usage/settings-view";
 import type { ProjectMode } from "@/lib/usage/types";
 
 const timezoneOptions = [
@@ -69,102 +66,133 @@ export function SettingsPreferences({
   const [publicProfileEnabled, setPublicProfileEnabled] = useState(
     initialPublicProfileEnabled,
   );
-  const savedTimezone = useRef(initialTimezone);
-  const savedProjectMode = useRef<ProjectMode>(initialProjectMode);
-  const savedPublicProfileEnabled = useRef(initialPublicProfileEnabled);
   const [error, setError] = useState<string | null>(null);
-  const hasChanges = hasPreferenceChanges(
-    {
-      timezone: savedTimezone.current,
-      projectMode: savedProjectMode.current,
-      publicProfileEnabled: savedPublicProfileEnabled.current,
-      bio: "",
-    },
-    { timezone, projectMode, publicProfileEnabled, bio: "" },
-  );
-  const saveTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const saveSeqRef = useRef(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
 
-  const savePreferencesStable = useEffectEvent(
-    async (
-      nextTimezone: string,
-      nextProjectMode: ProjectMode,
-      nextPublicProfileEnabled: boolean,
-    ) => {
-      setError(null);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
-      try {
-        const response = await fetch("/api/usage/preferences", {
-          method: "PATCH",
-          headers: {
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            timezone: nextTimezone,
-            projectMode: nextProjectMode,
-            publicProfileEnabled: nextPublicProfileEnabled,
-          }),
-        });
-        const payload = await response.json();
+  const resolvedTimezoneOptions = useMemo(() => {
+    if (
+      !timezone ||
+      timezoneOptions.some((option) => option.value === timezone)
+    ) {
+      return timezoneOptions;
+    }
 
-        if (!response.ok) {
-          throw new Error(payload.error ?? "Unable to save preferences.");
-        }
+    return [{ value: timezone, label: timezone }, ...timezoneOptions];
+  }, [timezone]);
 
-        savedTimezone.current = payload.timezone;
-        savedProjectMode.current = payload.projectMode;
-        savedPublicProfileEnabled.current = payload.publicProfileEnabled;
-        emitPreferenceSavedNotice({
-          timezone: payload.timezone,
-          projectMode: payload.projectMode,
-          publicProfileEnabled: payload.publicProfileEnabled,
-          bio: payload.bio,
-        });
-      } catch (requestError) {
+  const savePreferences = async (next: {
+    timezone: string;
+    projectMode: ProjectMode;
+    publicProfileEnabled: boolean;
+  }) => {
+    const seq = ++saveSeqRef.current;
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    setError(null);
+
+    try {
+      const response = await fetch("/api/usage/preferences", {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        signal: controller.signal,
+        body: JSON.stringify({
+          timezone: next.timezone,
+          projectMode: next.projectMode,
+          publicProfileEnabled: next.publicProfileEnabled,
+        }),
+      });
+      const payload = (await response.json().catch(() => null)) as {
+        error?: unknown;
+        timezone?: string;
+        projectMode?: ProjectMode;
+        publicProfileEnabled?: boolean;
+        bio?: string | null;
+      } | null;
+
+      if (seq !== saveSeqRef.current) {
+        return;
+      }
+
+      if (!response.ok) {
+        throw new Error(
+          typeof payload?.error === "string" ? payload.error : t("saveFailed"),
+        );
+      }
+
+      if (
+        !payload ||
+        typeof payload.timezone !== "string" ||
+        typeof payload.projectMode !== "string" ||
+        typeof payload.publicProfileEnabled !== "boolean"
+      ) {
+        throw new Error(t("saveFailed"));
+      }
+
+      emitPreferenceSavedNotice({
+        timezone: payload.timezone,
+        projectMode: payload.projectMode,
+        publicProfileEnabled: payload.publicProfileEnabled,
+        bio: payload.bio ?? null,
+      });
+    } catch (requestError) {
+      if (controller.signal.aborted || seq !== saveSeqRef.current) {
+        return;
+      }
+      if (mountedRef.current) {
         setError(
           requestError instanceof Error
             ? requestError.message
             : t("saveFailed"),
         );
       }
-    },
-  );
-
-  useEffect(() => {
-    if (!hasChanges) {
-      if (saveTimeoutRef.current) {
-        clearTimeout(saveTimeoutRef.current);
-        saveTimeoutRef.current = null;
+    } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
       }
-
-      return;
     }
+  };
 
-    setError(null);
+  const handleTimezoneChange = (nextTimezone: string) => {
+    setTimezone(nextTimezone);
+    void savePreferences({
+      timezone: nextTimezone,
+      projectMode,
+      publicProfileEnabled,
+    });
+  };
 
-    if (saveTimeoutRef.current) {
-      clearTimeout(saveTimeoutRef.current);
-    }
+  const handlePublicProfileChange = (value: string) => {
+    const nextPublicProfileEnabled = value === "enabled";
+    setPublicProfileEnabled(nextPublicProfileEnabled);
+    void savePreferences({
+      timezone,
+      projectMode,
+      publicProfileEnabled: nextPublicProfileEnabled,
+    });
+  };
 
-    saveTimeoutRef.current = setTimeout(() => {
-      void savePreferencesStable(timezone, projectMode, publicProfileEnabled);
-      saveTimeoutRef.current = null;
-    }, 500);
-
-    return () => {
-      if (saveTimeoutRef.current) {
-        clearTimeout(saveTimeoutRef.current);
-        saveTimeoutRef.current = null;
-      }
-    };
-  }, [hasChanges, projectMode, publicProfileEnabled, timezone]);
-
-  useEffect(() => {
-    return () => {
-      if (saveTimeoutRef.current) {
-        clearTimeout(saveTimeoutRef.current);
-      }
-    };
-  }, []);
+  const handleProjectModeChange = (value: string) => {
+    const nextProjectMode = value as ProjectMode;
+    setProjectMode(nextProjectMode);
+    void savePreferences({
+      timezone,
+      projectMode: nextProjectMode,
+      publicProfileEnabled,
+    });
+  };
 
   return (
     <div className="space-y-4">
@@ -178,12 +206,12 @@ export function SettingsPreferences({
         <div className="grid gap-3 md:grid-cols-2">
           <div className="space-y-1.5">
             <Label htmlFor="timezone">{t("timezone")}</Label>
-            <Select value={timezone} onValueChange={setTimezone}>
+            <Select value={timezone} onValueChange={handleTimezoneChange}>
               <SelectTrigger id="timezone" className={settingsControlClassName}>
                 <SelectValue placeholder={t("selectTimezone")} />
               </SelectTrigger>
               <SelectContent className={settingsSelectContentClassName}>
-                {timezoneOptions.map((option) => (
+                {resolvedTimezoneOptions.map((option) => (
                   <SelectItem key={option.value} value={option.value}>
                     {option.label}
                   </SelectItem>
@@ -196,9 +224,7 @@ export function SettingsPreferences({
             <Label htmlFor="public-profile">{t("publicProfile")}</Label>
             <Select
               value={publicProfileEnabled ? "enabled" : "disabled"}
-              onValueChange={(value) =>
-                setPublicProfileEnabled(value === "enabled")
-              }
+              onValueChange={handlePublicProfileChange}
             >
               <SelectTrigger
                 id="public-profile"
@@ -219,10 +245,7 @@ export function SettingsPreferences({
 
           <div className="space-y-1.5 md:col-span-2">
             <Label htmlFor="project-mode">{t("projectMode")}</Label>
-            <Select
-              value={projectMode}
-              onValueChange={(value) => setProjectMode(value as ProjectMode)}
-            >
+            <Select value={projectMode} onValueChange={handleProjectModeChange}>
               <SelectTrigger
                 id="project-mode"
                 className={settingsControlClassName}

@@ -21,6 +21,7 @@ import { UsageShareMenu } from "@/components/usage/usage-share-menu";
 import { UsageVisualizationCard } from "@/components/usage/usage-visualization-card";
 import { Link } from "@/i18n/navigation";
 import { redirectIfUsernameSetupNeeded } from "@/lib/account-setup";
+import { getRequestOrigin } from "@/lib/request-origin";
 import { getSessionOrRedirect } from "@/lib/session";
 import { getAppOrigin } from "@/lib/site-url";
 import { buildActivitySvgUrl } from "@/lib/social/heatmap-svg";
@@ -98,22 +99,24 @@ export default async function UsagePage({
   params,
   searchParams,
 }: UsagePageProps) {
-  const { locale } = await params;
+  const [{ locale }, resolvedSearchParams] = await Promise.all([
+    params,
+    searchParams ? searchParams.then((v) => v ?? {}) : Promise.resolve({}),
+  ]);
   const session = await getSessionOrRedirect(locale);
   redirectIfUsernameSetupNeeded(locale, session.user);
-  const [t, tProfile] = await Promise.all([
+  const query = resolveQueryParams(resolvedSearchParams, locale);
+  const [t, tProfile, { dashboard, preference }] = await Promise.all([
     getTranslations({ locale, namespace: "usage" }),
     getTranslations({
       locale,
       namespace: "social.profile",
     }),
+    getUsageDashboardData({
+      userId: session.user.id,
+      query,
+    }),
   ]);
-  const resolvedSearchParams = (searchParams ? await searchParams : {}) ?? {};
-  const query = resolveQueryParams(resolvedSearchParams, locale);
-  const { dashboard, preference } = await getUsageDashboardData({
-    userId: session.user.id,
-    query,
-  });
   // Run the secondary queries after the dashboard snapshot has been reduced.
   // Keeping these phases separate avoids retaining several large Prisma result
   // sets in memory at the same time.
@@ -158,7 +161,10 @@ export default async function UsagePage({
   const cliKeysHref = hasKeys
     ? SETTINGS_CLI_KEYS_HREF
     : settingsCliKeysHrefWithCreateDialog();
-  const appUrl = getAppOrigin() ?? "http://localhost:3000";
+  const appUrl =
+    getAppOrigin() ??
+    (await getRequestOrigin().catch(() => undefined)) ??
+    "https://token.yishiguji.com";
   const compactSvgUrl =
     preference.publicProfileEnabled && session.user.username
       ? buildActivitySvgUrl({
@@ -172,7 +178,7 @@ export default async function UsagePage({
     : null;
   const clearFiltersHref = buildClearFiltersHref(query);
   const cliActionButton = (
-    <Button asChild size="default" type="button">
+    <Button asChild size="default">
       <Link href={cliKeysHref}>
         {hasKeys ? t("cliSetup.manageKeys") : t("emptyState.createFirstKey")}
       </Link>
@@ -191,6 +197,7 @@ export default async function UsagePage({
         usernameAutoAdjusted: session.user.usernameAutoAdjusted,
       }}
       usageReportShareData={usageReportShareData}
+      appOrigin={appUrl}
     >
       <UsagePageShell>
         <div className="space-y-4">

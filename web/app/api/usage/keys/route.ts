@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 
+import { assertJsonContentType, assertSameOriginRequest } from "@/lib/csrf";
 import { parseJsonBody } from "@/lib/json-body";
 import {
   createRateLimitResponse,
@@ -13,6 +14,10 @@ import {
 } from "@/lib/usage/api-keys";
 import { usageKeyCreateSchema } from "@/lib/usage/contracts";
 
+const NO_STORE_HEADERS = {
+  "Cache-Control": "no-store",
+} as const;
+
 async function getSessionUserId() {
   const session = await getOptionalSession();
 
@@ -23,19 +28,35 @@ export async function GET() {
   const userId = await getSessionUserId();
 
   if (!userId) {
-    return NextResponse.json({ error: "UNAUTHORIZED" }, { status: 401 });
+    return NextResponse.json(
+      { error: "UNAUTHORIZED" },
+      { status: 401, headers: NO_STORE_HEADERS },
+    );
   }
 
   const keys = await listUsageApiKeys(userId);
 
-  return NextResponse.json({ keys });
+  return NextResponse.json({ keys }, { headers: NO_STORE_HEADERS });
 }
 
 export async function POST(request: Request) {
+  const csrfError = assertSameOriginRequest(request);
+  if (csrfError) {
+    return csrfError;
+  }
+
   const userId = await getSessionUserId();
 
   if (!userId) {
-    return NextResponse.json({ error: "UNAUTHORIZED" }, { status: 401 });
+    return NextResponse.json(
+      { error: "UNAUTHORIZED" },
+      { status: 401, headers: NO_STORE_HEADERS },
+    );
+  }
+
+  const contentTypeError = assertJsonContentType(request);
+  if (contentTypeError) {
+    return contentTypeError;
   }
 
   const rateLimit = usageKeyCreateRateLimiter.check(userId);
@@ -52,10 +73,13 @@ export async function POST(request: Request) {
   try {
     const result = await createUsageApiKey(userId, body.data.name);
 
-    return NextResponse.json({
-      key: result.apiKey,
-      rawKey: result.rawKey,
-    });
+    return NextResponse.json(
+      {
+        key: result.apiKey,
+        rawKey: result.rawKey,
+      },
+      { headers: NO_STORE_HEADERS },
+    );
   } catch (error) {
     if (error instanceof UsageApiKeyLimitError) {
       return NextResponse.json(
@@ -63,7 +87,7 @@ export async function POST(request: Request) {
           error: "API_KEY_LIMIT_REACHED",
           maxActiveKeys: error.limit,
         },
-        { status: 409 },
+        { status: 409, headers: NO_STORE_HEADERS },
       );
     }
 

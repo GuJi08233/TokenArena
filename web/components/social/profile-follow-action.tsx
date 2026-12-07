@@ -55,7 +55,7 @@ export function ProfileFollowAction({
 
   if (!isAuthenticated) {
     return (
-      <Button asChild className="w-full" type="button" variant="outline">
+      <Button asChild className="w-full" variant="outline">
         <Link href="/login">{t("followToLogin")}</Link>
       </Button>
     );

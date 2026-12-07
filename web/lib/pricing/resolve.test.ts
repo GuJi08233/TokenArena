@@ -747,4 +747,87 @@ describe("Date snapshot and DeepSeek aliases", () => {
     expect(match?.modelId).toBe("deepseek-v4.1-flash-1017");
     expect(match?.cost?.input).toBe(0.15);
   });
+
+  it("resolves <model>-<effort>-<date> models after stripping date snapshot suffix", () => {
+    expect(
+      resolveOfficialPricingMatch(catalog, "gpt-5.4-high-2026-03-05")?.modelId,
+    ).toBe("gpt-5.4");
+    expect(
+      resolveOfficialPricingMatch(catalog, "deepseek-v4.1-flash-high-1017")
+        ?.modelId,
+    ).toBe("deepseek-flash");
+  });
+
+  it("resolves provider:model colon identifiers while still prioritizing pre-colon variants", () => {
+    expect(
+      resolveOfficialPricingMatch(catalog, "poco:grok-4.20-multi-agent")
+        ?.modelId,
+    ).toBe("grok-4.20-multi-agent");
+    expect(
+      resolveOfficialPricingMatch(catalog, "openai:gpt-5.4")?.modelId,
+    ).toBe("gpt-5.4");
+    expect(
+      resolveOfficialPricingMatch(catalog, "anthropic:claude-opus-4.6")
+        ?.modelId,
+    ).toBe("claude-opus-4-6");
+    expect(
+      resolveOfficialPricingMatch(catalog, "poco:grok-4.20-multi-agent-xhigh")
+        ?.modelId,
+    ).toBe("grok-4.20-multi-agent");
+    // Pre-colon variant still wins before post-colon.
+    expect(
+      resolveOfficialPricingMatch(catalog, "claude-opus-4-6:thinking")?.modelId,
+    ).toBe("claude-opus-4-6");
+  });
+
+  it("does not short-circuit on an unpriced exact catalog entry when a priced alias exists", () => {
+    const partialCatalog: PricingCatalog = new Map([
+      [
+        "anthropic",
+        {
+          id: "anthropic",
+          name: "Anthropic",
+          modelsByLower: new Map([
+            [
+              "claude-opus-4-6-20260514",
+              {
+                id: "claude-opus-4-6-20260514",
+                name: "Claude Opus 4.6 Snapshot",
+                cost: null,
+              },
+            ],
+            [
+              "claude-opus-4-6",
+              {
+                id: "claude-opus-4-6",
+                name: "Claude Opus 4.6",
+                cost: { input: 5, output: 25 },
+              },
+            ],
+          ]),
+        },
+      ],
+    ]);
+
+    const match = resolveOfficialPricingMatch(
+      partialCatalog,
+      "claude-opus-4-6-20260514",
+    );
+    expect(match?.modelId).toBe("claude-opus-4-6");
+    expect(match?.cost).toEqual({ input: 5, output: 25 });
+  });
+
+  it("enforces dash boundaries for OpenAI o1/o3/o4 prefix rules", () => {
+    expect(resolveOfficialPricingProviderId("o1")).toBe("openai");
+    expect(resolveOfficialPricingProviderId("o1-mini")).toBe("openai");
+    expect(resolveOfficialPricingProviderId("o3")).toBe("openai");
+    expect(resolveOfficialPricingProviderId("o3-high")).toBe("openai");
+    expect(resolveOfficialPricingProviderId("o4")).toBe("openai");
+    expect(resolveOfficialPricingProviderId("o4-mini")).toBe("openai");
+    expect(resolveOfficialPricingProviderId("gpt-oss-120b")).toBe("openai");
+
+    expect(resolveOfficialPricingProviderId("o100")).toBeNull();
+    expect(resolveOfficialPricingProviderId("o365")).toBeNull();
+    expect(resolveOfficialPricingProviderId("o4k")).toBeNull();
+  });
 });

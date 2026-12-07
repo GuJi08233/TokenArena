@@ -151,4 +151,16 @@ describe("registerSchema", () => {
       );
     }
   });
+
+  it("rejects dot-only, leading/trailing/consecutive dots, and reserved usernames", () => {
+    for (const username of ["...", ".env", "alice.", "a..b", "admin", "API"]) {
+      const result = registerSchema.safeParse({
+        name: "Test User",
+        username,
+        email: "user@example.com",
+        password: "password123",
+      });
+      expect(result.success).toBe(false);
+    }
+  });
 });

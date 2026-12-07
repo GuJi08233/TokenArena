@@ -4,7 +4,7 @@ import { ChevronDown, ChevronUp, Cpu, Wrench } from "lucide-react";
 import dynamic from "next/dynamic";
 import { useSearchParams } from "next/navigation";
 import { useLocale, useTranslations } from "next-intl";
-import { Suspense, useState } from "react";
+import { Suspense, useMemo, useState } from "react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -250,12 +250,17 @@ function DimensionAnalyticsCard({
   const metricOptions = isTools ? TOOL_METRIC_OPTIONS : MODEL_METRIC_OPTIONS;
   const effectiveMetric: DistributionMetric =
     !isTools && metric === "time" ? "tokens" : metric;
-  const model = buildDimensionDistributionModel({
-    rows,
-    metric: effectiveMetric,
-    othersLabel: t("others"),
-    unpricedModelKeys,
-  });
+  const othersLabel = t("others");
+  const model = useMemo(
+    () =>
+      buildDimensionDistributionModel({
+        rows,
+        metric: effectiveMetric,
+        othersLabel,
+        unpricedModelKeys,
+      }),
+    [effectiveMetric, othersLabel, rows, unpricedModelKeys],
+  );
 
   const selectedSet = new Set(selectedKeys);
   const hasSelection = selectedSet.size > 0;
@@ -362,6 +367,7 @@ function DimensionAnalyticsCard({
                   key={option.value}
                   type="button"
                   size="xs"
+                  aria-pressed={isActive}
                   variant={isActive ? "secondary" : "ghost"}
                   className={cn(
                     "h-6 rounded-md px-2 text-xs font-medium",
@@ -527,7 +533,9 @@ function DimensionAnalyticsCard({
                     if (effectiveMetric !== "tokens") {
                       secondaryParts.push({
                         id: "tokens",
-                        text: `${formatTokenCount(row.totalTokens)} Tokens`,
+                        text: t("tokens", {
+                          value: formatTokenCount(row.totalTokens, locale),
+                        }),
                       });
                     }
                     if (row.sessions > 0) {
@@ -582,7 +590,9 @@ function DimensionAnalyticsCard({
                     if (effectiveMetric !== "tokens") {
                       secondaryParts.push({
                         id: "tokens",
-                        text: `${formatTokenCount(row.totalTokens)} Tokens`,
+                        text: t("tokens", {
+                          value: formatTokenCount(row.totalTokens, locale),
+                        }),
                       });
                     }
                     if (row.inputTokens > 0) {

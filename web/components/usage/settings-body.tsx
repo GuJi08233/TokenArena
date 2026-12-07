@@ -270,13 +270,14 @@ export function SettingsBody({
                   accounts={connectedAccounts}
                   availableProviders={availableProviders}
                 />
-                <PasskeysCard />
+                <PasskeysCard timezone={preferences.timezone} />
               </div>
             ) : null}
 
             {section === "cliKeys" ? (
               <KeyManager
                 initialKeys={initialKeys}
+                timezone={preferences.timezone}
                 variant={keyManagerVariant}
                 sectionHeading={{
                   title: activePanel.title,

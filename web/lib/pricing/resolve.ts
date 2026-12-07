@@ -74,10 +74,37 @@ export function buildModelLookupCandidates(rawModel: string) {
     v?.includes(MODEL_VARIANT_SEPARATOR),
   );
 
+  // Try pre-colon stems first so trailing variants (`claude-sonnet:thinking`)
+  // win before provider-prefixed colon ids (`poco:grok-4.20`, `openai:gpt-5`).
   for (const value of values) {
-    const variant = value.split(MODEL_VARIANT_SEPARATOR)[0] ?? "";
-    if (variant) {
-      seen.add(variant);
+    const colonIndex = value.indexOf(MODEL_VARIANT_SEPARATOR);
+    const beforeColon = colonIndex > 0 ? value.slice(0, colonIndex) : "";
+    if (beforeColon) {
+      seen.add(beforeColon);
+    }
+  }
+
+  for (const value of values) {
+    const colonIndex = value.indexOf(MODEL_VARIANT_SEPARATOR);
+    const afterColon = colonIndex >= 0 ? value.slice(colonIndex + 1) : "";
+    if (!afterColon) {
+      continue;
+    }
+
+    seen.add(afterColon);
+
+    const afterColonLastSegment = afterColon.includes(MODEL_PATH_SEPARATOR)
+      ? (afterColon.split(MODEL_PATH_SEPARATOR).at(-1) ?? "")
+      : "";
+    if (afterColonLastSegment) {
+      seen.add(afterColonLastSegment);
+    }
+
+    for (const nested of [afterColon, afterColonLastSegment]) {
+      const nestedColon = nested.indexOf(MODEL_VARIANT_SEPARATOR);
+      if (nestedColon > 0) {
+        seen.add(nested.slice(0, nestedColon));
+      }
     }
   }
 
@@ -104,6 +131,9 @@ export function buildModelLookupCandidates(rawModel: string) {
         seen.add(alias);
       }
       for (const alias of buildDeepSeekAliases(stripped)) {
+        seen.add(alias);
+      }
+      for (const alias of buildEffortAliases(stripped)) {
         seen.add(alias);
       }
     }
@@ -181,8 +211,8 @@ function buildEffortAliases(candidate: string) {
 export function resolveOfficialPricingProviderIds(rawModel: string): string[] {
   const candidates = buildModelLookupCandidates(rawModel);
 
-  for (const rule of OFFICIAL_PRICING_PROVIDER_RULES) {
-    for (const candidate of candidates) {
+  for (const candidate of candidates) {
+    for (const rule of OFFICIAL_PRICING_PROVIDER_RULES) {
       if (rule.matches(candidate)) {
         return [rule.providerId, ...(rule.fallbackProviderIds ?? [])];
       }
@@ -227,17 +257,33 @@ function findCatalogModel(
     return null;
   }
 
+  let unpricedFallback: {
+    providerName: string;
+    model: PricingCatalogModel;
+  } | null = null;
+
   for (const candidate of candidates) {
     const model = provider.modelsByLower.get(candidate);
-    if (model) {
+    if (!model) {
+      continue;
+    }
+
+    if (model.cost != null) {
       return {
+        providerName: provider.name,
+        model,
+      };
+    }
+
+    if (!unpricedFallback) {
+      unpricedFallback = {
         providerName: provider.name,
         model,
       };
     }
   }
 
-  return null;
+  return unpricedFallback;
 }
 
 export function resolveOfficialPricingMatch(

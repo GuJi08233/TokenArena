@@ -1,10 +1,13 @@
 import { after, NextResponse } from "next/server";
 import { synchronizeSocialAchievementsIfDue } from "@/lib/achievements/queries";
 import { normalizeUsername } from "@/lib/auth-username";
+import { assertJsonContentType, assertSameOriginRequest } from "@/lib/csrf";
 import { parseJsonBody } from "@/lib/json-body";
 import { prisma } from "@/lib/prisma";
+import { createRateLimitResponse } from "@/lib/rate-limit";
 import { getOptionalSession } from "@/lib/session";
 import { followTagUpdateSchema } from "@/lib/social/contracts";
+import { followMutationRateLimiter } from "@/lib/social/route-guards";
 
 /**
  * Re-evaluate both sides' social achievements once the response is sent.
@@ -41,13 +44,23 @@ async function getTargetUser(username: string) {
 }
 
 export async function POST(
-  _request: Request,
+  request: Request,
   context: RouteContext<"/api/social/follows/[username]">,
 ) {
+  const csrfError = assertSameOriginRequest(request);
+  if (csrfError) {
+    return csrfError;
+  }
+
   const session = await getOptionalSession();
 
   if (!session) {
     return NextResponse.json({ error: "UNAUTHORIZED" }, { status: 401 });
+  }
+
+  const rateLimit = followMutationRateLimiter.check(session.user.id);
+  if (!rateLimit.allowed) {
+    return createRateLimitResponse(rateLimit);
   }
 
   const { username } = await context.params;
@@ -85,13 +98,23 @@ export async function POST(
 }
 
 export async function DELETE(
-  _request: Request,
+  request: Request,
   context: RouteContext<"/api/social/follows/[username]">,
 ) {
+  const csrfError = assertSameOriginRequest(request);
+  if (csrfError) {
+    return csrfError;
+  }
+
   const session = await getOptionalSession();
 
   if (!session) {
     return NextResponse.json({ error: "UNAUTHORIZED" }, { status: 401 });
+  }
+
+  const rateLimit = followMutationRateLimiter.check(session.user.id);
+  if (!rateLimit.allowed) {
+    return createRateLimitResponse(rateLimit);
   }
 
   const { username } = await context.params;
@@ -101,12 +124,21 @@ export async function DELETE(
     return NextResponse.json({ error: "NOT_FOUND" }, { status: 404 });
   }
 
-  await prisma.follow.deleteMany({
+  const deleted = await prisma.follow.deleteMany({
     where: {
       followerId: session.user.id,
       followingId: targetUser.id,
     },
   });
+
+  // Match POST's privacy mask: unfollowing an existing follow still succeeds,
+  // but probing a private profile you do not follow answers like a missing user.
+  if (
+    !targetUser.usagePreference?.publicProfileEnabled &&
+    deleted.count === 0
+  ) {
+    return NextResponse.json({ error: "NOT_FOUND" }, { status: 404 });
+  }
 
   return NextResponse.json({ success: true });
 }
@@ -115,10 +147,25 @@ export async function PATCH(
   request: Request,
   context: RouteContext<"/api/social/follows/[username]">,
 ) {
+  const csrfError = assertSameOriginRequest(request);
+  if (csrfError) {
+    return csrfError;
+  }
+
+  const contentTypeError = assertJsonContentType(request);
+  if (contentTypeError) {
+    return contentTypeError;
+  }
+
   const session = await getOptionalSession();
 
   if (!session) {
     return NextResponse.json({ error: "UNAUTHORIZED" }, { status: 401 });
+  }
+
+  const rateLimit = followMutationRateLimiter.check(session.user.id);
+  if (!rateLimit.allowed) {
+    return createRateLimitResponse(rateLimit);
   }
 
   const body = await parseJsonBody(request, followTagUpdateSchema);

@@ -60,10 +60,17 @@ export async function persistServerPreference(update: PreferenceUpdate) {
     body: JSON.stringify(update),
   });
 
-  const payload = await response.json();
+  const payload = (await response.json().catch(() => null)) as Record<
+    string,
+    unknown
+  > | null;
 
   if (!response.ok) {
-    throw new Error(payload.error ?? "Unable to save preferences.");
+    throw new Error(
+      typeof payload?.error === "string"
+        ? payload.error
+        : "Unable to save preferences.",
+    );
   }
 
   return payload;

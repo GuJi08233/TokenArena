@@ -1,20 +1,12 @@
 "use client";
 
-import {
-  ArrowLeftRight,
-  Cog,
-  Home,
-  LayoutDashboard,
-  LogOut,
-  Users,
-} from "lucide-react";
+import { Cog, Home, LayoutDashboard, LogOut, Users } from "lucide-react";
 import Image from "next/image";
 import { useTranslations } from "next-intl";
 import { useEffect, useRef, useState } from "react";
 
 import { LogoutButton } from "@/components/auth/logout-button";
 import { Link } from "@/i18n/navigation";
-import { cn } from "@/lib/utils";
 
 type AccountMenuProps = {
   email: string;
@@ -61,28 +53,29 @@ type MenuLink = {
 function AccountAvatar({
   image,
   identity,
+  pixelSize,
   sizeClassName,
   textClassName,
 }: {
   image?: string | null;
   identity: string;
+  pixelSize: number;
   sizeClassName: string;
   textClassName: string;
 }) {
-  const imageFailedRef = useRef(false);
-  const [, forceUpdate] = useState(0);
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const imageFailed = Boolean(image && failedSrc === image);
 
-  if (image && !imageFailedRef.current) {
+  if (image && !imageFailed) {
     return (
       <Image
         src={image}
         alt=""
-        width={Number.parseInt(sizeClassName.match(/\d+/)?.[0] ?? "32", 10)}
-        height={Number.parseInt(sizeClassName.match(/\d+/)?.[0] ?? "32", 10)}
+        width={pixelSize}
+        height={pixelSize}
         className={`${sizeClassName} rounded-full object-cover`}
         onError={() => {
-          imageFailedRef.current = true;
-          forceUpdate((n) => n + 1);
+          setFailedSrc(image);
         }}
         unoptimized
       />
@@ -111,6 +104,8 @@ export function AccountMenu({
   const { primary, secondary } = getIdentityLines(email, name, username);
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
   const closeTimeoutRef = useRef<number | null>(null);
 
   const links: MenuLink[] = [
@@ -144,6 +139,52 @@ export function AccountMenu({
     };
   }, []);
 
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setOpen(false);
+        triggerRef.current?.focus();
+        return;
+      }
+
+      if (event.key !== "ArrowDown" && event.key !== "ArrowUp") {
+        return;
+      }
+
+      const menuItems = Array.from(
+        menuRef.current?.querySelectorAll<HTMLElement>('[role="menuitem"]') ??
+          [],
+      );
+      if (menuItems.length === 0) {
+        return;
+      }
+
+      event.preventDefault();
+      const activeIndex = menuItems.indexOf(
+        document.activeElement as HTMLElement,
+      );
+      const nextIndex =
+        event.key === "ArrowDown"
+          ? activeIndex < 0 || activeIndex === menuItems.length - 1
+            ? 0
+            : activeIndex + 1
+          : activeIndex <= 0
+            ? menuItems.length - 1
+            : activeIndex - 1;
+      menuItems[nextIndex]?.focus();
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [open]);
+
   const openMenu = () => {
     if (closeTimeoutRef.current) {
       window.clearTimeout(closeTimeoutRef.current);
@@ -167,6 +208,7 @@ export function AccountMenu({
   return (
     <div ref={containerRef} className="relative">
       <button
+        ref={triggerRef}
         type="button"
         className="inline-flex size-8 items-center justify-center rounded-full outline-none transition-transform hover:scale-[1.03] focus-visible:ring-2 focus-visible:ring-ring/50"
         aria-label={tUsage("open")}
@@ -174,7 +216,6 @@ export function AccountMenu({
         aria-haspopup="menu"
         onPointerEnter={openMenu}
         onPointerLeave={closeMenu}
-        onFocus={openMenu}
         onBlur={(event) => {
           if (
             !containerRef.current?.contains(event.relatedTarget as Node | null)
@@ -187,6 +228,7 @@ export function AccountMenu({
         <AccountAvatar
           image={image}
           identity={identity}
+          pixelSize={32}
           sizeClassName="size-8"
           textClassName="text-xs"
         />
@@ -194,6 +236,7 @@ export function AccountMenu({
 
       {open ? (
         <div
+          ref={menuRef}
           role="menu"
           aria-label={tUsage("menuLabel")}
           className="absolute right-0 top-full z-50 mt-2 flex w-64 flex-col gap-0 rounded-lg bg-popover p-2 text-sm text-popover-foreground shadow-md ring-1 ring-foreground/10 outline-hidden"
@@ -216,6 +259,7 @@ export function AccountMenu({
             <AccountAvatar
               image={image}
               identity={identity}
+              pixelSize={40}
               sizeClassName="size-10 shrink-0"
               textClassName="text-sm"
             />
@@ -227,20 +271,6 @@ export function AccountMenu({
                 {secondary}
               </div>
             </div>
-            {/* TODO: Enable routing or a real multi-account switcher once the product flow exists (e.g. /usage, settings, or provider linking). */}
-            <button
-              type="button"
-              disabled
-              className={cn(
-                "inline-flex size-8 shrink-0 items-center justify-center rounded-md border border-primary/40 text-muted-foreground",
-                "cursor-not-allowed opacity-60",
-                "focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none",
-              )}
-              title={tUsage("accountSwitcher")}
-              aria-label={tUsage("accountSwitcher")}
-            >
-              <ArrowLeftRight className="size-4" strokeWidth={2} />
-            </button>
           </div>
 
           <div className="mt-2 flex flex-col gap-0.5 border-t border-border/60 pt-2">

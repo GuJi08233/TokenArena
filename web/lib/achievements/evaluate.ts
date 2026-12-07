@@ -103,7 +103,7 @@ function startOfDayIso(dateKey: string) {
   return `${dateKey}T00:00:00.000Z`;
 }
 
-function previousDateKey(dateKey: string) {
+export function previousDateKey(dateKey: string) {
   const next = new Date(`${dateKey}T00:00:00.000Z`);
   next.setUTCDate(next.getUTCDate() - 1);
   return next.toISOString().slice(0, 10);
@@ -115,12 +115,13 @@ export function computeCurrentStreak(input: {
   yesterdayKey: string;
 }) {
   const { activeDayKeys, todayKey, yesterdayKey } = input;
+  const eligibleDayKeys = activeDayKeys.filter((dayKey) => dayKey <= todayKey);
 
-  if (activeDayKeys.length === 0) {
+  if (eligibleDayKeys.length === 0) {
     return 0;
   }
 
-  const latest = activeDayKeys[activeDayKeys.length - 1];
+  const latest = eligibleDayKeys[eligibleDayKeys.length - 1];
 
   if (latest !== todayKey && latest !== yesterdayKey) {
     return 0;
@@ -128,10 +129,10 @@ export function computeCurrentStreak(input: {
 
   let streak = 1;
 
-  for (let index = activeDayKeys.length - 1; index > 0; index -= 1) {
-    const current = activeDayKeys[index];
+  for (let index = eligibleDayKeys.length - 1; index > 0; index -= 1) {
+    const current = eligibleDayKeys[index];
     const expectedPrevious = previousDateKey(current);
-    const actualPrevious = activeDayKeys[index - 1];
+    const actualPrevious = eligibleDayKeys[index - 1];
 
     if (actualPrevious !== expectedPrevious) {
       break;
@@ -164,11 +165,13 @@ function streakUnlockedAt(
   streak: number,
   target: number,
 ) {
-  if (streak < target || activeDayKeys.length < target) {
+  if (streak < target || activeDayKeys.length < streak) {
     return null;
   }
 
-  return startOfDayIso(activeDayKeys[activeDayKeys.length - target]);
+  return startOfDayIso(
+    activeDayKeys[activeDayKeys.length - streak + target - 1],
+  );
 }
 
 function cumulativeThresholdDate(
@@ -244,7 +247,14 @@ function createStatus(input: {
 export function buildAchievementStatuses(
   metrics: AchievementInputMetrics,
 ): AchievementStatus[] {
-  const currentStreak = computeCurrentStreak(metrics);
+  const streakDayKeys = metrics.activeDayKeys.filter(
+    (dayKey) => dayKey <= metrics.todayKey,
+  );
+  const currentStreak = computeCurrentStreak({
+    activeDayKeys: streakDayKeys,
+    todayKey: metrics.todayKey,
+    yesterdayKey: metrics.yesterdayKey,
+  });
   const activeDayCount = metrics.activeDayKeys.length;
 
   return [
@@ -267,28 +277,28 @@ export function buildAchievementStatuses(
       current: currentStreak,
       target: 3,
       unit: "days",
-      unlockedAt: streakUnlockedAt(metrics.activeDayKeys, currentStreak, 3),
+      unlockedAt: streakUnlockedAt(streakDayKeys, currentStreak, 3),
     }),
     createStatus({
       code: "streak_7",
       current: currentStreak,
       target: 7,
       unit: "days",
-      unlockedAt: streakUnlockedAt(metrics.activeDayKeys, currentStreak, 7),
+      unlockedAt: streakUnlockedAt(streakDayKeys, currentStreak, 7),
     }),
     createStatus({
       code: "streak_14",
       current: currentStreak,
       target: 14,
       unit: "days",
-      unlockedAt: streakUnlockedAt(metrics.activeDayKeys, currentStreak, 14),
+      unlockedAt: streakUnlockedAt(streakDayKeys, currentStreak, 14),
     }),
     createStatus({
       code: "streak_30",
       current: currentStreak,
       target: 30,
       unit: "days",
-      unlockedAt: streakUnlockedAt(metrics.activeDayKeys, currentStreak, 30),
+      unlockedAt: streakUnlockedAt(streakDayKeys, currentStreak, 30),
     }),
     createStatus({
       code: "active_days_7",

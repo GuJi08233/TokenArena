@@ -85,6 +85,7 @@ export function SessionsSection({
 }: SessionsSectionProps) {
   const locale = useLocale();
   const t = useTranslations("usage.sessions");
+  const tCommon = useTranslations("common");
 
   const totalPages = Math.max(1, Math.ceil(sessions.length / PAGE_SIZE));
   const sessionsSignature = useMemo(
@@ -218,19 +219,23 @@ export function SessionsSection({
                       <TableCell className="align-top text-right tabular-nums">
                         <Tooltip>
                           <TooltipTrigger asChild>
-                            <div className="cursor-help font-medium">
+                            <button
+                              type="button"
+                              onClick={(e) => e.stopPropagation()}
+                              className="cursor-help rounded-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                            >
                               {formatTokenCount(session.totalTokens, locale)}
-                            </div>
+                            </button>
                           </TooltipTrigger>
                           <TooltipContent align="end" side="left">
                             <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-sm">
-                              <div className="text-muted-foreground">
+                              <div className="text-background/75">
                                 {t("table.input")}
                               </div>
                               <div className="text-right font-medium">
                                 {formatTokenCount(session.inputTokens, locale)}
                               </div>
-                              <div className="text-muted-foreground">
+                              <div className="text-background/75">
                                 {t("table.output")}
                               </div>
                               <div className="text-right font-medium">
@@ -238,7 +243,7 @@ export function SessionsSection({
                               </div>
                               {session.reasoningTokens > 0 && (
                                 <>
-                                  <div className="text-muted-foreground">
+                                  <div className="text-background/75">
                                     {t("table.reasoning")}
                                   </div>
                                   <div className="text-right font-medium">
@@ -251,7 +256,7 @@ export function SessionsSection({
                               )}
                               {session.cachedTokens > 0 && (
                                 <>
-                                  <div className="text-muted-foreground">
+                                  <div className="text-background/75">
                                     {t("table.cache")}
                                   </div>
                                   <div className="text-right font-medium">
@@ -264,7 +269,7 @@ export function SessionsSection({
                               )}
                               {session.cacheCreationTokens > 0 && (
                                 <>
-                                  <div className="text-muted-foreground">
+                                  <div className="text-background/75">
                                     {t("table.cacheCreation")}
                                   </div>
                                   <div className="text-right font-medium">
@@ -277,7 +282,7 @@ export function SessionsSection({
                               )}
                               {cacheHitRate !== null && (
                                 <>
-                                  <div className="text-muted-foreground">
+                                  <div className="text-background/75">
                                     {t("table.cacheHitRate")}
                                   </div>
                                   <div className="text-right font-medium">
@@ -302,12 +307,14 @@ export function SessionsSection({
           </div>
           {totalPages > 1 && (
             <div className="mt-4 flex justify-center">
-              <Pagination>
+              <Pagination aria-label={tCommon("pagination.label")}>
                 <PaginationContent>
                   <PaginationItem>
                     <PaginationPrevious
-                      href="#"
+                      href={clampedPage <= 1 ? undefined : "#"}
                       text={t("pagination.prev")}
+                      aria-disabled={clampedPage <= 1 || undefined}
+                      tabIndex={clampedPage <= 1 ? -1 : undefined}
                       onClick={(e: React.MouseEvent) => {
                         e.preventDefault();
                         if (clampedPage > 1) setPage(clampedPage - 1);
@@ -322,7 +329,9 @@ export function SessionsSection({
                   {pages.map((p) =>
                     p.type === "ellipsis" ? (
                       <PaginationItem key={p.key}>
-                        <PaginationEllipsis />
+                        <PaginationEllipsis
+                          label={tCommon("pagination.morePages")}
+                        />
                       </PaginationItem>
                     ) : (
                       <PaginationItem key={p.value}>
@@ -342,8 +351,10 @@ export function SessionsSection({
                   )}
                   <PaginationItem>
                     <PaginationNext
-                      href="#"
+                      href={clampedPage >= totalPages ? undefined : "#"}
                       text={t("pagination.next")}
+                      aria-disabled={clampedPage >= totalPages || undefined}
+                      tabIndex={clampedPage >= totalPages ? -1 : undefined}
                       onClick={(e: React.MouseEvent) => {
                         e.preventDefault();
                         if (clampedPage < totalPages) setPage(clampedPage + 1);

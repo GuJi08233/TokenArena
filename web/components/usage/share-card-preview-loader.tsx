@@ -16,6 +16,7 @@ type UsageShareCardPreviewLoaderProps = {
   template: UsageShareCardTemplate;
   privacy: UsageShareCardPrivacy;
   locale: string;
+  appOrigin?: string;
   size?: "preview" | "export";
   className?: string;
   onReady?: () => void;

@@ -26,6 +26,7 @@ import type {
   DimensionTrendData,
   DimensionTrendPoint,
   DimensionTrendSeries,
+  DimensionTrendValue,
   FilterOption,
   HourlyActivityHeatmapCell,
   ModelPricingRow,
@@ -50,12 +51,25 @@ const USAGE_READ_PAGE_SIZE = 1_000;
  */
 export const USAGE_READ_MAX_ROWS = 200_000;
 
-export async function loadUsagePages<T extends { id: string }>(
-  fetchPage: (cursor?: string) => Promise<T[]>,
+export async function loadUsagePages<
+  T extends { id: string },
+  TCursor = string,
+>(
+  fetchPage: (cursor?: TCursor) => Promise<T[]>,
   onTruncated?: () => void,
+  options?: {
+    getCursor?: (row: T) => TCursor;
+    isSameCursor?: (left: TCursor, right: TCursor) => boolean;
+  },
 ): Promise<T[]> {
   const rows: T[] = [];
-  let cursor: string | undefined;
+  let cursor: TCursor | undefined;
+  const getCursor =
+    options?.getCursor ?? ((row: T) => row.id as unknown as TCursor);
+  const isSameCursor =
+    options?.isSameCursor ??
+    ((left: TCursor, right: TCursor) => left === right);
+
   while (true) {
     const page = await fetchPage(cursor);
     rows.push(...page);
@@ -70,9 +84,15 @@ export async function loadUsagePages<T extends { id: string }>(
       return rows.slice(0, USAGE_READ_MAX_ROWS);
     }
     if (page.length < USAGE_READ_PAGE_SIZE) return rows;
-    const nextCursor = page.at(-1)?.id;
-    if (!nextCursor || nextCursor === cursor)
+    const lastRow = page.at(-1);
+    if (!lastRow) return rows;
+    const nextCursor = getCursor(lastRow);
+    if (
+      !nextCursor ||
+      (cursor !== undefined && isSameCursor(nextCursor, cursor))
+    ) {
       throw new Error("Usage pagination did not advance");
+    }
     cursor = nextCursor;
   }
 }
@@ -83,6 +103,21 @@ type UsageQueryInput = {
   range: DashboardRange;
   filters: UsageFilters;
 };
+
+type TimestampIdCursor = {
+  timestamp: Date;
+  id: string;
+};
+
+function isSameTimestampIdCursor(
+  left: TimestampIdCursor,
+  right: TimestampIdCursor,
+) {
+  return (
+    left.id === right.id &&
+    left.timestamp.getTime() === right.timestamp.getTime()
+  );
+}
 
 function toPrismaStringFilter(
   values?: readonly string[],
@@ -144,19 +179,46 @@ async function loadBuckets(
   },
   onTruncated?: () => void,
 ) {
-  const rows = await loadUsagePages(
-    (cursor) =>
-      prisma.usageBucket.findMany({
-        where: applyBucketFilters(
-          {
-            userId: input.userId,
-            bucketStart: {
-              gte: input.range.from,
-              lte: input.range.to,
-            },
+  const rows = await loadUsagePages<
+    {
+      id: string;
+      deviceId: string;
+      source: string;
+      model: string;
+      projectKey: string;
+      projectLabel: string;
+      bucketStart: Date;
+      totalTokens: bigint;
+      inputTokens: bigint;
+      outputTokens: bigint;
+      reasoningTokens: bigint;
+      cachedTokens: bigint;
+      cacheCreationTokens: bigint;
+    },
+    TimestampIdCursor
+  >(
+    (cursor) => {
+      const baseWhere = applyBucketFilters(
+        {
+          userId: input.userId,
+          bucketStart: {
+            gte: cursor ? cursor.timestamp : input.range.from,
+            lte: input.range.to,
           },
-          input.filters,
-        ),
+        },
+        input.filters,
+      );
+
+      return prisma.usageBucket.findMany({
+        where: cursor
+          ? {
+              ...baseWhere,
+              OR: [
+                { bucketStart: { gt: cursor.timestamp } },
+                { bucketStart: cursor.timestamp, id: { gt: cursor.id } },
+              ],
+            }
+          : baseWhere,
         select: {
           id: true,
           deviceId: true,
@@ -172,11 +234,15 @@ async function loadBuckets(
           cachedTokens: true,
           cacheCreationTokens: true,
         },
-        orderBy: { id: "asc" },
+        orderBy: [{ bucketStart: "asc" }, { id: "asc" }],
         take: USAGE_READ_PAGE_SIZE,
-        ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
-      }),
+      });
+    },
     onTruncated,
+    {
+      getCursor: (row) => ({ timestamp: row.bucketStart, id: row.id }),
+      isSameCursor: isSameTimestampIdCursor,
+    },
   );
 
   return rows.map((bucket) => ({
@@ -198,19 +264,44 @@ async function loadSessions(
   },
   onTruncated?: () => void,
 ) {
-  return loadUsagePages(
-    (cursor) =>
-      prisma.usageSession.findMany({
-        where: applySessionFilters(
-          {
-            userId: input.userId,
-            firstMessageAt: {
-              gte: input.range.from,
-              lte: input.range.to,
-            },
+  return loadUsagePages<
+    {
+      id: string;
+      deviceId: string;
+      source: string;
+      projectKey: string;
+      projectLabel: string;
+      firstMessageAt: Date;
+      durationSeconds: number;
+      activeSeconds: number;
+      totalTokens: bigint;
+      messageCount: number;
+      userMessageCount: number;
+    },
+    TimestampIdCursor
+  >(
+    (cursor) => {
+      const baseWhere = applySessionFilters(
+        {
+          userId: input.userId,
+          firstMessageAt: {
+            gte: cursor ? cursor.timestamp : input.range.from,
+            lte: input.range.to,
           },
-          input.filters,
-        ),
+        },
+        input.filters,
+      );
+
+      return prisma.usageSession.findMany({
+        where: cursor
+          ? {
+              ...baseWhere,
+              OR: [
+                { firstMessageAt: { gt: cursor.timestamp } },
+                { firstMessageAt: cursor.timestamp, id: { gt: cursor.id } },
+              ],
+            }
+          : baseWhere,
         select: {
           id: true,
           deviceId: true,
@@ -224,11 +315,78 @@ async function loadSessions(
           messageCount: true,
           userMessageCount: true,
         },
-        orderBy: { id: "asc" },
+        orderBy: [{ firstMessageAt: "asc" }, { id: "asc" }],
         take: USAGE_READ_PAGE_SIZE,
-        ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
-      }),
+      });
+    },
     onTruncated,
+    {
+      getCursor: (row) => ({ timestamp: row.firstMessageAt, id: row.id }),
+      isSameCursor: isSameTimestampIdCursor,
+    },
+  );
+}
+
+const SESSION_DISPLAY_SELECT = {
+  id: true,
+  sessionHash: true,
+  source: true,
+  projectKey: true,
+  projectLabel: true,
+  deviceId: true,
+  firstMessageAt: true,
+  lastMessageAt: true,
+  durationSeconds: true,
+  activeSeconds: true,
+  inputTokens: true,
+  outputTokens: true,
+  reasoningTokens: true,
+  cachedTokens: true,
+  cacheCreationTokens: true,
+  totalTokens: true,
+  primaryModel: true,
+  estimatedCostUsd: true,
+  messageCount: true,
+  userMessageCount: true,
+} as const;
+
+async function loadDetailedSessions(
+  input: UsageQueryInput,
+  onTruncated?: () => void,
+) {
+  return loadUsagePages<UsageSessionDisplayRecord, TimestampIdCursor>(
+    (cursor) => {
+      const baseWhere = applySessionFilters(
+        {
+          userId: input.userId,
+          firstMessageAt: {
+            gte: cursor ? cursor.timestamp : input.range.from,
+            lte: input.range.to,
+          },
+        },
+        input.filters,
+      );
+
+      return prisma.usageSession.findMany({
+        where: cursor
+          ? {
+              ...baseWhere,
+              OR: [
+                { firstMessageAt: { gt: cursor.timestamp } },
+                { firstMessageAt: cursor.timestamp, id: { gt: cursor.id } },
+              ],
+            }
+          : baseWhere,
+        select: SESSION_DISPLAY_SELECT,
+        orderBy: [{ firstMessageAt: "asc" }, { id: "asc" }],
+        take: USAGE_READ_PAGE_SIZE,
+      });
+    },
+    onTruncated,
+    {
+      getCursor: (row) => ({ timestamp: row.firstMessageAt, id: row.id }),
+      isSameCursor: isSameTimestampIdCursor,
+    },
   );
 }
 
@@ -251,28 +409,7 @@ async function loadRecentSessions(input: UsageQueryInput) {
     ),
     orderBy: [{ firstMessageAt: "desc" }, { lastMessageAt: "desc" }],
     take: DASHBOARD_SESSION_PAGE_SIZE,
-    select: {
-      id: true,
-      sessionHash: true,
-      source: true,
-      projectKey: true,
-      projectLabel: true,
-      deviceId: true,
-      firstMessageAt: true,
-      lastMessageAt: true,
-      durationSeconds: true,
-      activeSeconds: true,
-      inputTokens: true,
-      outputTokens: true,
-      reasoningTokens: true,
-      cachedTokens: true,
-      cacheCreationTokens: true,
-      totalTokens: true,
-      primaryModel: true,
-      estimatedCostUsd: true,
-      messageCount: true,
-      userMessageCount: true,
-    },
+    select: SESSION_DISPLAY_SELECT,
   });
 }
 
@@ -531,7 +668,16 @@ function buildDimensionTrend(input: {
     label: string;
   };
 }): DimensionTrendData {
-  const seeded = new Map<string, DimensionTrendPoint>(
+  type SeededDimensionPoint = {
+    label: string;
+    start: string;
+    totalTokens: number;
+    estimatedCostUsd: number;
+    totalSeconds: number;
+    byKey: Map<string, DimensionTrendValue>;
+  };
+
+  const seeded = new Map<string, SeededDimensionPoint>(
     listRangeBuckets(input.range).map((bucket) => [
       bucket.key,
       {
@@ -540,7 +686,7 @@ function buildDimensionTrend(input: {
         totalTokens: 0,
         estimatedCostUsd: 0,
         totalSeconds: 0,
-        byKey: {},
+        byKey: new Map<string, DimensionTrendValue>(),
       },
     ]),
   );
@@ -561,15 +707,15 @@ function buildDimensionTrend(input: {
     return entry;
   };
 
-  const ensurePointEntry = (point: DimensionTrendPoint, key: string) => {
-    let entry = point.byKey[key];
+  const ensurePointEntry = (point: SeededDimensionPoint, key: string) => {
+    let entry = point.byKey.get(key);
     if (!entry) {
       entry = {
         totalTokens: 0,
         estimatedCostUsd: 0,
         totalSeconds: 0,
       };
-      point.byKey[key] = entry;
+      point.byKey.set(key, entry);
     }
     return entry;
   };
@@ -581,10 +727,9 @@ function buildDimensionTrend(input: {
       continue;
     }
 
-    const { key, label } = input.getBucketDimension(bucket);
-    if (!key) {
-      continue;
-    }
+    const dimension = input.getBucketDimension(bucket);
+    const key = dimension.key || "unknown";
+    const label = dimension.label || "unknown";
 
     const cost = estimateBucketCostUsd(bucket, input.catalog);
     point.totalTokens += bucket.totalTokens;
@@ -607,10 +752,9 @@ function buildDimensionTrend(input: {
         continue;
       }
 
-      const { key, label } = input.getSessionDimension(session);
-      if (!key) {
-        continue;
-      }
+      const dimension = input.getSessionDimension(session);
+      const key = dimension.key || "unknown";
+      const label = dimension.label || "unknown";
 
       point.totalSeconds += session.durationSeconds;
 
@@ -635,9 +779,32 @@ function buildDimensionTrend(input: {
     return left.label.localeCompare(right.label);
   });
 
+  const points: DimensionTrendPoint[] = Array.from(seeded.values()).map(
+    (point) => {
+      const byKey = Object.create(null) as Record<string, DimensionTrendValue>;
+      for (const [entryKey, value] of point.byKey.entries()) {
+        Object.defineProperty(byKey, entryKey, {
+          value,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+
+      return {
+        label: point.label,
+        start: point.start,
+        totalTokens: point.totalTokens,
+        estimatedCostUsd: point.estimatedCostUsd,
+        totalSeconds: point.totalSeconds,
+        byKey,
+      };
+    },
+  );
+
   return {
     series,
-    points: Array.from(seeded.values()),
+    points,
   };
 }
 
@@ -672,10 +839,13 @@ function buildModelTrend(
     range: input.range,
     catalog,
     buckets,
-    getBucketDimension: (bucket) => ({
-      key: bucket.model,
-      label: bucket.model,
-    }),
+    getBucketDimension: (bucket) => {
+      const model = bucket.model.trim() || "unknown";
+      return {
+        key: model,
+        label: model,
+      };
+    },
   });
 }
 
@@ -1162,17 +1332,20 @@ function mapSessionRows(
     const reasoningTokens = tokenCountToNumber(session.reasoningTokens);
     const cachedTokens = tokenCountToNumber(session.cachedTokens);
     const cacheCreationTokens = tokenCountToNumber(session.cacheCreationTokens);
+    const primaryModel = session.primaryModel ?? "";
 
     return {
       id: session.id,
-      sessionHash: session.sessionHash,
+      sessionHash: session.sessionHash ?? "",
       source: session.source,
       projectKey: session.projectKey,
       projectLabel: session.projectLabel,
       deviceId: session.deviceId,
       deviceLabel: deviceLabels.get(session.deviceId) ?? session.deviceId,
       firstMessageAt: session.firstMessageAt.toISOString(),
-      lastMessageAt: session.lastMessageAt.toISOString(),
+      lastMessageAt: (
+        session.lastMessageAt ?? session.firstMessageAt
+      ).toISOString(),
       durationSeconds: session.durationSeconds,
       activeSeconds: session.activeSeconds,
       messageCount: session.messageCount,
@@ -1181,7 +1354,7 @@ function mapSessionRows(
         session.estimatedCostUsd ??
         estimateSessionCostUsd(
           {
-            primaryModel: session.primaryModel,
+            primaryModel,
             inputTokens,
             outputTokens,
             reasoningTokens,
@@ -1197,7 +1370,7 @@ function mapSessionRows(
       reasoningTokens,
       cachedTokens,
       cacheCreationTokens,
-      primaryModel: session.primaryModel,
+      primaryModel,
     };
   });
 }
@@ -1275,8 +1448,13 @@ export async function getSessionRows(input: {
 export async function getUsageDashboardSnapshot(input: UsageQueryInput) {
   const previousRange = getPreviousRange(input.range);
   let truncated = false;
+  let currentSessionsTruncated = false;
   const markTruncated = () => {
     truncated = true;
+  };
+  const markCurrentSessionsTruncated = () => {
+    truncated = true;
+    currentSessionsTruncated = true;
   };
   const [
     catalog,
@@ -1284,15 +1462,13 @@ export async function getUsageDashboardSnapshot(input: UsageQueryInput) {
     currentSessions,
     previousBuckets,
     previousSessions,
-    recentSessions,
     devices,
   ] = await Promise.all([
     getPricingCatalog(),
     loadBuckets(input, markTruncated),
-    loadSessions(input, markTruncated),
+    loadDetailedSessions(input, markCurrentSessionsTruncated),
     loadBuckets({ ...input, range: previousRange }, markTruncated),
     loadSessions({ ...input, range: previousRange }, markTruncated),
-    loadRecentSessions(input),
     prisma.device.findMany({
       where: { userId: input.userId },
       select: { deviceId: true, hostname: true },
@@ -1304,6 +1480,29 @@ export async function getUsageDashboardSnapshot(input: UsageQueryInput) {
     currentBuckets,
     previousBuckets,
   );
+
+  // Derive the recent-sessions table directly from `currentSessions` so the
+  // dashboard does not scan `UsageSession` twice for the same range. Fall back
+  // to the descending top-50 query only if `currentSessions` hit the read cap.
+  const recentSessions = currentSessionsTruncated
+    ? await loadRecentSessions(input)
+    : currentSessions
+        .filter((session) => tokenCountToNumber(session.totalTokens) > 0)
+        .toSorted((left, right) => {
+          const firstDiff =
+            right.firstMessageAt.getTime() - left.firstMessageAt.getTime();
+          if (firstDiff !== 0) {
+            return firstDiff;
+          }
+          const rightLast = (
+            right.lastMessageAt ?? right.firstMessageAt
+          ).getTime();
+          const leftLast = (
+            left.lastMessageAt ?? left.firstMessageAt
+          ).getTime();
+          return rightLast - leftLast;
+        })
+        .slice(0, DASHBOARD_SESSION_PAGE_SIZE);
 
   const mappedSessions = mapSessionRows(recentSessions, devices, catalog);
   const nonEmptySessionCount = currentSessions.reduce(
@@ -1352,6 +1551,23 @@ export async function getUsageDashboardSnapshot(input: UsageQueryInput) {
   };
 }
 
+function shouldReplaceProjectLabel(
+  currentLabel: string,
+  currentBestTokens: number,
+  nextLabel: string,
+  nextTokens: number,
+) {
+  const hasCurrent = currentLabel.trim().length > 0;
+  const hasNext = nextLabel.trim().length > 0;
+  if (hasNext !== hasCurrent) {
+    return hasNext;
+  }
+  if (nextTokens !== currentBestTokens) {
+    return nextTokens > currentBestTokens;
+  }
+  return nextLabel.localeCompare(currentLabel) < 0;
+}
+
 export async function getFilterOptions(
   userId: string,
   options?: {
@@ -1369,6 +1585,16 @@ export async function getFilterOptions(
       }
     : { userId };
 
+  const sessionWhere = options?.range
+    ? {
+        userId,
+        firstMessageAt: {
+          gte: options.range.from,
+          lte: options.range.to,
+        },
+      }
+    : { userId };
+
   const [
     apiKeys,
     devices,
@@ -1377,6 +1603,11 @@ export async function getFilterOptions(
     projectRows,
     deviceGroupRows,
     apiKeyGroupRows,
+    sessionSourceRows,
+    sessionModelRows,
+    sessionProjectRows,
+    sessionDeviceGroupRows,
+    sessionApiKeyGroupRows,
   ] = await Promise.all([
     prisma.usageApiKey.findMany({
       where: { userId },
@@ -1420,6 +1651,41 @@ export async function getFilterOptions(
           _sum: { totalTokens: true },
         })
       : Promise.resolve(null),
+    prisma.usageSession.groupBy({
+      by: ["source"],
+      where: sessionWhere,
+      _sum: { totalTokens: true },
+    }),
+    prisma.usageSession.groupBy({
+      by: ["primaryModel"],
+      where: {
+        ...sessionWhere,
+        primaryModel: { not: "" },
+      },
+      _sum: { totalTokens: true },
+    }),
+    prisma.usageSession.groupBy({
+      by: ["projectKey", "projectLabel"],
+      where: sessionWhere,
+      _sum: { totalTokens: true },
+    }),
+    options?.range
+      ? prisma.usageSession.groupBy({
+          by: ["deviceId"],
+          where: sessionWhere,
+          _sum: { totalTokens: true },
+        })
+      : Promise.resolve(null),
+    options?.range
+      ? prisma.usageSession.groupBy({
+          by: ["apiKeyId"],
+          where: {
+            ...sessionWhere,
+            apiKeyId: { not: null },
+          },
+          _sum: { totalTokens: true },
+        })
+      : Promise.resolve(null),
   ]);
 
   const deviceLabels = buildDeviceDisplayLabels(devices);
@@ -1427,15 +1693,19 @@ export async function getFilterOptions(
   const selectedApiKeySet = new Set(options?.selectedFilters?.apiKeyId ?? []);
 
   let scopedApiKeys = apiKeys;
-  if (apiKeyGroupRows) {
+  if (apiKeyGroupRows || sessionApiKeyGroupRows) {
     const apiKeyTokens = new Map<string, number>();
-    for (const row of apiKeyGroupRows) {
+    for (const row of apiKeyGroupRows ?? []) {
       if (!row.apiKeyId) continue;
       apiKeyTokens.set(
         row.apiKeyId,
         (apiKeyTokens.get(row.apiKeyId) ?? 0) +
           tokenCountToNumber(row._sum?.totalTokens),
       );
+    }
+    for (const row of sessionApiKeyGroupRows ?? []) {
+      if (!row.apiKeyId || apiKeyTokens.has(row.apiKeyId)) continue;
+      apiKeyTokens.set(row.apiKeyId, tokenCountToNumber(row._sum?.totalTokens));
     }
     const orderIndex = new Map(apiKeys.map((key, index) => [key.id, index]));
     scopedApiKeys = apiKeys
@@ -1453,14 +1723,18 @@ export async function getFilterOptions(
   }
 
   let scopedDevices: FilterOption[];
-  if (deviceGroupRows) {
+  if (deviceGroupRows || sessionDeviceGroupRows) {
     const deviceTokens = new Map<string, number>();
-    for (const row of deviceGroupRows) {
+    for (const row of deviceGroupRows ?? []) {
       deviceTokens.set(
         row.deviceId,
         (deviceTokens.get(row.deviceId) ?? 0) +
           tokenCountToNumber(row._sum?.totalTokens),
       );
+    }
+    for (const row of sessionDeviceGroupRows ?? []) {
+      if (deviceTokens.has(row.deviceId)) continue;
+      deviceTokens.set(row.deviceId, tokenCountToNumber(row._sum?.totalTokens));
     }
     scopedDevices = devices
       .filter(
@@ -1495,6 +1769,11 @@ export async function getFilterOptions(
         tokenCountToNumber(row._sum?.totalTokens),
     );
   }
+  for (const row of sessionSourceRows) {
+    const normalized = normalizeUsageSource(row.source);
+    if (sourceTokens.has(normalized)) continue;
+    sourceTokens.set(normalized, tokenCountToNumber(row._sum?.totalTokens));
+  }
   const sources = Array.from(sourceTokens.entries())
     .map(([source, tokens]) => ({
       value: source,
@@ -1508,11 +1787,26 @@ export async function getFilterOptions(
     )
     .map(({ value, label }) => ({ value, label }));
 
-  const models = modelRows
-    .map((row) => ({
-      value: row.model,
-      label: row.model,
-      tokens: tokenCountToNumber(row._sum?.totalTokens),
+  const modelTokens = new Map<string, number>();
+  for (const row of modelRows) {
+    modelTokens.set(
+      row.model,
+      (modelTokens.get(row.model) ?? 0) +
+        tokenCountToNumber(row._sum?.totalTokens),
+    );
+  }
+  for (const row of sessionModelRows) {
+    if (!row.primaryModel || modelTokens.has(row.primaryModel)) continue;
+    modelTokens.set(
+      row.primaryModel,
+      tokenCountToNumber(row._sum?.totalTokens),
+    );
+  }
+  const models = Array.from(modelTokens.entries())
+    .map(([model, tokens]) => ({
+      value: model,
+      label: model,
+      tokens,
     }))
     .sort((left, right) =>
       right.tokens !== left.tokens
@@ -1523,20 +1817,49 @@ export async function getFilterOptions(
 
   const projects = new Map<
     string,
-    { value: string; label: string; tokens: number }
+    { value: string; label: string; tokens: number; bestLabelTokens: number }
   >();
   for (const project of projectRows) {
     const tokens = tokenCountToNumber(project._sum?.totalTokens);
     const existing = projects.get(project.projectKey);
     if (existing) {
       existing.tokens += tokens;
-      existing.label = project.projectLabel;
+      if (
+        shouldReplaceProjectLabel(
+          existing.label,
+          existing.bestLabelTokens,
+          project.projectLabel,
+          tokens,
+        )
+      ) {
+        existing.label = project.projectLabel;
+        existing.bestLabelTokens = tokens;
+      }
     } else {
       projects.set(project.projectKey, {
         value: project.projectKey,
         label: project.projectLabel,
         tokens,
+        bestLabelTokens: tokens,
       });
+    }
+  }
+  for (const project of sessionProjectRows) {
+    const tokens = tokenCountToNumber(project._sum?.totalTokens);
+    const existing = projects.get(project.projectKey);
+    if (!existing) {
+      projects.set(project.projectKey, {
+        value: project.projectKey,
+        label: project.projectLabel,
+        tokens,
+        bestLabelTokens: tokens,
+      });
+    } else if (
+      existing.label.trim().length === 0 &&
+      project.projectLabel.trim().length > 0
+    ) {
+      existing.label = project.projectLabel;
+      existing.bestLabelTokens = tokens;
     }
   }
 

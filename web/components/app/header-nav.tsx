@@ -11,6 +11,7 @@ type HeaderNavItem = {
 
 type AppHeaderNavProps = {
   items: HeaderNavItem[];
+  ariaLabel?: string;
 };
 
 function isActivePath(
@@ -25,7 +26,10 @@ function isActivePath(
   return pathname === href;
 }
 
-export function AppHeaderNav({ items }: AppHeaderNavProps) {
+export function AppHeaderNav({
+  items,
+  ariaLabel = "Primary",
+}: AppHeaderNavProps) {
   const pathname = usePathname();
 
   if (items.length === 0) {
@@ -33,7 +37,7 @@ export function AppHeaderNav({ items }: AppHeaderNavProps) {
   }
 
   return (
-    <nav aria-label="Primary" className="overflow-x-auto">
+    <nav aria-label={ariaLabel} className="overflow-x-auto">
       <div className="flex min-w-max items-center gap-5">
         {items.map((item) => {
           const active = isActivePath(pathname, item.href, item.match);

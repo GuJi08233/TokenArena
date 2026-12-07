@@ -8,7 +8,11 @@ function normalizeOrigin(value: string | null | undefined) {
   }
 
   try {
-    return new URL(trimmed).origin;
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    return parsed.origin;
   } catch {
     return null;
   }
@@ -16,6 +20,7 @@ function normalizeOrigin(value: string | null | undefined) {
 
 export function getAppOrigin() {
   return (
+    normalizeOrigin(process.env.APP_ORIGIN) ??
     normalizeOrigin(process.env.NEXT_PUBLIC_APP_ORIGIN) ??
     normalizeOrigin(process.env.BETTER_AUTH_URL)
   );

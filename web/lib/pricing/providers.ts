@@ -13,10 +13,12 @@ export const OFFICIAL_PRICING_PROVIDER_RULES: PricingProviderRule[] = [
     providerId: "openai",
     matches: (candidate) =>
       candidate.startsWith("gpt-") ||
-      candidate.startsWith("gpt-oss-") ||
-      candidate.startsWith("o1") ||
-      candidate.startsWith("o3") ||
-      candidate.startsWith("o4") ||
+      candidate === "o1" ||
+      candidate.startsWith("o1-") ||
+      candidate === "o3" ||
+      candidate.startsWith("o3-") ||
+      candidate === "o4" ||
+      candidate.startsWith("o4-") ||
       candidate.startsWith("text-embedding-") ||
       candidate.startsWith("text-moderation-") ||
       candidate.startsWith("omni-moderation-"),

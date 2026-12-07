@@ -69,4 +69,21 @@ describe("heatmap svg renderer", () => {
     expect(resolveActivityHeatmapSvgTheme("light")).toBe("light");
     expect(resolveActivityHeatmapSvgTheme("oops")).toBe("dark");
   });
+
+  it("strips XML 1.0 illegal control characters from rendered text", () => {
+    const svg = renderActivityHeatmapSvg({
+      locale: "en-US",
+      title: "AI\u0000Coding\u0008Activity\u001F",
+      username: "poco",
+      days,
+      lessLabel: "Less\u000B",
+      moreLabel: "More\u000C",
+    });
+
+    expect(svg).toContain('aria-label="AICodingActivity"');
+    expect(svg).toContain(">Less<");
+    expect(svg).toContain(">More<");
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: asserting XML 1.0 illegal control characters are absent
+    expect(svg).not.toMatch(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/);
+  });
 });

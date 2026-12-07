@@ -28,6 +28,12 @@
       "title": "Page not found",
       "description": "The page you are looking for does not exist or has been moved.",
       "home": "Back to home"
+    },
+    "close": "Close",
+    "primaryNavigation": "Primary",
+    "pagination": {
+      "label": "Pagination",
+      "morePages": "More pages"
     }
   },
   "auth": {
@@ -148,7 +154,8 @@
           "usernameTooLong": "Username must be at most 30 characters.",
           "usernameInvalid": "Username may only contain letters, numbers, underscores, and periods.",
           "usernameTaken": "This username is already taken."
-        }
+        },
+        "usernamePlaceholder": "your-name"
       },
       "deleteAccount": {
         "title": "Delete account",
@@ -278,7 +285,8 @@
       "allTools": "All tools",
       "allModels": "All models",
       "allProjects": "All projects",
-      "today": "Today"
+      "today": "Today",
+      "invalidDateRange": "Start date must be on or before end date."
     },
     "kpis": {
       "estimatedCost": "Est. Cost",
@@ -456,7 +464,8 @@
       "emptyTools": "No tool usage in this range.",
       "emptyModels": "No model usage in this range.",
       "emptyCost": "No priced usage in this range.",
-      "emptyTime": "No session duration data in this range."
+      "emptyTime": "No session duration data in this range.",
+      "tokens": "{value} Tokens"
     },
     "breakdowns": {
       "title": "Breakdowns",
@@ -616,7 +625,9 @@
         "cancel": "Cancel",
         "confirm": "Delete key",
         "deleting": "Deleting..."
-      }
+      },
+      "copied": "Copied",
+      "dismissKey": "Hide key"
     },
     "share": {
       "button": "Receipt",
@@ -817,7 +828,12 @@
         "imageAlt": "Token Arena profile share image"
       },
       "copyHeatmapMarkdown": "Copy Markdown",
-      "copiedHeatmapMarkdown": "Copied"
+      "copiedHeatmapMarkdown": "Copied",
+      "metaDescriptionFallback": "See their AI usage stats and activity on Token Arena.",
+      "openPreferences": "Open preferences",
+      "heatmapTooltip": "{date} · {duration} · {sessions} sessions · {tokens} tokens",
+      "heatmapLegendBelow": "< {tokens} tokens",
+      "heatmapLegendAtLeast": "≥ {tokens} tokens"
     },
     "people": {
       "title": "People",
@@ -991,7 +1007,8 @@
       "emptyNextTargets": "No nearby targets right now. Keep the momentum going.",
       "report": {
         "description": "Open the receipt printer to generate and share your weekly AI coding report."
-      }
+      },
+      "pointsAwarded": "+{points} pts"
     },
     "items": {
       "first_sync": {

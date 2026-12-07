@@ -10,8 +10,24 @@ export type AuthMode = "self-hosted" | "production";
  *
  * Defaults to `self-hosted` if not set.
  */
-export const authMode: AuthMode =
-  (process.env.AUTH_MODE as AuthMode) || "self-hosted";
+const VALID_AUTH_MODES = new Set<AuthMode>(["self-hosted", "production"]);
+
+export function resolveAuthMode(raw: string | undefined): AuthMode {
+  const trimmed = raw?.trim();
+  if (!trimmed) {
+    return "self-hosted";
+  }
+
+  if (VALID_AUTH_MODES.has(trimmed as AuthMode)) {
+    return trimmed as AuthMode;
+  }
+
+  throw new Error(
+    `Invalid AUTH_MODE "${trimmed}". Expected "self-hosted" or "production".`,
+  );
+}
+
+export const authMode: AuthMode = resolveAuthMode(process.env.AUTH_MODE);
 
 export const isSelfHosted = authMode === "self-hosted";
 export const isProduction = authMode === "production";

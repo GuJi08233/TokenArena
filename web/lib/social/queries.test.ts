@@ -85,7 +85,10 @@ describe("network profile pages", () => {
             { name: { contains: "BIO", mode: "insensitive" } },
             {
               usagePreference: {
-                is: { bio: { contains: "BIO", mode: "insensitive" } },
+                is: {
+                  publicProfileEnabled: true,
+                  bio: { contains: "BIO", mode: "insensitive" },
+                },
               },
             },
           ],
@@ -99,6 +102,7 @@ describe("network profile pages", () => {
     expect(rows).toMatchObject([
       {
         id: "a",
+        bio: null,
         publicProfileEnabled: false,
         isFollowing: true,
         followsYou: true,
@@ -106,6 +110,7 @@ describe("network profile pages", () => {
       },
       {
         id: "b",
+        bio: "Bio b",
         publicProfileEnabled: true,
         isFollowing: true,
         followsYou: false,
@@ -148,6 +153,7 @@ describe("network profile pages", () => {
     expect(rows).toMatchObject([
       {
         id: "c",
+        bio: null,
         publicProfileEnabled: false,
         isFollowing: true,
         followsYou: true,
@@ -313,18 +319,48 @@ describe("public profile search", () => {
     expect(rows).toMatchObject([
       {
         id: "viewer",
+        bio: "Bio viewer",
         publicProfileEnabled: false,
         isSelf: true,
         isFollowing: false,
       },
       {
         id: "peer",
+        bio: "Bio peer",
         isSelf: false,
         isFollowing: true,
         followsYou: true,
         followTag: "friend",
       },
     ]);
+  });
+
+  it("caps search queries to 100 characters across public and network searches", async () => {
+    const longQuery = `  ${"q".repeat(150)}  `;
+    const expectedQuery = "q".repeat(100);
+    mocks.userCount.mockResolvedValue(0);
+    mocks.userFindMany.mockResolvedValue([]);
+    mocks.count.mockResolvedValue(0);
+
+    await countPublicProfiles({ query: longQuery });
+    await searchPublicProfiles({ query: longQuery });
+    await countFollowingProfiles({ viewerUserId: "viewer", query: longQuery });
+
+    expect(mocks.userCount.mock.calls[0][0].where.AND[1]).toEqual({
+      OR: [
+        { username: { contains: expectedQuery, mode: "insensitive" } },
+        { name: { contains: expectedQuery, mode: "insensitive" } },
+      ],
+    });
+    expect(mocks.userFindMany.mock.calls[0][0].where.AND[1]).toEqual({
+      OR: [
+        { username: { contains: expectedQuery, mode: "insensitive" } },
+        { name: { contains: expectedQuery, mode: "insensitive" } },
+      ],
+    });
+    expect(mocks.count.mock.calls[0][0].where.following.is.OR[0]).toEqual({
+      username: { contains: expectedQuery, mode: "insensitive" },
+    });
   });
 
   it("avoids relation queries when no users match a logged-in search", async () => {

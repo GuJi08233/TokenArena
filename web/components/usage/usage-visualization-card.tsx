@@ -11,7 +11,7 @@ import {
 } from "lucide-react";
 import dynamic from "next/dynamic";
 import { useLocale, useTranslations } from "next-intl";
-import { Fragment, useState } from "react";
+import { Fragment, useMemo, useState } from "react";
 
 import { ProfileHeatmap } from "@/components/social/profile-heatmap";
 import { ProfileHeatmapMarkdownButton } from "@/components/social/profile-heatmap-markdown-button";
@@ -191,13 +191,12 @@ function formatHeatmapMetricValue(
   return formatTokenCount(value, locale);
 }
 
-function getHeatmapLevel(
-  value: number,
+function getSortedHeatmapValues(
+  data: HourlyActivityHeatmapCell[],
   metric: Extract<
     HourlyActivityHeatmapMetric,
     "totalTokens" | "estimatedCostUsd" | "activeSeconds"
   >,
-  data: HourlyActivityHeatmapCell[],
 ) {
   const nonZeroValues = data.reduce<number[]>((acc, cell) => {
     const currentValue = cell[metric];
@@ -207,7 +206,10 @@ function getHeatmapLevel(
     return acc;
   }, []);
   nonZeroValues.sort((left, right) => left - right);
+  return nonZeroValues;
+}
 
+function getHeatmapLevel(value: number, nonZeroValues: readonly number[]) {
   if (value <= 0 || nonZeroValues.length === 0) {
     return null;
   }
@@ -461,6 +463,10 @@ function HourlyHeatmapPanel({
   locale: string;
 }) {
   const tHeatmap = useTranslations("usage.hourlyHeatmap");
+  const sortedNonZeroValues = useMemo(
+    () => getSortedHeatmapValues(heatmapData, heatmapMetric),
+    [heatmapData, heatmapMetric],
+  );
 
   return (
     <div
@@ -499,8 +505,7 @@ function HourlyHeatmapPanel({
 
                   const level = getHeatmapLevel(
                     cell[heatmapMetric],
-                    heatmapMetric,
-                    heatmapData,
+                    sortedNonZeroValues,
                   );
                   const tooltipLabel = buildHeatmapTooltipLabel({
                     cell,
@@ -653,13 +658,18 @@ export function UsageVisualizationCard({
     effectiveMetricView === "cost" || effectiveMetricView === "time"
       ? effectiveMetricView
       : "tokens";
-  const dimensionModel = activeDimensionData
-    ? buildDimensionTrendChartModel(
-        activeDimensionData,
-        dimensionMetric,
-        tTrend("others"),
-      )
-    : null;
+  const othersLabel = tTrend("others");
+  const dimensionModel = useMemo(
+    () =>
+      activeDimensionData
+        ? buildDimensionTrendChartModel(
+            activeDimensionData,
+            dimensionMetric,
+            othersLabel,
+          )
+        : null,
+    [activeDimensionData, dimensionMetric, othersLabel],
+  );
   const validSeriesKeys = new Set(
     dimensionModel?.series.map((item) => item.key) ?? [],
   );
@@ -729,6 +739,7 @@ export function UsageVisualizationCard({
                   key={option.value}
                   type="button"
                   size="sm"
+                  aria-pressed={isActive}
                   variant={isActive ? "secondary" : "ghost"}
                   className={cn(
                     "h-7 max-w-full rounded-md px-2.5 text-xs font-medium",
@@ -797,6 +808,7 @@ export function UsageVisualizationCard({
                       key={option.value}
                       type="button"
                       size="sm"
+                      aria-pressed={isActive}
                       variant={isActive ? "secondary" : "ghost"}
                       className={cn(
                         "h-7 rounded-md px-2.5 text-xs font-medium",

@@ -4,6 +4,7 @@ import type { AppLocale } from "@/lib/i18n";
 import { ageAllLeaderboardSnapshots } from "@/lib/leaderboard/aggregates";
 import { prisma } from "@/lib/prisma";
 import type { ThemeMode } from "@/lib/theme";
+import { getTransactionTimeoutMs } from "@/lib/transaction-timeout";
 import type { ProjectMode } from "./types";
 
 type UsagePreferenceClient = Pick<typeof prisma, "usagePreference">;
@@ -76,33 +77,36 @@ export async function updateUsagePreference(
   // one.
   await ensureUsagePreference(userId);
 
-  return prisma.$transaction(async (tx) => {
-    const existing = await tx.usagePreference.findUniqueOrThrow({
-      where: { userId },
-    });
-    // react-doctor-disable-next-line react-doctor/server-sequential-independent-await -- the old visibility must be read before the update
-    const preference = await tx.usagePreference.update({
-      where: { userId },
-      data: {
-        locale: input.locale,
-        theme: input.theme,
-        timezone: input.timezone,
-        projectMode: input.projectMode,
-        publicProfileEnabled: input.publicProfileEnabled,
-        bio: input.bio,
-      },
-    });
+  return prisma.$transaction(
+    async (tx) => {
+      const existing = await tx.usagePreference.findUniqueOrThrow({
+        where: { userId },
+      });
+      // react-doctor-disable-next-line react-doctor/server-sequential-independent-await -- the old visibility must be read before the update
+      const preference = await tx.usagePreference.update({
+        where: { userId },
+        data: {
+          locale: input.locale,
+          theme: input.theme,
+          timezone: input.timezone,
+          projectMode: input.projectMode,
+          publicProfileEnabled: input.publicProfileEnabled,
+          bio: input.bio,
+        },
+      });
 
-    if (
-      input.publicProfileEnabled !== undefined &&
-      input.publicProfileEnabled !== existing.publicProfileEnabled
-    ) {
-      // Reads re-check visibility, so a profile turning private leaves the
-      // boards at once. Ageing rather than deleting the snapshots lets one
-      // turning public join shortly, without letting a toggle force rebuilds.
-      await ageAllLeaderboardSnapshots(tx);
-    }
+      if (
+        input.publicProfileEnabled !== undefined &&
+        input.publicProfileEnabled !== existing.publicProfileEnabled
+      ) {
+        // Reads re-check visibility, so a profile turning private leaves the
+        // boards at once. Ageing rather than deleting the snapshots lets one
+        // turning public join shortly, without letting a toggle force rebuilds.
+        await ageAllLeaderboardSnapshots(tx);
+      }
 
-    return preference;
-  });
+      return preference;
+    },
+    { timeout: getTransactionTimeoutMs() },
+  );
 }

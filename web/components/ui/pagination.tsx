@@ -68,6 +68,7 @@ function PaginationPrevious({
   className,
   text = "Previous",
   iconOnly = false,
+  "aria-label": ariaLabel,
   ...props
 }: React.ComponentProps<typeof PaginationLink> & {
   text?: string;
@@ -77,7 +78,7 @@ function PaginationPrevious({
   if (iconOnly) {
     return (
       <PaginationLink
-        aria-label={text}
+        aria-label={ariaLabel ?? text}
         size="icon"
         className={cn(className)}
         {...props}
@@ -89,7 +90,7 @@ function PaginationPrevious({
 
   return (
     <PaginationLink
-      aria-label="Go to previous page"
+      aria-label={ariaLabel ?? text}
       size="default"
       className={cn("pl-1.5!", className)}
       {...props}
@@ -104,6 +105,7 @@ function PaginationNext({
   className,
   text = "Next",
   iconOnly = false,
+  "aria-label": ariaLabel,
   ...props
 }: React.ComponentProps<typeof PaginationLink> & {
   text?: string;
@@ -113,7 +115,7 @@ function PaginationNext({
   if (iconOnly) {
     return (
       <PaginationLink
-        aria-label={text}
+        aria-label={ariaLabel ?? text}
         size="icon"
         className={cn(className)}
         {...props}
@@ -125,7 +127,7 @@ function PaginationNext({
 
   return (
     <PaginationLink
-      aria-label="Go to next page"
+      aria-label={ariaLabel ?? text}
       size="default"
       className={cn("pr-1.5!", className)}
       {...props}
@@ -138,8 +140,11 @@ function PaginationNext({
 
 function PaginationEllipsis({
   className,
+  label = "More pages",
   ...props
-}: React.ComponentProps<"span">) {
+}: React.ComponentProps<"span"> & {
+  label?: string;
+}) {
   return (
     <span
       aria-hidden
@@ -151,7 +156,7 @@ function PaginationEllipsis({
       {...props}
     >
       <MoreHorizontalIcon />
-      <span className="sr-only">More pages</span>
+      <span className="sr-only">{label}</span>
     </span>
   );
 }

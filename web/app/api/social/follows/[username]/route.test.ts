@@ -1,4 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  FOLLOW_MUTATION_RATE_LIMIT,
+  resetSocialRouteGuards,
+} from "@/lib/social/route-guards";
 
 const mocks = vi.hoisted(() => ({
   after: vi.fn(),
@@ -32,15 +36,19 @@ function context(username: string) {
   return { params: Promise.resolve({ username }) } as never;
 }
 
-function request(method: string, body?: unknown) {
+function request(
+  method: string,
+  body?: unknown,
+  extraHeaders?: Record<string, string>,
+) {
+  const headers: Record<string, string> = {
+    ...(body === undefined ? {} : { "content-type": "application/json" }),
+    ...extraHeaders,
+  };
   return new Request("https://example.com/api/social/follows/bob", {
     method,
-    ...(body === undefined
-      ? {}
-      : {
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(body),
-        }),
+    headers,
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
 }
 
@@ -58,6 +66,7 @@ async function runScheduledWork() {
 describe("follow route", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    resetSocialRouteGuards();
     mocks.getOptionalSession.mockResolvedValue({
       user: { id: "user-alice" },
     });
@@ -72,6 +81,59 @@ describe("follow route", () => {
 
     expect(response.status).toBe(401);
     expect(mocks.prisma.follow.createMany).not.toHaveBeenCalled();
+  });
+
+  it("rejects cross-origin requests on POST, DELETE, and PATCH", async () => {
+    const crossOriginHeaders = {
+      origin: "https://evil.example",
+      "sec-fetch-site": "cross-site",
+    };
+
+    const postRes = await POST(
+      request("POST", undefined, crossOriginHeaders),
+      context("bob"),
+    );
+    expect(postRes.status).toBe(403);
+    await expect(postRes.json()).resolves.toEqual({
+      error: "FORBIDDEN_ORIGIN",
+    });
+
+    const deleteRes = await DELETE(
+      request("DELETE", undefined, crossOriginHeaders),
+      context("bob"),
+    );
+    expect(deleteRes.status).toBe(403);
+    await expect(deleteRes.json()).resolves.toEqual({
+      error: "FORBIDDEN_ORIGIN",
+    });
+
+    const patchRes = await PATCH(
+      request("PATCH", { tag: "friend" }, crossOriginHeaders),
+      context("bob"),
+    );
+    expect(patchRes.status).toBe(403);
+    await expect(patchRes.json()).resolves.toEqual({
+      error: "FORBIDDEN_ORIGIN",
+    });
+
+    expect(mocks.getOptionalSession).not.toHaveBeenCalled();
+  });
+
+  it("rejects non-JSON Content-Type on PATCH with 415", async () => {
+    const response = await PATCH(
+      new Request("https://example.com/api/social/follows/bob", {
+        method: "PATCH",
+        headers: { "content-type": "text/plain" },
+        body: JSON.stringify({ tag: "friend" }),
+      }),
+      context("bob"),
+    );
+
+    expect(response.status).toBe(415);
+    await expect(response.json()).resolves.toEqual({
+      error: "UNSUPPORTED_MEDIA_TYPE",
+    });
+    expect(mocks.prisma.follow.updateMany).not.toHaveBeenCalled();
   });
 
   it("refuses to follow a private profile or yourself", async () => {
@@ -134,15 +196,25 @@ describe("follow route", () => {
     expect(mocks.after).not.toHaveBeenCalled();
   });
 
-  it("does nothing more for an unfollow that removed nothing", async () => {
-    // Even for a private profile: the request is answered, but repeating it
-    // can no longer make the server replay that account's history.
+  it("returns 404 on DELETE for a private profile when not following (no enumeration oracle)", async () => {
     mocks.prisma.user.findUnique.mockResolvedValue(target(false));
     mocks.prisma.follow.deleteMany.mockResolvedValue({ count: 0 });
 
     const response = await DELETE(request("DELETE"), context("bob"));
 
+    expect(response.status).toBe(404);
+    await expect(response.json()).resolves.toEqual({ error: "NOT_FOUND" });
+    expect(mocks.after).not.toHaveBeenCalled();
+  });
+
+  it("returns 200 on DELETE when unfollowing an existing follow of a private profile", async () => {
+    mocks.prisma.user.findUnique.mockResolvedValue(target(false));
+    mocks.prisma.follow.deleteMany.mockResolvedValue({ count: 1 });
+
+    const response = await DELETE(request("DELETE"), context("bob"));
+
     expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({ success: true });
     expect(mocks.after).not.toHaveBeenCalled();
   });
 
@@ -170,5 +242,31 @@ describe("follow route", () => {
       tag: null,
     });
     expect(mocks.after).not.toHaveBeenCalled();
+  });
+
+  it("rate limits excessive follow mutations per user with 429 and Retry-After", async () => {
+    mocks.prisma.follow.createMany.mockResolvedValue({ count: 0 });
+    mocks.prisma.follow.deleteMany.mockResolvedValue({ count: 0 });
+
+    for (let i = 0; i < FOLLOW_MUTATION_RATE_LIMIT.limit; i += 1) {
+      const res = await POST(request("POST"), context("bob"));
+      expect(res.status).toBe(200);
+    }
+
+    const blockedPost = await POST(request("POST"), context("bob"));
+    expect(blockedPost.status).toBe(429);
+    expect(Number(blockedPost.headers.get("retry-after"))).toBeGreaterThan(0);
+    await expect(blockedPost.json()).resolves.toMatchObject({
+      error: "RATE_LIMITED",
+    });
+
+    const blockedDelete = await DELETE(request("DELETE"), context("bob"));
+    expect(blockedDelete.status).toBe(429);
+
+    const blockedPatch = await PATCH(
+      request("PATCH", { tag: null }),
+      context("bob"),
+    );
+    expect(blockedPatch.status).toBe(429);
   });
 });

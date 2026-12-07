@@ -760,5 +760,221 @@ describe("filterOptionsQuerySchema", () => {
         to: "2026-03-07",
       }).success,
     ).toBe(true);
+    expect(
+      filterOptionsQuerySchema.safeParse({
+        preset: "custom",
+        from: "2026-03-08",
+        to: "2026-03-07",
+      }).success,
+    ).toBe(false);
+  });
+});
+
+describe("anti-tampering and strict date validation regressions", () => {
+  it("rejects NUL bytes in all ingest string schemas and delete query", () => {
+    expect(
+      parseIngest({
+        device: { deviceId: "device-\u00001234", hostname: "mac" },
+      }).success,
+    ).toBe(false);
+    expect(
+      parseIngest({
+        device: { deviceId: "device-1234", hostname: "mac\u0000pro" },
+      }).success,
+    ).toBe(false);
+    expect(
+      parseIngest({
+        buckets: [ingestBucket({ source: "cod\u0000ex" })],
+      }).success,
+    ).toBe(false);
+    expect(
+      parseIngest({
+        buckets: [ingestBucket({ model: "gpt\u0000-5" })],
+      }).success,
+    ).toBe(false);
+    expect(
+      parseIngest({
+        buckets: [ingestBucket({ projectKey: "proj\u0000a" })],
+      }).success,
+    ).toBe(false);
+    expect(
+      parseIngest({
+        buckets: [ingestBucket({ projectLabel: "Proj\u0000A" })],
+      }).success,
+    ).toBe(false);
+    expect(
+      parseIngest({
+        sessions: [ingestSession({ sessionHash: "hash\u00001" })],
+      }).success,
+    ).toBe(false);
+    expect(
+      parseIngest({
+        sessions: [ingestSession({ primaryModel: "gpt\u0000-5" })],
+      }).success,
+    ).toBe(false);
+    expect(
+      parseIngest({
+        sessions: [
+          ingestSession({
+            modelUsages: [
+              {
+                model: "gpt\u0000-5",
+                inputTokens: 1,
+                outputTokens: 0,
+                reasoningTokens: 0,
+                cachedTokens: 0,
+                totalTokens: 1,
+              },
+            ],
+          }),
+        ],
+      }).success,
+    ).toBe(false);
+    expect(
+      usageDeleteQuerySchema.safeParse({ deviceId: "device-\u00001234" })
+        .success,
+    ).toBe(false);
+  });
+
+  it("aligns trimmed deviceId validation across POST and DELETE and requires trimmed non-empty hostname", () => {
+    expect(
+      parseIngest({
+        device: { deviceId: "        ", hostname: "macbook-pro" },
+      }).success,
+    ).toBe(false);
+    expect(
+      parseIngest({
+        device: { deviceId: "device-1234", hostname: "   " },
+      }).success,
+    ).toBe(false);
+    expect(
+      usageDeleteQuerySchema.safeParse({ deviceId: "d".repeat(129) }).success,
+    ).toBe(false);
+
+    const postParsed = parseIngest({
+      device: { deviceId: "  device-1234  ", hostname: "  macbook-pro  " },
+    });
+    const deleteParsed = usageDeleteQuerySchema.safeParse({
+      deviceId: "  device-1234  ",
+    });
+
+    expect(postParsed.success).toBe(true);
+    expect(deleteParsed.success).toBe(true);
+    if (postParsed.success && deleteParsed.success) {
+      expect(postParsed.data.device.deviceId).toBe("device-1234");
+      expect(postParsed.data.device.hostname).toBe("macbook-pro");
+      expect(deleteParsed.data.deviceId).toBe("device-1234");
+    }
+  });
+
+  it("trims model names and defaults empty/whitespace models to unknown", () => {
+    const parsed = parseIngest({
+      buckets: [
+        ingestBucket({ model: "" }),
+        ingestBucket({ model: "   " }),
+        ingestBucket({ model: "  gpt-5.4  " }),
+      ],
+      sessions: [
+        ingestSession({
+          modelUsages: [
+            {
+              model: "   ",
+              inputTokens: 10,
+              outputTokens: 5,
+              reasoningTokens: 0,
+              cachedTokens: 0,
+              totalTokens: 15,
+            },
+          ],
+        }),
+      ],
+    });
+
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data.buckets.map((bucket) => bucket.model)).toEqual([
+        "unknown",
+        "unknown",
+        "gpt-5.4",
+      ]);
+      expect(parsed.data.sessions[0]?.modelUsages?.[0]?.model).toBe("unknown");
+    }
+  });
+
+  it("rejects summed modelUsages exceeding INGEST_MAX_SESSION_TOKEN_COUNT", () => {
+    const result = parseIngest({
+      sessions: [
+        ingestSession({
+          modelUsages: [
+            {
+              model: "gpt-5.4",
+              inputTokens: INGEST_MAX_SESSION_TOKEN_COUNT,
+              outputTokens: 0,
+              reasoningTokens: 0,
+              cachedTokens: 0,
+              totalTokens: INGEST_MAX_SESSION_TOKEN_COUNT,
+            },
+            {
+              model: "claude-opus-4-6",
+              inputTokens: 1,
+              outputTokens: 0,
+              reasoningTokens: 0,
+              cachedTokens: 0,
+              totalTokens: 1,
+            },
+          ],
+        }),
+      ],
+    });
+
+    expect(result.success).toBe(false);
+  });
+
+  it("rejects calendar rollovers, free-form dates, and inverted custom ranges", () => {
+    for (const invalidDate of [
+      "2026-02-30",
+      "2026-02-29",
+      "2026-04-31",
+      "2026-02-30T10:00",
+      "2026-02-30T10:00:00.000Z",
+      "March 26, 2026",
+      "2026-03-26 10:00",
+    ]) {
+      expect(
+        dashboardQuerySchema.safeParse({
+          preset: "custom",
+          from: invalidDate,
+          to: "2026-03-27",
+        }).success,
+      ).toBe(false);
+    }
+
+    // Leap day and datetime-local with optional fractional seconds are valid.
+    expect(
+      dashboardQuerySchema.safeParse({
+        preset: "custom",
+        from: "2024-02-29",
+        to: "2024-03-01",
+      }).success,
+    ).toBe(true);
+    expect(
+      dashboardQuerySchema.safeParse({
+        preset: "custom",
+        from: "2026-03-26T10:00:00.250",
+        to: "2026-03-26T18:00:00.500",
+      }).success,
+    ).toBe(true);
+
+    // Inverted custom ranges across date-only, datetime-local, and ISO instants.
+    for (const [from, to] of [
+      ["2026-03-28", "2026-03-27"],
+      ["2026-03-26T18:00", "2026-03-26T10:00"],
+      ["2026-03-26T10:00", "2026-03-26T10:00"],
+      ["2026-03-27T00:00:00.000Z", "2026-03-26T23:59:59.999Z"],
+    ]) {
+      expect(
+        dashboardQuerySchema.safeParse({ preset: "custom", from, to }).success,
+      ).toBe(false);
+    }
   });
 });

@@ -12,7 +12,7 @@ import { AnimatePresence, domAnimation, LazyMotion, m } from "motion/react";
 import dynamic from "next/dynamic";
 import Image from "next/image";
 import { useLocale, useTranslations } from "next-intl";
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
   Popover,
@@ -40,6 +40,7 @@ const UsageShareDialog = dynamic(
 
 type AchievementNotificationProps = {
   usageReportShareData?: UsageShareCardData | null;
+  appOrigin?: string;
 };
 
 type FetchState =
@@ -90,6 +91,7 @@ function SkeletonRow() {
 
 export function AchievementNotification({
   usageReportShareData,
+  appOrigin,
 }: AchievementNotificationProps) {
   const locale = useLocale();
   const t = useTranslations("achievements.notification");
@@ -98,7 +100,14 @@ export function AchievementNotification({
   const [open, setOpen] = useState(false);
   const [reportOpen, setReportOpen] = useState(false);
   const [state, setState] = useState<FetchState>({ status: "idle" });
-  const fetchAbortRef = useRef<AbortController>(null);
+  const fetchAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      fetchAbortRef.current?.abort();
+      fetchAbortRef.current = null;
+    };
+  }, []);
 
   const handleOpenChange = useCallback(
     (nextOpen: boolean) => {
@@ -121,15 +130,30 @@ export function AchievementNotification({
             if (!response.ok)
               throw new Error("Failed to load achievement summary");
             const data = (await response.json()) as AchievementNotificationData;
+            if (controller.signal.aborted) {
+              return;
+            }
+            fetchAbortRef.current = null;
             setState({ status: "success", data });
           })
           .catch((_error: unknown) => {
-            if (controller.signal.aborted) return;
+            if (controller.signal.aborted) {
+              setState((current) =>
+                current.status === "loading" ? { status: "idle" } : current,
+              );
+              return;
+            }
+            fetchAbortRef.current = null;
             setState({ status: "error" });
           });
       } else {
-        fetchAbortRef.current?.abort();
-        fetchAbortRef.current = null;
+        if (fetchAbortRef.current) {
+          fetchAbortRef.current.abort();
+          fetchAbortRef.current = null;
+          setState((current) =>
+            current.status === "loading" ? { status: "idle" } : current,
+          );
+        }
         setOpen(false);
       }
     },
@@ -361,7 +385,9 @@ export function AchievementNotification({
                                   {tItems(`${achievement.code}.title`)}
                                 </div>
                                 <div className="mt-0.5 text-xs text-muted-foreground tabular-nums">
-                                  +{achievement.points} pts
+                                  {t("pointsAwarded", {
+                                    points: achievement.points,
+                                  })}
                                 </div>
                               </div>
                             </div>
@@ -432,12 +458,7 @@ export function AchievementNotification({
                   {/* Footer CTA */}
                   <AnimatedItem>
                     <div className="px-4 py-3">
-                      <Button
-                        asChild
-                        type="button"
-                        size="sm"
-                        className="w-full"
-                      >
+                      <Button asChild size="sm" className="w-full">
                         <Link href="/achievements">
                           {t("viewAll")}
                           <ChevronRight className="size-4" strokeWidth={1.8} />
@@ -455,6 +476,7 @@ export function AchievementNotification({
       {usageReportShareData ? (
         <UsageShareDialog
           data={usageReportShareData}
+          appOrigin={appOrigin}
           defaultTemplate="receipt"
           open={reportOpen}
           onOpenChange={setReportOpen}

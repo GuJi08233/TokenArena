@@ -34,13 +34,13 @@ vi.mock("next-intl", () => ({
 }));
 
 describe("FollowTagBadge", () => {
-  it("renders tag label with dropdown icon when tag is set", () => {
+  it("renders tag label with a focusable button trigger when tag is set", () => {
     const markup = renderToStaticMarkup(
       <FollowTagBadge locale="zh-CN" username="alice" tag="coworker" />,
     );
 
     expect(markup).toContain("同事");
-    expect(markup).toContain('type="button"');
+    expect(markup).toMatch(/<button\b[^>]*type="button"/);
   });
 
   it("renders selectLabel when tag is null", () => {

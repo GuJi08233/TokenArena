@@ -4,18 +4,34 @@ import { useCallback, useSyncExternalStore } from "react";
 
 const listeners = new Set<() => void>();
 const memory = new Map<string, boolean>();
+const failedWriteKeys = new Set<string>();
 
 function subscribe(listener: () => void) {
+  const handleStorage = (event: StorageEvent) => {
+    if (event.key === null) {
+      memory.clear();
+      failedWriteKeys.clear();
+    } else {
+      memory.delete(event.key);
+      failedWriteKeys.delete(event.key);
+    }
+    listener();
+  };
+
   listeners.add(listener);
-  window.addEventListener("storage", listener);
+  window.addEventListener("storage", handleStorage);
 
   return () => {
     listeners.delete(listener);
-    window.removeEventListener("storage", listener);
+    window.removeEventListener("storage", handleStorage);
   };
 }
 
 function read(key: string) {
+  if (failedWriteKeys.has(key) && memory.has(key)) {
+    return memory.get(key) ?? false;
+  }
+
   try {
     const stored = window.localStorage.getItem(key);
 
@@ -49,8 +65,10 @@ export function useLocalStorageFlag(key: string) {
 
       try {
         window.localStorage.setItem(key, next ? "1" : "0");
+        failedWriteKeys.delete(key);
       } catch {
-        // Keep the in-memory value when storage rejects the write.
+        // Prefer the in-memory value when storage rejects the write (e.g. QuotaExceededError).
+        failedWriteKeys.add(key);
       }
 
       for (const listener of listeners) {

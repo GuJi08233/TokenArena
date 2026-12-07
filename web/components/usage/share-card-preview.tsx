@@ -9,12 +9,12 @@ import {
   Sparkles,
   Wrench,
 } from "lucide-react";
-import dynamic from "next/dynamic";
 import Image from "next/image";
 import { useTranslations } from "next-intl";
+import QRCode from "react-qr-code";
 import { Badge } from "@/components/ui/badge";
 import { createFormatterCache } from "@/lib/bounded-map";
-import { buildAbsoluteUrl } from "@/lib/site-url";
+import { buildAbsoluteUrl, getAppOrigin } from "@/lib/site-url";
 import {
   formatDuration,
   formatPercentage,
@@ -39,6 +39,7 @@ type UsageShareCardPreviewProps = {
   template: UsageShareCardTemplate;
   privacy: UsageShareCardPrivacy;
   locale: string;
+  appOrigin?: string;
   size?: "preview" | "export";
   className?: string;
 };
@@ -47,13 +48,6 @@ type TranslationFn = (
   key: string,
   values?: Record<string, string | number>,
 ) => string;
-
-const QRCode = dynamic(() => import("react-qr-code"), {
-  ssr: false,
-  loading: () => (
-    <div className="size-11 rounded-sm bg-[var(--receipt-paper-fg-strong)]/10 sm:size-[72px]" />
-  ),
-});
 
 const paletteMap: Record<
   UsageShareCardPersona,
@@ -779,8 +773,20 @@ const RECEIPT_THERMAL_MICROCOPY = {
 
 const TOKEN_ARENA_SITE_URL = "https://token.yishiguji.com";
 
-function buildProfileAbsoluteUrl(locale: string, username: string): string {
+function resolveSiteOrigin(appOrigin?: string): string {
+  const candidate = appOrigin?.trim() || getAppOrigin() || TOKEN_ARENA_SITE_URL;
+  return candidate.replace(/\/$/, "");
+}
+
+function buildProfileAbsoluteUrl(
+  locale: string,
+  username: string,
+  appOrigin?: string,
+): string {
   const path = `/${locale}/u/${encodeURIComponent(username)}`;
+  if (appOrigin?.trim()) {
+    return `${appOrigin.trim().replace(/\/$/, "")}${path}`;
+  }
   const absolute = buildAbsoluteUrl(path);
   if (absolute) {
     return absolute;
@@ -938,6 +944,7 @@ function ReceiptTemplate({
   data,
   privacy,
   locale,
+  appOrigin,
   size,
   className,
   t,
@@ -945,11 +952,13 @@ function ReceiptTemplate({
   data: UsageShareCardData;
   privacy: UsageShareCardPrivacy;
   locale: string;
+  appOrigin?: string;
   size: keyof typeof sizePresets;
   className?: string;
   t: TranslationFn;
 }) {
   const displayUser = getDisplayUser(data, privacy, t);
+  const siteOrigin = resolveSiteOrigin(appOrigin);
   const cost = formatUsdAmount(data.estimatedCostUsd, locale, {
     compact: true,
   });
@@ -960,7 +969,7 @@ function ReceiptTemplate({
 
   const profileBarcodeUrl = privacy.hideUsername
     ? null
-    : buildProfileAbsoluteUrl(locale, data.username);
+    : buildProfileAbsoluteUrl(locale, data.username, siteOrigin);
 
   const rows = [
     {
@@ -1093,9 +1102,9 @@ function ReceiptTemplate({
                 </div>
               </div>
             </div>
-            <div className="shrink-0" title={TOKEN_ARENA_SITE_URL}>
+            <div className="shrink-0" title={siteOrigin}>
               <QRCode
-                value={TOKEN_ARENA_SITE_URL}
+                value={siteOrigin}
                 size={size === "export" ? 72 : 44}
                 fgColor="currentColor"
                 bgColor="transparent"
@@ -1170,6 +1179,7 @@ export function UsageShareCardPreview({
   template,
   privacy,
   locale,
+  appOrigin,
   size = "preview",
   className,
 }: UsageShareCardPreviewProps) {
@@ -1183,6 +1193,7 @@ export function UsageShareCardPreview({
         data={data}
         privacy={privacy}
         locale={locale}
+        appOrigin={appOrigin}
         size={size}
         className={className}
         t={t}

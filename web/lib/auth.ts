@@ -5,18 +5,34 @@ import { createAuthMiddleware } from "better-auth/api";
 import { nextCookies } from "better-auth/next-js";
 import { genericOAuth } from "better-auth/plugins/generic-oauth";
 import { isProduction, isSelfHosted } from "./auth-config";
-import { assertUserInputWithinBounds } from "./auth-input-guard";
+import {
+  assertUserInputWithinBounds,
+  normalizeUserName,
+} from "./auth-input-guard";
 import {
   getEnabledOAuth2ProviderConfigs,
   isSocialProviderEnabled,
+  sanitizeOAuthImageUrl,
 } from "./auth-providers";
 import {
+  isValidUsername,
   normalizeUsername,
   USERNAME_TAKEN_ERROR_MESSAGE,
 } from "./auth-username";
 import { resolveCreatedUsername } from "./auth-username.server";
 import { prisma } from "./prisma";
 import { usernameSchema } from "./validators/auth";
+
+const SESSION_FRESH_AGE_SECONDS = 60 * 15;
+
+const TRUSTED_LINK_PROVIDERS = [
+  "github",
+  "google",
+  "discord",
+  "gitlab",
+  "linuxdo",
+  "watcha",
+] as const;
 
 function getRequiredEnv(
   name: "BETTER_AUTH_SECRET" | "BETTER_AUTH_URL",
@@ -32,14 +48,155 @@ function getRequiredEnv(
   return value;
 }
 
+function parseCsvEnv(value: string | undefined): string[] {
+  if (!value) {
+    return [];
+  }
+
+  return value
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+}
+
+function getIpAddressConfig() {
+  const ipAddressHeaders = parseCsvEnv(
+    process.env.BETTER_AUTH_IP_ADDRESS_HEADERS,
+  ).map((header) => header.toLowerCase());
+  const trustedProxies = parseCsvEnv(process.env.BETTER_AUTH_TRUSTED_PROXIES);
+
+  return {
+    // Only trust headers explicitly configured for the deployment's reverse
+    // proxy; default to Better Auth's single-hop `x-forwarded-for` behavior.
+    ipAddressHeaders:
+      ipAddressHeaders.length > 0 ? ipAddressHeaders : ["x-forwarded-for"],
+    ...(trustedProxies.length > 0 ? { trustedProxies } : {}),
+  };
+}
+
+function isUsernameUniqueConflict(error: unknown): boolean {
+  if (!error || typeof error !== "object") {
+    return false;
+  }
+
+  const candidate = error as {
+    code?: unknown;
+    meta?: {
+      target?: unknown;
+      driverAdapterError?: {
+        cause?: {
+          constraint?: {
+            fields?: unknown;
+          };
+        };
+      };
+    };
+    cause?: unknown;
+  };
+
+  if (candidate.code === "P2002") {
+    const target = candidate.meta?.target;
+    if (Array.isArray(target) && target.includes("username")) {
+      return true;
+    }
+    if (typeof target === "string" && target.includes("username")) {
+      return true;
+    }
+    const driverFields =
+      candidate.meta?.driverAdapterError?.cause?.constraint?.fields;
+    if (Array.isArray(driverFields) && driverFields.includes("username")) {
+      return true;
+    }
+    // Prisma unique violation without target metadata on a username mutation.
+    return target === undefined && driverFields === undefined;
+  }
+
+  if (candidate.cause && candidate.cause !== error) {
+    return isUsernameUniqueConflict(candidate.cause);
+  }
+
+  return false;
+}
+
+function throwUsernameTaken(): never {
+  throw APIError.from("BAD_REQUEST", {
+    code: "USERNAME_IS_ALREADY_TAKEN",
+    message: USERNAME_TAKEN_ERROR_MESSAGE,
+  });
+}
+
+type AdapterFactory = ReturnType<typeof prismaAdapter>;
+type BetterAuthDbAdapter = ReturnType<AdapterFactory>;
+
+function wrapAdapterWithUsernameConflictHandling<
+  T extends Omit<BetterAuthDbAdapter, "transaction"> & {
+    transaction?: BetterAuthDbAdapter["transaction"];
+  },
+>(adapter: T): T {
+  const wrapped: T = {
+    ...adapter,
+    create: async (params) => {
+      try {
+        return await adapter.create(params);
+      } catch (error) {
+        if (
+          params.model === "user" &&
+          typeof params.data?.username === "string" &&
+          isUsernameUniqueConflict(error)
+        ) {
+          throwUsernameTaken();
+        }
+        throw error;
+      }
+    },
+    update: async (params) => {
+      try {
+        return await adapter.update(params);
+      } catch (error) {
+        if (
+          params.model === "user" &&
+          typeof params.update?.username === "string" &&
+          isUsernameUniqueConflict(error)
+        ) {
+          throwUsernameTaken();
+        }
+        throw error;
+      }
+    },
+  };
+
+  if (adapter.transaction) {
+    const originalTransaction = adapter.transaction.bind(adapter);
+    wrapped.transaction = (callback) =>
+      originalTransaction((tx) =>
+        callback(wrapAdapterWithUsernameConflictHandling(tx)),
+      );
+  }
+
+  return wrapped;
+}
+
+function createAuthDatabaseAdapter(): AdapterFactory {
+  const baseFactory = prismaAdapter(prisma, {
+    provider: "postgresql",
+  });
+
+  return (options) =>
+    wrapAdapterWithUsernameConflictHandling(baseFactory(options));
+}
+
 const baseURL = getRequiredEnv("BETTER_AUTH_URL");
 
 export const auth = betterAuth({
   baseURL,
   secret: getRequiredEnv("BETTER_AUTH_SECRET"),
-  database: prismaAdapter(prisma, {
-    provider: "postgresql",
-  }),
+  database: createAuthDatabaseAdapter(),
+  session: {
+    freshAge: SESSION_FRESH_AGE_SECONDS,
+  },
+  advanced: {
+    ipAddress: getIpAddressConfig(),
+  },
   user: {
     additionalFields: {
       username: {
@@ -104,9 +261,18 @@ export const auth = betterAuth({
                 }),
             });
 
+          const normalizedName =
+            typeof user.name === "string" ? normalizeUserName(user.name) : "";
+          const sanitizedImage =
+            typeof user.image === "string"
+              ? (sanitizeOAuthImageUrl(user.image) ?? null)
+              : user.image;
+
           return {
             data: {
               ...user,
+              name: normalizedName || username,
+              image: sanitizedImage,
               username,
               usernameNeedsSetup,
               usernameAutoAdjusted,
@@ -116,29 +282,53 @@ export const auth = betterAuth({
       },
       update: {
         before: async (user, context) => {
-          if (typeof user.username !== "string") {
-            return;
+          const updates: Record<string, unknown> = {};
+          let hasUpdates = false;
+
+          if (typeof user.name === "string") {
+            const normalizedName = normalizeUserName(user.name);
+            if (!normalizedName) {
+              throw APIError.from("BAD_REQUEST", {
+                code: "INVALID_USER_INPUT",
+                message: "Name is required.",
+              });
+            }
+            updates.name = normalizedName;
+            hasUpdates = true;
           }
 
-          const username = normalizeUsername(user.username);
-          const existingUser = await prisma.user.findUnique({
-            where: { username },
-          });
-          const currentUserId = context?.context.session?.session.userId;
+          if (typeof user.username === "string") {
+            const username = normalizeUsername(user.username);
+            if (!isValidUsername(username)) {
+              throw APIError.from("BAD_REQUEST", {
+                code: "INVALID_USER_INPUT",
+                message: "Invalid username.",
+              });
+            }
 
-          if (existingUser && existingUser.id !== currentUserId) {
-            throw APIError.from("BAD_REQUEST", {
-              code: "USERNAME_IS_ALREADY_TAKEN",
-              message: USERNAME_TAKEN_ERROR_MESSAGE,
+            const existingUser = await prisma.user.findUnique({
+              where: { username },
             });
+            const currentUserId = context?.context.session?.session.userId;
+
+            if (existingUser && existingUser.id !== currentUserId) {
+              throwUsernameTaken();
+            }
+
+            updates.username = username;
+            updates.usernameNeedsSetup = false;
+            updates.usernameAutoAdjusted = false;
+            hasUpdates = true;
+          }
+
+          if (!hasUpdates) {
+            return;
           }
 
           return {
             data: {
               ...user,
-              username,
-              usernameNeedsSetup: false,
-              usernameAutoAdjusted: false,
+              ...updates,
             },
           };
         },
@@ -152,6 +342,8 @@ export const auth = betterAuth({
     accountLinking: {
       enabled: true,
       allowDifferentEmails: true,
+      disableImplicitLinking: true,
+      trustedProviders: [...TRUSTED_LINK_PROVIDERS],
     },
   },
   socialProviders: {

@@ -170,18 +170,24 @@ export function AccountIdentityCard({
         bio: nextBio.trim() ? nextBio.trim() : null,
       }),
     });
-    const payload = await response.json();
+    const payload = (await response.json().catch(() => null)) as {
+      error?: unknown;
+      bio?: string | null;
+    } | null;
 
     if (!response.ok) {
-      throw new Error(payload.error ?? t("saveFailed"));
+      throw new Error(
+        typeof payload?.error === "string" ? payload.error : t("saveFailed"),
+      );
     }
 
-    savedBio.current = payload.bio ?? "";
+    const nextSavedBio = typeof payload?.bio === "string" ? payload.bio : "";
+    savedBio.current = nextSavedBio;
     emitPreferenceSavedNotice({
       timezone: preferenceSnapshot.timezone,
       projectMode: preferenceSnapshot.projectMode,
       publicProfileEnabled: preferenceSnapshot.publicProfileEnabled,
-      bio: payload.bio,
+      bio: payload?.bio ?? null,
     });
   };
 
@@ -369,7 +375,7 @@ export function AccountIdentityCard({
         </Alert>
       ) : null}
 
-      <form className="space-y-3" onSubmit={handleSubmit}>
+      <form className="space-y-3" noValidate onSubmit={handleSubmit}>
         <div className="space-y-1.5">
           <Label htmlFor="settings-name">{t("identity.name")}</Label>
           <Input
@@ -379,8 +385,11 @@ export function AccountIdentityCard({
             value={name}
             onChange={(event) => setName(event.target.value)}
             aria-invalid={Boolean(status.nameError)}
+            aria-describedby="settings-name-help"
           />
           <p
+            id="settings-name-help"
+            role={status.nameError ? "alert" : undefined}
             className={
               status.nameError
                 ? "text-sm text-destructive"
@@ -400,8 +409,10 @@ export function AccountIdentityCard({
             value={username}
             onChange={(event) => setUsername(event.target.value)}
             aria-invalid={Boolean(status.usernameError)}
+            aria-describedby="settings-username-help"
           />
           <div
+            id="settings-username-help"
             className={
               status.usernameError
                 ? "text-sm text-destructive"
@@ -409,13 +420,14 @@ export function AccountIdentityCard({
             }
           >
             {status.usernameError ? (
-              <p>{status.usernameError}</p>
+              <p role="alert">{status.usernameError}</p>
             ) : (
               <>
                 <p>{t("identity.usernameHint")}</p>
                 <p>
                   {t("identity.usernamePreview", {
-                    value: normalizedUsername || "your-name",
+                    value:
+                      normalizedUsername || t("identity.usernamePlaceholder"),
                   })}
                 </p>
               </>

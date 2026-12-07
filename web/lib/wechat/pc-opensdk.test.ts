@@ -1,11 +1,17 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   getWechatShareRequestBody,
   getWechatShareSupport,
   mapWechatShareErrorCode,
+  shareLinkToWechat,
 } from "./pc-opensdk";
 
 describe("pc opensdk helpers", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
   it("detects https sdk support", () => {
     expect(
       getWechatShareSupport({
@@ -103,5 +109,40 @@ describe("pc opensdk helpers", () => {
       locale: "zh",
     });
     expect(body).toEqual({ source: "chat", locale: "zh" });
+  });
+
+  it("restores sdk.onReady on timeout so listeners do not leak", async () => {
+    vi.useFakeTimers();
+    const originalOnReady = vi.fn();
+    const shareLink = vi.fn().mockResolvedValue({ errcode: 0, errmsg: "ok" });
+    const fakeWindow = {
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+      wxopensdk: {
+        ready: false,
+        onReady: originalOnReady,
+        shareLink,
+      },
+    };
+    vi.stubGlobal("window", fakeWindow);
+
+    const pending = shareLinkToWechat({
+      appid: "wx_1",
+      ticket: "t_1",
+      url: "https://tokenarena.example/en/u/alice",
+      title: "Alice",
+      desc: "Bio",
+      thumburl: "https://tokenarena.example/logo_green.svg",
+      source: "chat",
+      timeout: 30000,
+    });
+
+    expect(fakeWindow.wxopensdk.onReady).not.toBe(originalOnReady);
+    const assertion = expect(pending).rejects.toThrow("timeout");
+    await vi.advanceTimersByTimeAsync(5_000);
+    await assertion;
+
+    // The previous handler must be restored so retries never stack wrappers.
+    expect(fakeWindow.wxopensdk.onReady).toBe(originalOnReady);
   });
 });

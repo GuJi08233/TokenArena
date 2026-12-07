@@ -23,6 +23,8 @@ import { cn } from "@/lib/utils";
 type LeaderboardTableProps = {
   locale: string;
   title: string;
+  /** Unique DOM id for the viewer's own row; pass null to omit the id (avoids duplicate IDs when multiple tables render on one page). */
+  selfRowId?: string | null;
   /** Shown on the right side of the card header (e.g. date range). */
   headerRight?: ReactNode;
   /** When true, empty state is plain text without a dashed border. */
@@ -58,10 +60,12 @@ function LeaderboardEntryRow({
   entry,
   locale,
   labels,
+  selfRowId,
 }: {
   entry: LeaderboardEntry;
   locale: string;
   labels: LeaderboardTableProps["labels"];
+  selfRowId: string | null;
 }) {
   const topRankMedal =
     entry.rank === 1
@@ -97,7 +101,7 @@ function LeaderboardEntryRow({
 
   return (
     <TableRow
-      id={isViewerRow ? "leaderboard-self-row" : undefined}
+      id={isViewerRow && selfRowId ? selfRowId : undefined}
       className={cn(
         rowClasses || undefined,
         isViewerRow ? "scroll-mt-24" : undefined,
@@ -106,9 +110,12 @@ function LeaderboardEntryRow({
       <TableCell className="font-medium">
         <div className="flex items-center gap-2">
           {topRankMedal ? (
-            <span className="text-base leading-none" aria-hidden="true">
-              {topRankMedal}
-            </span>
+            <>
+              <span className="text-base leading-none" aria-hidden="true">
+                {topRankMedal}
+              </span>
+              <span className="sr-only">#{entry.rank}</span>
+            </>
           ) : (
             <span>#{entry.rank}</span>
           )}
@@ -187,6 +194,7 @@ function ViewerNoticeRow({
 export function LeaderboardTable({
   locale,
   title,
+  selfRowId = "leaderboard-self-row",
   headerRight = null,
   emptyPlain = false,
   emptyLabel,
@@ -230,9 +238,9 @@ export function LeaderboardTable({
                   </p>
                 </div>
               </div>
-              {viewerSummary.ctaLabel ? (
-                <Button asChild type="button" size="sm" variant="outline">
-                  <a href="#leaderboard-self-row">
+              {viewerSummary.ctaLabel && selfRowId ? (
+                <Button asChild size="sm" variant="outline">
+                  <a href={`#${selfRowId}`}>
                     <ArrowDownToLine aria-hidden="true" />
                     {viewerSummary.ctaLabel}
                   </a>
@@ -275,6 +283,7 @@ export function LeaderboardTable({
                   entry={entry}
                   locale={locale}
                   labels={labels}
+                  selfRowId={selfRowId}
                 />
               ))}
               {pinnedViewerEntry ? (
@@ -291,6 +300,7 @@ export function LeaderboardTable({
                     entry={pinnedViewerEntry}
                     locale={locale}
                     labels={labels}
+                    selfRowId={selfRowId}
                   />
                 </>
               ) : null}

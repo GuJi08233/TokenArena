@@ -59,7 +59,7 @@ export function FollowButton({
 
   if (!isAuthenticated) {
     return (
-      <Button asChild type="button" size={size}>
+      <Button asChild size={size}>
         <Link href="/login">{t("followToLogin")}</Link>
       </Button>
     );

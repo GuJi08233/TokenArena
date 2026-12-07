@@ -3,6 +3,7 @@ import { getLeaderboardEligibleSourceFilter } from "@/lib/usage/sources";
 
 const mocks = vi.hoisted(() => ({
   findUnique: vi.fn(),
+  aggregateBuckets: vi.fn(),
   groupByBuckets: vi.fn(),
   aggregateSessions: vi.fn(),
   findManySessions: vi.fn(),
@@ -18,6 +19,7 @@ vi.mock("@/lib/prisma", () => ({
       findUnique: mocks.findUnique,
     },
     usageBucket: {
+      aggregate: mocks.aggregateBuckets,
       groupBy: mocks.groupByBuckets,
     },
     usageSession: {
@@ -545,5 +547,120 @@ describe("badge streak lookup", () => {
     const result = await getPublicBadgeData({ username: "streaker" });
 
     expect(result).toMatchObject({ data: { currentStreakDays: 3 } });
+  });
+
+  it("executes only the DB queries needed for the requested metric", async () => {
+    const { getPublicBadgeData } = await import("./badges");
+
+    mocks.aggregateBuckets.mockResolvedValue({
+      _sum: { totalTokens: BigInt(42_000) },
+    });
+    const tokensResult = await getPublicBadgeData({
+      username: "streaker",
+      metric: "tokens",
+    });
+    expect(tokensResult).toMatchObject({
+      kind: "ok",
+      data: { totalTokens: 42_000 },
+    });
+    expect(mocks.aggregateBuckets).toHaveBeenCalledOnce();
+    expect(mocks.getPricingCatalog).not.toHaveBeenCalled();
+    expect(mocks.groupByBuckets).not.toHaveBeenCalled();
+    expect(mocks.findManySessions).not.toHaveBeenCalled();
+    expect(mocks.aggregateSessions).not.toHaveBeenCalled();
+
+    vi.clearAllMocks();
+    mocks.findUnique.mockResolvedValue({
+      id: "user_streak",
+      username: "streaker",
+      usagePreference: { publicProfileEnabled: true, timezone: "UTC" },
+    });
+    mocks.aggregateSessions.mockResolvedValue({
+      _sum: { activeSeconds: 7200, durationSeconds: 10800 },
+      _count: { _all: 2 },
+    });
+    const activeTimeResult = await getPublicBadgeData({
+      username: "streaker",
+      metric: "active_time",
+    });
+    expect(activeTimeResult).toMatchObject({
+      kind: "ok",
+      data: { activeSeconds: 7200, totalSeconds: 10800 },
+    });
+    expect(mocks.aggregateSessions).toHaveBeenCalledOnce();
+    expect(mocks.aggregateBuckets).not.toHaveBeenCalled();
+    expect(mocks.groupByBuckets).not.toHaveBeenCalled();
+    expect(mocks.getPricingCatalog).not.toHaveBeenCalled();
+    expect(mocks.findManySessions).not.toHaveBeenCalled();
+
+    vi.clearAllMocks();
+    mocks.findUnique.mockResolvedValue({
+      id: "user_streak",
+      username: "streaker",
+      usagePreference: { publicProfileEnabled: true, timezone: "UTC" },
+    });
+    useActivity(dailyActivity(3));
+    const streakResult = await getPublicBadgeData({
+      username: "streaker",
+      metric: "streak",
+    });
+    expect(streakResult).toMatchObject({
+      kind: "ok",
+      data: { currentStreakDays: 3 },
+    });
+    expect(mocks.aggregateBuckets).not.toHaveBeenCalled();
+    expect(mocks.aggregateSessions).not.toHaveBeenCalled();
+    expect(mocks.getPricingCatalog).not.toHaveBeenCalled();
+  });
+
+  it("computes yesterdayKey across DST fall-back and ignores future day keys", async () => {
+    // 2026-11-01 23:30 EST in America/New_York = 2026-11-02T04:30:00Z.
+    // Subtracting 24h yields 2026-11-01T00:30 EDT (same local day!), whereas
+    // calendar subtraction correctly yields 2026-10-31.
+    vi.setSystemTime(new Date("2026-11-02T04:30:00.000Z"));
+    mocks.findUnique.mockResolvedValue({
+      id: "user_dst",
+      username: "dst_user",
+      usagePreference: {
+        publicProfileEnabled: true,
+        timezone: "America/New_York",
+      },
+    });
+    useActivity([
+      new Date("2026-10-30T16:00:00.000Z"), // 2026-10-30 EDT
+      new Date("2026-10-31T16:00:00.000Z"), // 2026-10-31 EDT (yesterday!)
+      // Tomorrow bucket from +15h ingest tolerance (2026-11-02 local)
+      new Date("2026-11-02T12:00:00.000Z"),
+    ]);
+
+    const { getPublicBadgeData } = await import("./badges");
+    const result = await getPublicBadgeData({
+      username: "dst_user",
+      metric: "streak",
+    });
+
+    expect(result).toMatchObject({
+      kind: "ok",
+      data: { currentStreakDays: 2 },
+    });
+  });
+
+  it("caps badge label length at 64 chars and strips XML 1.0 illegal control characters", async () => {
+    const { MAX_BADGE_LABEL_LENGTH, renderBadgeSvg } = await import("./badges");
+
+    const svg = renderBadgeSvg(
+      { kind: "ok", data: makeBadgeData() },
+      {
+        metric: "tokens",
+        theme: "dark",
+        style: "flat",
+        label: `ab\u0000\u0007\u000B\u001F${"c".repeat(100)}`,
+      },
+    );
+
+    const expectedLabel = `ab${"c".repeat(MAX_BADGE_LABEL_LENGTH - 2)}`;
+    expect(svg).toContain(`>${expectedLabel}<`);
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: asserting XML 1.0 illegal control characters are absent
+    expect(svg).not.toMatch(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/);
   });
 });

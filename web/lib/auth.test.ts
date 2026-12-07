@@ -79,6 +79,18 @@ async function loadAuth(authMode: "production" | "self-hosted") {
 function toCookieHeader(response: Response) {
   return response.headers
     .getSetCookie()
+    .filter((cookie) => {
+      const [pair, ...attrs] = cookie.split(";").map((part) => part.trim());
+      if (!pair) {
+        return false;
+      }
+      const separatorIndex = pair.indexOf("=");
+      const value = separatorIndex >= 0 ? pair.slice(separatorIndex + 1) : "";
+      if (!value) {
+        return false;
+      }
+      return !attrs.some((attr) => /^max-age\s*=\s*0$/i.test(attr));
+    })
     .map((cookie) => cookie.split(";")[0])
     .join("; ");
 }
@@ -502,9 +514,10 @@ describe("update-user", () => {
   });
 });
 
-describe("GitLab OAuth account linking", () => {
+describe("OAuth account linking (explicit only)", () => {
   let auth: Auth;
   let gitlabProfile: Record<string, unknown> = {};
+  let watchaProfile: Record<string, unknown> = {};
 
   async function fakeProviderFetch(input: RequestInfo | URL) {
     const url = input instanceof Request ? input.url : String(input);
@@ -514,6 +527,10 @@ describe("GitLab OAuth account linking", () => {
         return Response.json({ access_token: "gl_test", token_type: "bearer" });
       case "https://gitlab.example.com/api/v4/user":
         return Response.json(gitlabProfile);
+      case "https://watcha.cn/oauth/api/token":
+        return Response.json({ access_token: "wa_test", token_type: "bearer" });
+      case "https://watcha.cn/oauth/api/userinfo?access_token=wa_test":
+        return Response.json(watchaProfile);
       default:
         return fakeGitHubFetch(input);
     }
@@ -546,6 +563,41 @@ describe("GitLab OAuth account linking", () => {
     );
   }
 
+  async function explicitLinkProvider(
+    sessionCookie: string,
+    provider: "gitlab" | "watcha",
+  ) {
+    const start = await auth.handler(
+      new Request(`${BASE_URL}/api/auth/link-social`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: BASE_URL,
+          cookie: sessionCookie,
+        },
+        body: JSON.stringify({
+          provider,
+          callbackURL: "/zh/settings/authentication",
+          errorCallbackURL: "/zh/settings/authentication",
+        }),
+      }),
+    );
+    expect(start.status).toBe(200);
+    const { url } = (await start.json()) as { url: string };
+    const state = new URL(url).searchParams.get("state");
+
+    return auth.handler(
+      new Request(
+        `${BASE_URL}/api/auth/callback/${provider}?code=test-code&state=${state}`,
+        {
+          headers: {
+            cookie: `${sessionCookie}; ${toCookieHeader(start)}`,
+          },
+        },
+      ),
+    );
+  }
+
   async function sessionUserId(response: Response) {
     const session = await auth.handler(
       new Request(`${BASE_URL}/api/auth/get-session`, {
@@ -561,41 +613,104 @@ describe("GitLab OAuth account linking", () => {
     vi.stubEnv("GITLAB_BASE_URL", "https://gitlab.example.com");
     vi.stubEnv("GITLAB_CLIENT_ID", "gitlab-client-id");
     vi.stubEnv("GITLAB_CLIENT_SECRET", "gitlab-client-secret");
+    vi.stubEnv("WATCHA_CLIENT_ID", "watcha-client-id");
+    vi.stubEnv("WATCHA_CLIENT_SECRET", "watcha-client-secret");
+    vi.stubEnv("BETTER_AUTH_IP_ADDRESS_HEADERS", "cf-connecting-ip, x-real-ip");
+    vi.stubEnv("BETTER_AUTH_TRUSTED_PROXIES", "10.0.0.0/8");
     auth = await loadAuth("production");
   }, 60_000);
 
-  it("does not hand an existing account to an unconfirmed GitLab email", async () => {
+  it("configures advanced.ipAddress from env and enforces 15m freshAge for account deletion", async () => {
+    expect(auth.options.advanced?.ipAddress).toEqual({
+      ipAddressHeaders: ["cf-connecting-ip", "x-real-ip"],
+      trustedProxies: ["10.0.0.0/8"],
+    });
+    expect(auth.options.session?.freshAge).toBe(60 * 15);
+
+    const callback = await signInWithGitHub(auth);
+    const cookie = toCookieHeader(callback);
+
+    // Backdate the session past 15 minutes so it is no longer fresh.
+    const sessionRecord = mocks.db.session[0];
+    if (!sessionRecord) {
+      throw new Error("Expected created session");
+    }
+    sessionRecord.createdAt = new Date(Date.now() - 20 * 60 * 1000);
+
+    const staleDelete = await auth.handler(
+      new Request(`${BASE_URL}/api/auth/delete-user`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: BASE_URL,
+          cookie,
+        },
+        body: JSON.stringify({}),
+      }),
+    );
+    expect(staleDelete.status).toBe(400);
+    expect(mocks.db.user).toHaveLength(1);
+  });
+
+  it("blocks implicit linking on unauthenticated GitLab sign-in (confirmed or unconfirmed)", async () => {
     const victim = await sessionUserId(await signInWithGitHub(auth));
     expect(victim).not.toBeNull();
 
-    gitlabProfile = {
-      id: 999,
-      username: "mallory",
-      name: "Mallory",
-      email: githubProfile.email,
-      confirmed_at: null,
-    };
-    const callback = await signInWithGitLab();
+    for (const confirmedAt of [null, "2026-01-01T00:00:00Z"]) {
+      gitlabProfile = {
+        id: 999,
+        username: "mallory",
+        name: "Mallory",
+        email: githubProfile.email,
+        confirmed_at: confirmedAt,
+      };
+      const callback = await signInWithGitLab();
 
-    expect(await sessionUserId(callback)).toBeNull();
-    expect(
-      mocks.db.account.filter((account) => account.providerId === "gitlab"),
-    ).toEqual([]);
+      expect(await sessionUserId(callback)).toBeNull();
+      expect(
+        mocks.db.account.filter((account) => account.providerId === "gitlab"),
+      ).toEqual([]);
+    }
   });
 
-  it("still links a GitLab account whose email GitLab confirmed", async () => {
-    const owner = await sessionUserId(await signInWithGitHub(auth));
+  it("allows an authenticated user to explicitly link Watcha and GitLab from settings", async () => {
+    const githubCallback = await signInWithGitHub(auth);
+    const sessionCookie = toCookieHeader(githubCallback);
+    const ownerId = mocks.db.user[0]?.id;
+
+    watchaProfile = {
+      statusCode: 200,
+      data: {
+        user_id: 77,
+        nickname: "OctoWatcha",
+        avatar_url: "https://watcha.cn/octo.png",
+      },
+    };
+    const watchaLink = await explicitLinkProvider(sessionCookie, "watcha");
+    expect(watchaLink.status).toBe(302);
+    expect(watchaLink.headers.get("location")).toBe(
+      "/zh/settings/authentication",
+    );
 
     gitlabProfile = {
       id: 1000,
       username: "octocat",
       name: "The Octocat",
       email: githubProfile.email,
-      confirmed_at: "2026-01-01T00:00:00Z",
+      confirmed_at: null,
     };
-    const callback = await signInWithGitLab();
+    const gitlabLink = await explicitLinkProvider(sessionCookie, "gitlab");
+    expect(gitlabLink.status).toBe(302);
+    expect(gitlabLink.headers.get("location")).toBe(
+      "/zh/settings/authentication",
+    );
 
-    expect(await sessionUserId(callback)).toBe(owner);
+    expect(
+      mocks.db.account
+        .filter((account) => account.userId === ownerId)
+        .map((account) => account.providerId)
+        .sort(),
+    ).toEqual(["github", "gitlab", "watcha"]);
   });
 });
 

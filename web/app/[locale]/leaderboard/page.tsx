@@ -10,6 +10,7 @@ import { SocialShell } from "@/components/social/social-shell";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Link } from "@/i18n/navigation";
+import { authConfig } from "@/lib/auth-config";
 import {
   leaderboardMetricSchema,
   leaderboardPeriodSchema,
@@ -284,6 +285,7 @@ export default async function LeaderboardPage({
           <LeaderboardTable
             locale={locale}
             title={t("followingTitle")}
+            selfRowId={null}
             headerRight={
               <LeaderboardWindowBadge
                 locale={locale}
@@ -316,12 +318,14 @@ export default async function LeaderboardPage({
                 </p>
               </div>
               <div className="flex gap-2">
-                <Button asChild type="button" variant="outline" size="sm">
+                <Button asChild variant="outline" size="sm">
                   <Link href="/login">{tNav("signIn")}</Link>
                 </Button>
-                <Button asChild type="button" size="sm">
-                  <Link href="/register">{tNav("register")}</Link>
-                </Button>
+                {!authConfig.isProduction ? (
+                  <Button asChild size="sm">
+                    <Link href="/register">{tNav("register")}</Link>
+                  </Button>
+                ) : null}
               </div>
             </CardContent>
           </Card>

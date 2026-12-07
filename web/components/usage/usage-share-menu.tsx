@@ -153,6 +153,7 @@ export function UsageShareMenu({
       {usageReportShareData ? (
         <UsageShareDialog
           data={usageReportShareData}
+          appOrigin={appUrl}
           defaultTemplate="receipt"
           open={receiptOpen}
           onOpenChange={setReceiptOpen}

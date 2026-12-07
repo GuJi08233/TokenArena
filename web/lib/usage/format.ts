@@ -229,21 +229,22 @@ export function formatUsdAmount(
   locale = "en",
   options?: { compact?: boolean },
 ) {
-  const absValue = Math.abs(value);
+  const normalized = Object.is(value, -0) || value === 0 ? 0 : value;
+  const absValue = Math.abs(normalized);
 
   if (options?.compact && absValue >= 1000) {
-    return getCompactCurrencyFormatter(locale).format(value);
+    return getCompactCurrencyFormatter(locale).format(normalized);
   }
 
   if (absValue >= 1) {
-    return getPreciseCurrencyFormatter(locale, 2).format(value);
+    return getPreciseCurrencyFormatter(locale, 2).format(normalized);
   }
 
   if (absValue >= 0.01) {
-    return getPreciseCurrencyFormatter(locale, 4).format(value);
+    return getPreciseCurrencyFormatter(locale, 4).format(normalized);
   }
 
-  return getPreciseCurrencyFormatter(locale, 6).format(value);
+  return getPreciseCurrencyFormatter(locale, 6).format(normalized);
 }
 
 export function formatUsdRatePerMillion(value: number) {

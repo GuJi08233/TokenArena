@@ -2,7 +2,7 @@
 
 import { Mail } from "lucide-react";
 import Image from "next/image";
-import { useTranslations } from "next-intl";
+import { useLocale, useTranslations } from "next-intl";
 import type { ReactNode } from "react";
 import { useMemo, useState } from "react";
 import { SiDiscord, SiGithub, SiGitlab, SiGoogle } from "react-icons/si";
@@ -118,6 +118,7 @@ export function ConnectedAccountsCard({
   availableProviders = EMPTY_PROVIDERS,
 }: ConnectedAccountsCardProps) {
   const { refresh } = useRouter();
+  const locale = useLocale();
   const t = useTranslations("usage.settings.connectedAccounts");
   const [error, setError] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -175,20 +176,24 @@ export function ConnectedAccountsCard({
 
   const handleConnect = async (provider: LoginProvider) => {
     const actionKey = `connect:${provider.id}`;
+    const callbackURL = `/${locale}/settings/authentication`;
     setBusyKey(actionKey);
     setError(null);
 
     try {
       const payload = await postAuthAction("/link-social", {
         provider: provider.id,
-        callbackURL: "/settings/authentication",
-        errorCallbackURL: "/settings/authentication",
+        callbackURL,
+        errorCallbackURL: callbackURL,
       });
 
       if (typeof payload.url === "string" && payload.url) {
         window.location.assign(payload.url);
         return;
       }
+
+      setError(t("errors.connect"));
+      setBusyKey(null);
     } catch (requestError) {
       setError(getAuthErrorMessage(requestError, t("errors.connect")));
       setBusyKey(null);
@@ -281,7 +286,7 @@ export function ConnectedAccountsCard({
                     variant="secondary"
                     size="sm"
                     onClick={() => handleDisconnect(account)}
-                    disabled={!canDisconnect || busyKey === disconnectKey}
+                    disabled={!canDisconnect || busyKey !== null}
                     title={!canDisconnect ? t("lastProviderHelp") : undefined}
                   >
                     {busyKey === disconnectKey
@@ -311,7 +316,7 @@ export function ConnectedAccountsCard({
                   variant="secondary"
                   size="sm"
                   onClick={() => handleConnect(provider)}
-                  disabled={busyKey === connectKey}
+                  disabled={busyKey !== null}
                 >
                   {busyKey === connectKey ? t("connecting") : t("connect")}
                 </Button>

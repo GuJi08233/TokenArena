@@ -6,6 +6,9 @@ import {
   resetRateLimiters,
   SlidingWindowRateLimiter,
   usageKeyCreateRateLimiter,
+  usagePreferencesPatchRateLimiter,
+  usageSettingsRateLimiter,
+  wechatShareTicketRateLimiter,
 } from "./rate-limit";
 
 describe("SlidingWindowRateLimiter", () => {
@@ -67,10 +70,31 @@ describe("SlidingWindowRateLimiter", () => {
     expect(limiter.check("b", 1_003).allowed).toBe(true);
   });
 
+  it("prunes expired entries before LRU eviction so active blocked windows stay enforced", () => {
+    const limiter = new SlidingWindowRateLimiter({
+      limit: 1,
+      windowMs: 10_000,
+      maxKeys: 2,
+    });
+
+    expect(limiter.check("a", 1_000).allowed).toBe(true);
+    expect(limiter.check("b", 5_000).allowed).toBe(true);
+    // Touching "a" at t=9_000 makes "b" the LRU head even though "a" expires first (at t=11_000).
+    expect(limiter.check("a", 9_000).allowed).toBe(false);
+
+    // At t=12_000, "a" is expired while "b" is still active until t=15_000.
+    // Inserting "c" must prune expired "a" rather than evicting active "b".
+    expect(limiter.check("c", 12_000).allowed).toBe(true);
+    expect(limiter.check("b", 12_001).allowed).toBe(false);
+  });
+
   it("clears built-in route limiters via resetRateLimiters", () => {
     ingestPostRateLimiter.check("u", 1_000);
     ingestDeleteRateLimiter.check("u", 1_000);
     usageKeyCreateRateLimiter.check("u", 1_000);
+    usageSettingsRateLimiter.check("u", 1_000);
+    usagePreferencesPatchRateLimiter.check("u", 1_000);
+    wechatShareTicketRateLimiter.check("u", 1_000);
 
     resetRateLimiters();
 
@@ -83,9 +107,18 @@ describe("SlidingWindowRateLimiter", () => {
     expect(usageKeyCreateRateLimiter.check("u", 1_001).remaining).toBe(
       usageKeyCreateRateLimiter.limit - 1,
     );
+    expect(usageSettingsRateLimiter.check("u", 1_001).remaining).toBe(
+      usageSettingsRateLimiter.limit - 1,
+    );
+    expect(usagePreferencesPatchRateLimiter.check("u", 1_001).remaining).toBe(
+      usagePreferencesPatchRateLimiter.limit - 1,
+    );
+    expect(wechatShareTicketRateLimiter.check("u", 1_001).remaining).toBe(
+      wechatShareTicketRateLimiter.limit - 1,
+    );
   });
 
-  it("formats a 429 response with Retry-After header", async () => {
+  it("formats a 429 response with Retry-After and no-store headers", async () => {
     const response = createRateLimitResponse({
       allowed: false,
       limit: 10,
@@ -96,6 +129,7 @@ describe("SlidingWindowRateLimiter", () => {
 
     expect(response.status).toBe(429);
     expect(response.headers.get("retry-after")).toBe("42");
+    expect(response.headers.get("cache-control")).toBe("no-store");
     await expect(response.json()).resolves.toEqual({
       error: "RATE_LIMITED",
       retryAfterSeconds: 42,

@@ -2,7 +2,7 @@
 
 import { Calendar } from "lucide-react";
 import { useLocale, useTranslations } from "next-intl";
-import { Fragment, useState } from "react";
+import { Fragment, useMemo, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
@@ -66,10 +66,9 @@ function formatMetricValue(
   return formatTokenCount(value, locale);
 }
 
-function getMetricLevel(
-  value: number,
-  metric: HourlyActivityHeatmapMetric,
+function getSortedNonZeroValues(
   data: HourlyActivityHeatmapCell[],
+  metric: HourlyActivityHeatmapMetric,
 ) {
   const nonZeroValues = data.reduce<number[]>((acc, cell) => {
     const currentValue = cell[metric];
@@ -79,7 +78,10 @@ function getMetricLevel(
     return acc;
   }, []);
   nonZeroValues.sort((left, right) => left - right);
+  return nonZeroValues;
+}
 
+function getMetricLevel(value: number, nonZeroValues: readonly number[]) {
   if (value <= 0 || nonZeroValues.length === 0) {
     return null;
   }
@@ -156,9 +158,13 @@ export function HourlyActivityHeatmapCard({
 }: HourlyActivityHeatmapCardProps) {
   const locale = useLocale();
   const t = useTranslations("usage.hourlyHeatmap");
-  // react-doctor-disable-next-line react-doctor/no-derived-useState -- metric toggle button, initial value from prop
   const [metric, setMetric] =
+    // react-doctor-disable-next-line react-doctor/no-derived-useState -- metric toggle button, initial value from prop
     useState<HourlyActivityHeatmapMetric>(defaultMetric);
+  const sortedNonZeroValues = useMemo(
+    () => getSortedNonZeroValues(data, metric),
+    [data, metric],
+  );
   const showEmptyCostState =
     metric === "estimatedCostUsd" &&
     data.every((cell) => cell.estimatedCostUsd <= 0);
@@ -180,6 +186,7 @@ export function HourlyActivityHeatmapCard({
                 key={option.value}
                 type="button"
                 size="xs"
+                aria-pressed={metric === option.value}
                 variant={metric === option.value ? "secondary" : "ghost"}
                 onClick={() => setMetric(option.value)}
               >
@@ -217,7 +224,7 @@ export function HourlyActivityHeatmapCard({
                   );
                 }
 
-                const level = getMetricLevel(cell[metric], metric, data);
+                const level = getMetricLevel(cell[metric], sortedNonZeroValues);
                 const tooltipLabel = buildTooltipLabel({
                   cell,
                   metric,

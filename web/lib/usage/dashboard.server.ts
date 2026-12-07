@@ -1,6 +1,7 @@
 import "server-only";
 
 import type { z } from "zod";
+import { SlidingWindowRateLimiter } from "@/lib/rate-limit";
 import type { dashboardQuerySchema } from "@/lib/usage/contracts";
 import { resolveDashboardRange } from "@/lib/usage/date-range";
 import { getUsagePreference } from "@/lib/usage/preferences";
@@ -21,6 +22,30 @@ import type {
   UsagePricingSummary,
   UsageSessionRow,
 } from "@/lib/usage/types";
+
+export const USAGE_DASHBOARD_RATE_LIMIT = {
+  limit: 60,
+  windowMs: 60_000,
+} as const;
+
+export const USAGE_FILTERS_RATE_LIMIT = {
+  limit: 60,
+  windowMs: 60_000,
+} as const;
+
+export const usageDashboardRateLimiter = new SlidingWindowRateLimiter(
+  USAGE_DASHBOARD_RATE_LIMIT,
+);
+
+export const usageFiltersRateLimiter = new SlidingWindowRateLimiter(
+  USAGE_FILTERS_RATE_LIMIT,
+);
+
+/** Reset dashboard/filter read rate limiters (intended for isolated unit tests). */
+export function resetUsageReadRateLimiters() {
+  usageDashboardRateLimiter.reset();
+  usageFiltersRateLimiter.reset();
+}
 
 export type UsageDashboardQuery = z.infer<typeof dashboardQuerySchema>;
 

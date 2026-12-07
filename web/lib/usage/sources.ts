@@ -22,10 +22,11 @@ export function isOfficialToolSource(source: string): boolean {
  * Official CLI tool sources excluded from leaderboards, public rankings,
  * landing stats, achievements, and public profile / badge aggregates.
  *
- * These sources are still accepted on ingest and shown on the user's personal
- * `/usage` dashboard only.
+ * `muse` is hosted/token-only and `qodercli` tracks quota credits rather than
+ * model tokens. Both are still accepted on ingest and shown on the user's
+ * personal `/usage` dashboard only.
  */
-export const LEADERBOARD_EXCLUDED_TOOL_SOURCES = ["muse"] as const;
+export const LEADERBOARD_EXCLUDED_TOOL_SOURCES = ["muse", "qodercli"] as const;
 
 const leaderboardExcludedToolSourceSet = new Set<string>(
   LEADERBOARD_EXCLUDED_TOOL_SOURCES,

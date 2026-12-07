@@ -17,15 +17,28 @@ import { tokenCountToBigInt } from "@/lib/token-counts";
 import { getTransactionTimeoutMs } from "@/lib/transaction-timeout";
 import { Prisma } from "../../generated/prisma/client";
 import {
+  INGEST_BASE_SESSION_MESSAGE_ALLOWANCE,
+  INGEST_MAX_MESSAGES_PER_SECOND,
   INGEST_MAX_SESSION_ACTIVE_SECONDS,
   INGEST_MAX_SESSION_DURATION_SECONDS,
+  INGEST_MAX_SESSION_MESSAGE_COUNT,
+  INGEST_MAX_SESSION_TOKEN_COUNT,
   type ingestRequestSchema,
 } from "./contracts";
-import {
-  getLeaderboardEligibleSourceFilter,
-  isLeaderboardEligibleSource,
-  isTokenOnlyUsageSource,
-} from "./sources";
+import { isLeaderboardEligibleSource, isTokenOnlyUsageSource } from "./sources";
+
+export const MAX_DEVICES_PER_USER = 50;
+export const USAGE_API_KEY_LAST_USED_THROTTLE_MS = 5 * 60 * 1000;
+
+export class UsageDeviceLimitError extends Error {
+  readonly limit: number;
+
+  constructor(limit = MAX_DEVICES_PER_USER) {
+    super(`A maximum of ${limit} devices is allowed per account.`);
+    this.name = "UsageDeviceLimitError";
+    this.limit = limit;
+  }
+}
 
 type IngestPayload = ReturnType<typeof ingestRequestSchema.parse>;
 type UsageWriteClient = Pick<
@@ -115,6 +128,10 @@ function buildUsageBucketWriteInput(bucket: IngestPayload["buckets"][number]) {
   };
 }
 
+function clampSessionTokenCount(value: number) {
+  return Math.min(Math.max(0, value), INGEST_MAX_SESSION_TOKEN_COUNT);
+}
+
 function normalizeSessionUsage(
   session: IngestPayload["sessions"][number],
   catalog: Awaited<ReturnType<typeof getPricingCatalog>>,
@@ -122,22 +139,98 @@ function normalizeSessionUsage(
   const modelUsages = session.modelUsages?.length
     ? session.modelUsages
     : undefined;
-  const aggregatedFromModels = modelUsages?.reduce(
-    (result, modelUsage) => {
+
+  if (modelUsages) {
+    const mergedByModel = new Map<
+      string,
+      {
+        model: string;
+        inputTokens: number;
+        outputTokens: number;
+        reasoningTokens: number;
+        cachedTokens: number;
+        cacheCreationTokens: number;
+      }
+    >();
+
+    for (const modelUsage of modelUsages) {
+      const model = modelUsage.model.trim() || "unknown";
+      const existing = mergedByModel.get(model);
+      if (existing) {
+        existing.inputTokens = clampSessionTokenCount(
+          existing.inputTokens + modelUsage.inputTokens,
+        );
+        existing.outputTokens = clampSessionTokenCount(
+          existing.outputTokens + modelUsage.outputTokens,
+        );
+        existing.reasoningTokens = clampSessionTokenCount(
+          existing.reasoningTokens + modelUsage.reasoningTokens,
+        );
+        existing.cachedTokens = clampSessionTokenCount(
+          existing.cachedTokens + modelUsage.cachedTokens,
+        );
+        existing.cacheCreationTokens = clampSessionTokenCount(
+          existing.cacheCreationTokens + (modelUsage.cacheCreationTokens ?? 0),
+        );
+      } else {
+        mergedByModel.set(model, {
+          model,
+          inputTokens: clampSessionTokenCount(modelUsage.inputTokens),
+          outputTokens: clampSessionTokenCount(modelUsage.outputTokens),
+          reasoningTokens: clampSessionTokenCount(modelUsage.reasoningTokens),
+          cachedTokens: clampSessionTokenCount(modelUsage.cachedTokens),
+          cacheCreationTokens: clampSessionTokenCount(
+            modelUsage.cacheCreationTokens ?? 0,
+          ),
+        });
+      }
+    }
+
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let reasoningTokens = 0;
+    let cachedTokens = 0;
+    let cacheCreationTokens = 0;
+    let estimatedCostUsd = 0;
+    let hasNonZeroModel = false;
+    let hasUnpricedNonZeroModel = false;
+    let highestTokenModel = "";
+    let highestModelTokens = -1;
+
+    for (const modelUsage of mergedByModel.values()) {
+      inputTokens = clampSessionTokenCount(
+        inputTokens + modelUsage.inputTokens,
+      );
+      outputTokens = clampSessionTokenCount(
+        outputTokens + modelUsage.outputTokens,
+      );
+      reasoningTokens = clampSessionTokenCount(
+        reasoningTokens + modelUsage.reasoningTokens,
+      );
+      cachedTokens = clampSessionTokenCount(
+        cachedTokens + modelUsage.cachedTokens,
+      );
+      cacheCreationTokens = clampSessionTokenCount(
+        cacheCreationTokens + modelUsage.cacheCreationTokens,
+      );
+
       const modelTotalTokens =
         modelUsage.inputTokens +
         modelUsage.outputTokens +
         modelUsage.reasoningTokens +
         modelUsage.cachedTokens +
-        (modelUsage.cacheCreationTokens ?? 0);
+        modelUsage.cacheCreationTokens;
 
-      result.inputTokens += modelUsage.inputTokens;
-      result.outputTokens += modelUsage.outputTokens;
-      result.reasoningTokens += modelUsage.reasoningTokens;
-      result.cachedTokens += modelUsage.cachedTokens;
-      result.cacheCreationTokens += modelUsage.cacheCreationTokens ?? 0;
-      result.totalTokens += modelTotalTokens;
+      if (modelTotalTokens > highestModelTokens) {
+        highestModelTokens = modelTotalTokens;
+        highestTokenModel = modelUsage.model;
+      }
 
+      if (modelTotalTokens <= 0) {
+        continue;
+      }
+
+      hasNonZeroModel = true;
       const match = resolveOfficialPricingMatch(catalog, modelUsage.model);
       const estimate = estimateCostUsd(
         {
@@ -145,29 +238,38 @@ function normalizeSessionUsage(
           outputTokens: modelUsage.outputTokens,
           reasoningTokens: modelUsage.reasoningTokens,
           cachedTokens: modelUsage.cachedTokens,
-          cacheCreationTokens: modelUsage.cacheCreationTokens ?? 0,
+          cacheCreationTokens: modelUsage.cacheCreationTokens,
         },
         match?.cost,
       );
 
       if (estimate) {
-        result.estimatedCostUsd += estimate.totalUsd;
-        result.hasPricedModel = true;
+        estimatedCostUsd += estimate.totalUsd;
+      } else {
+        hasUnpricedNonZeroModel = true;
       }
+    }
 
-      return result;
-    },
-    {
-      inputTokens: 0,
-      outputTokens: 0,
-      reasoningTokens: 0,
-      cachedTokens: 0,
-      cacheCreationTokens: 0,
-      totalTokens: 0,
-      estimatedCostUsd: 0,
-      hasPricedModel: false,
-    },
-  );
+    const totalTokens =
+      inputTokens +
+      outputTokens +
+      reasoningTokens +
+      cachedTokens +
+      cacheCreationTokens;
+    const explicitPrimaryModel = session.primaryModel?.trim();
+
+    return {
+      inputTokens,
+      outputTokens,
+      reasoningTokens,
+      cachedTokens,
+      cacheCreationTokens,
+      totalTokens,
+      primaryModel: explicitPrimaryModel || highestTokenModel,
+      estimatedCostUsd:
+        hasNonZeroModel && !hasUnpricedNonZeroModel ? estimatedCostUsd : null,
+    };
+  }
 
   const hasExplicitComponentUsage =
     session.inputTokens !== undefined ||
@@ -176,31 +278,17 @@ function normalizeSessionUsage(
     session.cachedTokens !== undefined ||
     session.cacheCreationTokens !== undefined;
 
-  if (!aggregatedFromModels && !hasExplicitComponentUsage) {
+  if (!hasExplicitComponentUsage) {
     return null;
   }
 
-  if (aggregatedFromModels) {
-    return {
-      inputTokens: aggregatedFromModels.inputTokens,
-      outputTokens: aggregatedFromModels.outputTokens,
-      reasoningTokens: aggregatedFromModels.reasoningTokens,
-      cachedTokens: aggregatedFromModels.cachedTokens,
-      cacheCreationTokens: aggregatedFromModels.cacheCreationTokens ?? 0,
-      totalTokens: aggregatedFromModels.totalTokens,
-      primaryModel:
-        session.primaryModel ?? session.modelUsages?.[0]?.model ?? "",
-      estimatedCostUsd: aggregatedFromModels.hasPricedModel
-        ? aggregatedFromModels.estimatedCostUsd
-        : null,
-    };
-  }
-
-  const inputTokens = session.inputTokens ?? 0;
-  const outputTokens = session.outputTokens ?? 0;
-  const reasoningTokens = session.reasoningTokens ?? 0;
-  const cachedTokens = session.cachedTokens ?? 0;
-  const cacheCreationTokens = session.cacheCreationTokens ?? 0;
+  const inputTokens = clampSessionTokenCount(session.inputTokens ?? 0);
+  const outputTokens = clampSessionTokenCount(session.outputTokens ?? 0);
+  const reasoningTokens = clampSessionTokenCount(session.reasoningTokens ?? 0);
+  const cachedTokens = clampSessionTokenCount(session.cachedTokens ?? 0);
+  const cacheCreationTokens = clampSessionTokenCount(
+    session.cacheCreationTokens ?? 0,
+  );
   // Never trust client-reported session.totalTokens: derive from components.
   const totalTokens =
     inputTokens +
@@ -208,7 +296,7 @@ function normalizeSessionUsage(
     reasoningTokens +
     cachedTokens +
     cacheCreationTokens;
-  const primaryModel = session.primaryModel ?? "";
+  const primaryModel = session.primaryModel?.trim() ?? "";
   const match =
     primaryModel && totalTokens > 0
       ? resolveOfficialPricingMatch(catalog, primaryModel)
@@ -237,11 +325,12 @@ function normalizeSessionUsage(
 }
 
 /**
- * Hold a session's reported times to what its own timestamps allow.
+ * Hold a session's reported times and message counts to what its own
+ * timestamps allow.
  *
  * The CLI derives `durationSeconds` from the first and last message and caps
  * `activeSeconds` at it. Applying the same rule here keeps a hand-written
- * upload from claiming more time than the session spans.
+ * upload from claiming more time or messages than the session spans.
  */
 function normalizeSessionTiming(session: IngestPayload["sessions"][number]) {
   const spanSeconds = Math.max(
@@ -256,6 +345,12 @@ function normalizeSessionTiming(session: IngestPayload["sessions"][number]) {
     spanSeconds,
     INGEST_MAX_SESSION_DURATION_SECONDS,
   );
+  const maxMessageCount = Math.min(
+    INGEST_MAX_SESSION_MESSAGE_COUNT,
+    INGEST_BASE_SESSION_MESSAGE_ALLOWANCE +
+      durationSeconds * INGEST_MAX_MESSAGES_PER_SECOND,
+  );
+  const messageCount = Math.min(session.messageCount, maxMessageCount);
 
   return {
     durationSeconds,
@@ -264,10 +359,31 @@ function normalizeSessionTiming(session: IngestPayload["sessions"][number]) {
       durationSeconds,
       INGEST_MAX_SESSION_ACTIVE_SECONDS,
     ),
+    messageCount,
+    userMessageCount: Math.min(session.userMessageCount, messageCount),
   };
 }
 
 async function upsertDevice(db: UsageWriteClient, input: UpsertDeviceInput) {
+  const existing = await db.device.findUnique({
+    where: {
+      userId_deviceId: {
+        userId: input.userId,
+        deviceId: input.device.deviceId,
+      },
+    },
+    select: { id: true },
+  });
+
+  if (!existing) {
+    const deviceCount = await db.device.count({
+      where: { userId: input.userId },
+    });
+    if (deviceCount >= MAX_DEVICES_PER_USER) {
+      throw new UsageDeviceLimitError(MAX_DEVICES_PER_USER);
+    }
+  }
+
   return db.device.upsert({
     where: {
       userId_deviceId: {
@@ -301,12 +417,13 @@ async function upsertBuckets(
   db: UsageWriteClient,
   input: IngestUsagePayloadInput,
 ) {
-  const buckets = dedupeByConflictKey(
-    input.payload.buckets,
-    (bucket) =>
-      `${bucket.source}\u0000${bucket.model}\u0000${bucket.projectKey}\u0000${new Date(
-        bucket.bucketStart,
-      ).toISOString()}`,
+  const buckets = dedupeByConflictKey(input.payload.buckets, (bucket) =>
+    JSON.stringify([
+      bucket.source,
+      bucket.model,
+      bucket.projectKey,
+      new Date(bucket.bucketStart).toISOString(),
+    ]),
   );
 
   if (buckets.length === 0) {
@@ -419,8 +536,8 @@ async function upsertSessionGroup(
       ${toUtcTimestampLiteral(session.lastMessageAt)}::timestamp(3),
       ${timing.durationSeconds}::integer,
       ${timing.activeSeconds}::integer,
-      ${session.messageCount}::integer,
-      ${session.userMessageCount}::integer,
+      ${timing.messageCount}::integer,
+      ${timing.userMessageCount}::integer,
       ${write.inputTokens}::bigint,
       ${write.outputTokens}::bigint,
       ${write.reasoningTokens}::bigint,
@@ -502,7 +619,7 @@ async function upsertSessions(
   >();
 
   for (const session of inputSessions) {
-    const key = `${session.source}\u0000${session.sessionHash}`;
+    const key = JSON.stringify([session.source, session.sessionHash]);
     const normalizedUsage = normalizeSessionUsage(session, catalog);
     const usage =
       normalizedUsage == null
@@ -548,6 +665,10 @@ async function lockUserUsage(db: UsageWriteClient, userId: string) {
 /**
  * Delete one device's usage and refresh the leaderboard days it touched.
  *
+ * Collects dates across ALL sources owned by the device before deleting so
+ * historical stale `leaderboard_user_day` rows (e.g. from newly excluded
+ * sources) self-heal on device deletion.
+ *
  * Achievements are not resynchronized here. The caller schedules that after
  * responding, so an award pass that times out cannot report a committed delete
  * as failed.
@@ -555,16 +676,14 @@ async function lockUserUsage(db: UsageWriteClient, userId: string) {
 export async function deleteUsageDeviceSnapshot(
   input: DeleteUsageDeviceSnapshotInput,
 ) {
-  return prisma.$transaction(
+  const result = await prisma.$transaction(
     async (tx) => {
       await lockUserUsage(tx, input.userId);
-      const eligibleSources = getLeaderboardEligibleSourceFilter();
       const [existingBuckets, existingSessions] = await Promise.all([
         tx.usageBucket.findMany({
           where: {
             userId: input.userId,
             deviceId: input.deviceId,
-            source: eligibleSources,
           },
           select: {
             bucketStart: true,
@@ -574,7 +693,6 @@ export async function deleteUsageDeviceSnapshot(
           where: {
             userId: input.userId,
             deviceId: input.deviceId,
-            source: eligibleSources,
           },
           select: {
             firstMessageAt: true,
@@ -609,16 +727,24 @@ export async function deleteUsageDeviceSnapshot(
           userId: input.userId,
           dates: affectedDates,
         });
-        await invalidateLeaderboardSnapshots(tx, { dates: affectedDates });
       }
 
       return {
         deletedBuckets: deletedBuckets.count,
         deletedSessions: deletedSessions.count,
+        affectedDates,
       };
     },
     { timeout: getTransactionTimeoutMs() },
   );
+
+  if (result.affectedDates.length > 0) {
+    await invalidateLeaderboardSnapshots(prisma, {
+      dates: result.affectedDates,
+    });
+  }
+
+  return result;
 }
 
 /**
@@ -631,12 +757,12 @@ export async function deleteUsageDeviceSnapshot(
  */
 export async function ingestUsagePayload(input: IngestUsagePayloadInput) {
   const seenAt = new Date();
-  const catalog = await getPricingCatalog();
   const sessions = input.payload.sessions.filter(
     (session) => !isTokenOnlyUsageSource(session.source),
   );
+  const catalog = sessions.length > 0 ? await getPricingCatalog() : null;
 
-  return prisma.$transaction(
+  const result = await prisma.$transaction(
     async (tx) => {
       await lockUserUsage(tx, input.userId);
       await upsertDevice(tx, {
@@ -647,8 +773,14 @@ export async function ingestUsagePayload(input: IngestUsagePayloadInput) {
       });
 
       if (input.apiKeyId) {
-        await tx.usageApiKey.update({
-          where: { id: input.apiKeyId },
+        const staleBefore = new Date(
+          seenAt.getTime() - USAGE_API_KEY_LAST_USED_THROTTLE_MS,
+        );
+        await tx.usageApiKey.updateMany({
+          where: {
+            id: input.apiKeyId,
+            OR: [{ lastUsedAt: null }, { lastUsedAt: { lt: staleBefore } }],
+          },
           data: { lastUsedAt: seenAt },
         });
       }
@@ -685,16 +817,24 @@ export async function ingestUsagePayload(input: IngestUsagePayloadInput) {
           userId: input.userId,
           dates: affectedDates,
         });
-        await invalidateLeaderboardSnapshots(tx, { dates: affectedDates });
       }
 
       return {
-        ok: true,
+        ok: true as const,
         bucketCount: input.payload.buckets.length,
         sessionCount: sessions.length,
         deviceId: input.payload.device.deviceId,
+        affectedDates,
       };
     },
     { timeout: getTransactionTimeoutMs() },
   );
+
+  if (result.affectedDates.length > 0) {
+    await invalidateLeaderboardSnapshots(prisma, {
+      dates: result.affectedDates,
+    });
+  }
+
+  return result;
 }

@@ -19,13 +19,13 @@ export async function generateMetadata({
   if (isZh(locale)) {
     return {
       title: "用户协议 | Token Arena",
-      description: "Token Arena 用户协议（详细版）。",
+      description: "Token Arena 用户协议。",
     };
   }
 
   return {
     title: "Terms of Service | Token Arena",
-    description: "Token Arena Terms of Service (Detailed Draft).",
+    description: "Token Arena Terms of Service.",
   };
 }
 
@@ -114,7 +114,7 @@ export default async function TermsPage({ params }: PageProps) {
       <section className="space-y-2">
         <h2 className="text-xl font-medium">7. 费用与计费（如适用）</h2>
         <p>
-          目前本协议草案不涵盖付费订阅条款。若未来引入付费功能，我们将以公告或页面说明形式在生效前披露价格、计费规则与退款政策。
+          本协议目前不涵盖付费订阅条款。若未来引入付费功能，我们将以公告或页面说明形式在生效前披露价格、计费规则与退款政策。
         </p>
       </section>
 
@@ -124,7 +124,7 @@ export default async function TermsPage({ params }: PageProps) {
           本服务相关的软件（包括开源代码）以开源方式提供，采用 MIT 开源协议。
           除开源代码的许可范围外，本服务的界面、标识、以及相关文档等内容仍受知识产权保护。
           未经我们或权利人书面许可，你不得复制、传播、改编或以商业方式使用。
-          开源代码的 MIT 许可全文可在仓库中的 `LICENSE` 文件中查阅。
+          开源代码的 MIT 许可全文可在仓库中的 <code>LICENSE</code> 文件中查阅。
         </p>
       </section>
 
@@ -295,9 +295,9 @@ export default async function TermsPage({ params }: PageProps) {
       <section className="space-y-2">
         <h2 className="text-xl font-medium">7. Fees (If Applicable)</h2>
         <p>
-          This draft does not include paid subscription terms. If paid features
-          are introduced, we will disclose pricing, billing rules, and refund
-          policies before they take effect.
+          These Terms do not currently include paid subscription terms. If paid
+          features are introduced, we will disclose pricing, billing rules, and
+          refund policies before they take effect.
         </p>
       </section>
 
@@ -310,8 +310,8 @@ export default async function TermsPage({ params }: PageProps) {
           documentation, and related materials remain protected by intellectual
           property laws. No unauthorized copying, distribution, adaptation, or
           commercial exploitation is permitted. The full text of the MIT License
-          for the open-source code can be found in the repository’s `LICENSE`
-          file.
+          for the open-source code can be found in the repository’s{" "}
+          <code>LICENSE</code> file.
         </p>
       </section>
 

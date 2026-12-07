@@ -60,7 +60,17 @@ function LanguageSwitcherInner({
       void persistServerPreference({ locale: nextLocale }).catch(console.error);
     }
 
-    const query = Object.fromEntries(searchParams.entries());
+    const query: Record<string, string | string[]> = {};
+    for (const [key, value] of searchParams.entries()) {
+      const existing = query[key];
+      if (existing === undefined) {
+        query[key] = value;
+      } else if (Array.isArray(existing)) {
+        existing.push(value);
+      } else {
+        query[key] = [existing, value];
+      }
+    }
     const href = Object.keys(query).length > 0 ? { pathname, query } : pathname;
 
     replace(href, { locale: nextLocale });
@@ -88,7 +98,7 @@ function LanguageSwitcherInner({
         </PopoverTrigger>
         <PopoverContent
           align="end"
-          side="top"
+          side={footerIcon ? "top" : "bottom"}
           sideOffset={8}
           className="w-auto min-w-[10rem] p-1"
         >

@@ -34,11 +34,19 @@ vi.mock("@/lib/leaderboard/aggregates", () => ({
 }));
 
 import {
+  INGEST_BASE_SESSION_MESSAGE_ALLOWANCE,
   INGEST_MAX_SESSION_ACTIVE_SECONDS,
   INGEST_MAX_SESSION_DURATION_SECONDS,
+  INGEST_MAX_SESSION_TOKEN_COUNT,
   ingestRequestSchema,
 } from "./contracts";
-import { deleteUsageDeviceSnapshot, ingestUsagePayload } from "./ingest";
+import {
+  deleteUsageDeviceSnapshot,
+  ingestUsagePayload,
+  MAX_DEVICES_PER_USER,
+  USAGE_API_KEY_LAST_USED_THROTTLE_MS,
+  UsageDeviceLimitError,
+} from "./ingest";
 import { getLeaderboardEligibleSourceFilter } from "./sources";
 
 function buildPayload(syncAchievements?: boolean) {
@@ -57,8 +65,12 @@ function buildPayload(syncAchievements?: boolean) {
 function buildTransactionClient() {
   return {
     $executeRaw: vi.fn().mockResolvedValue(1),
-    device: { upsert: vi.fn().mockResolvedValue({}) },
-    usageApiKey: { update: vi.fn().mockResolvedValue({}) },
+    device: {
+      findUnique: vi.fn().mockResolvedValue(null),
+      count: vi.fn().mockResolvedValue(0),
+      upsert: vi.fn().mockResolvedValue({}),
+    },
+    usageApiKey: { updateMany: vi.fn().mockResolvedValue({ count: 1 }) },
     usageBucket: { upsert: vi.fn().mockResolvedValue({}) },
     usageSession: { upsert: vi.fn().mockResolvedValue({}) },
   };
@@ -108,7 +120,7 @@ describe("ingestUsagePayload", () => {
     );
   });
 
-  it("locks the user's usage before deleting a device snapshot", async () => {
+  it("locks the user's usage and collects all deleted dates to self-heal stale leaderboard rows", async () => {
     const tx = {
       usageBucket: {
         findMany: vi.fn().mockResolvedValue([]),
@@ -131,11 +143,12 @@ describe("ingestUsagePayload", () => {
     );
     const eligibleFilter = getLeaderboardEligibleSourceFilter();
     expect(eligibleFilter.in).not.toContain("muse");
+    expect(eligibleFilter.in).not.toContain("qodercli");
+    // Collects dates across ALL sources so historical stale leaderboard_user_day rows self-heal.
     expect(tx.usageBucket.findMany).toHaveBeenCalledWith({
       where: {
         userId: "user-1",
         deviceId: "dev-1",
-        source: eligibleFilter,
       },
       select: { bucketStart: true },
     });
@@ -143,11 +156,9 @@ describe("ingestUsagePayload", () => {
       where: {
         userId: "user-1",
         deviceId: "dev-1",
-        source: eligibleFilter,
       },
       select: { firstMessageAt: true },
     });
-    // Deletion itself removes all sources (both eligible, muse, and custom) for the device.
     expect(tx.usageBucket.deleteMany).toHaveBeenCalledWith({
       where: { userId: "user-1", deviceId: "dev-1" },
     });
@@ -156,10 +167,13 @@ describe("ingestUsagePayload", () => {
     });
   });
 
-  it("deletes muse-only device snapshots without recomputing leaderboards or aging snapshots", async () => {
+  it("self-heals leaderboard days and ages snapshots post-commit when deleting a muse-only device snapshot", async () => {
+    const museDate = new Date("2026-12-03T02:00:00.000Z");
+    const affectedDate = new Date("2026-12-02T16:00:00.000Z");
+    mocks.collectAffectedLeaderboardDates.mockReturnValue([affectedDate]);
     const tx = {
       usageBucket: {
-        findMany: vi.fn().mockResolvedValue([]),
+        findMany: vi.fn().mockResolvedValue([{ bucketStart: museDate }]),
         deleteMany: vi.fn().mockResolvedValue({ count: 3 }),
       },
       usageSession: {
@@ -167,26 +181,39 @@ describe("ingestUsagePayload", () => {
         deleteMany: vi.fn().mockResolvedValue({ count: 0 }),
       },
     };
-    mocks.prisma.$transaction.mockImplementation(async (callback) =>
-      callback(tx),
-    );
+    let inTransaction = false;
+    let invalidateSawActiveTransaction = false;
+    mocks.invalidateLeaderboardSnapshots.mockImplementation(async () => {
+      invalidateSawActiveTransaction = inTransaction;
+    });
+    mocks.prisma.$transaction.mockImplementation(async (callback) => {
+      inTransaction = true;
+      try {
+        return await callback(tx);
+      } finally {
+        inTransaction = false;
+      }
+    });
 
     const result = await deleteUsageDeviceSnapshot({
       userId: "user-1",
       deviceId: "muse-device",
     });
 
-    expect(result).toEqual({ deletedBuckets: 3, deletedSessions: 0 });
-    expect(tx.usageBucket.findMany).toHaveBeenCalledWith({
-      where: {
-        userId: "user-1",
-        deviceId: "muse-device",
-        source: getLeaderboardEligibleSourceFilter(),
-      },
-      select: { bucketStart: true },
+    expect(result).toEqual({
+      deletedBuckets: 3,
+      deletedSessions: 0,
+      affectedDates: [affectedDate],
     });
-    expect(mocks.recomputeLeaderboardUserDays).not.toHaveBeenCalled();
-    expect(mocks.invalidateLeaderboardSnapshots).not.toHaveBeenCalled();
+    expect(mocks.recomputeLeaderboardUserDays).toHaveBeenCalledWith(tx, {
+      userId: "user-1",
+      dates: [affectedDate],
+    });
+    expect(mocks.invalidateLeaderboardSnapshots).toHaveBeenCalledWith(
+      mocks.prisma,
+      { dates: [affectedDate] },
+    );
+    expect(invalidateSawActiveTransaction).toBe(false);
   });
 
   it("persists cache writes in buckets and derives session totals from model usage", async () => {
@@ -450,18 +477,29 @@ describe("ingestUsagePayload", () => {
       bucketCount: 0,
       sessionCount: 0,
       deviceId: "device-1234",
+      affectedDates: [],
     });
     expect(mocks.prisma.$transaction).toHaveBeenCalledOnce();
+    expect(mocks.getPricingCatalog).not.toHaveBeenCalled();
   });
 
-  it("writes bounded batches and refreshes affected leaderboard days", async () => {
+  it("writes bounded batches, throttles lastUsedAt via updateMany, and ages snapshots post-commit", async () => {
+    const affectedDate = new Date("2026-04-01T00:00:00.000Z");
     const tx = buildTransactionClient();
-    mocks.prisma.$transaction.mockImplementation(async (callback) =>
-      callback(tx),
-    );
-    mocks.collectAffectedLeaderboardDates.mockReturnValue([
-      new Date("2026-04-01T00:00:00.000Z"),
-    ]);
+    let inTransaction = false;
+    let invalidateSawActiveTransaction = false;
+    mocks.invalidateLeaderboardSnapshots.mockImplementation(async () => {
+      invalidateSawActiveTransaction = inTransaction;
+    });
+    mocks.prisma.$transaction.mockImplementation(async (callback) => {
+      inTransaction = true;
+      try {
+        return await callback(tx);
+      } finally {
+        inTransaction = false;
+      }
+    });
+    mocks.collectAffectedLeaderboardDates.mockReturnValue([affectedDate]);
     const bucket = {
       source: "codex",
       model: "gpt-5.4",
@@ -517,17 +555,33 @@ describe("ingestUsagePayload", () => {
       payload,
     });
 
-    expect(tx.usageApiKey.update).toHaveBeenCalledOnce();
+    expect(tx.usageApiKey.updateMany).toHaveBeenCalledWith({
+      where: {
+        id: "key-1",
+        OR: [{ lastUsedAt: null }, { lastUsedAt: { lt: expect.any(Date) } }],
+      },
+      data: { lastUsedAt: expect.any(Date) },
+    });
+    const updateCall = tx.usageApiKey.updateMany.mock.calls[0]?.[0];
+    expect(
+      updateCall.data.lastUsedAt.getTime() -
+        updateCall.where.OR[1].lastUsedAt.lt.getTime(),
+    ).toBe(USAGE_API_KEY_LAST_USED_THROTTLE_MS);
     // The 25 buckets share one conflict key and collapse into a single row, and
     // both tables are written with one statement each rather than per row.
     expect(tx.$executeRaw).toHaveBeenCalledTimes(2);
     expect(mocks.recomputeLeaderboardUserDays).toHaveBeenCalledOnce();
-    expect(mocks.invalidateLeaderboardSnapshots).toHaveBeenCalledOnce();
+    expect(mocks.invalidateLeaderboardSnapshots).toHaveBeenCalledWith(
+      mocks.prisma,
+      { dates: [affectedDate] },
+    );
+    expect(invalidateSawActiveTransaction).toBe(false);
     expect(result).toEqual({
       ok: true,
       bucketCount: 25,
       sessionCount: 1,
       deviceId: "device-1234",
+      affectedDates: [affectedDate],
     });
   });
 
@@ -656,6 +710,7 @@ describe("ingestUsagePayload", () => {
       bucketCount: 1,
       sessionCount: 1,
       deviceId: "device-1234",
+      affectedDates: [],
     });
 
     // Non-official sources do not trigger leaderboard recomputation or snapshot aging.
@@ -753,10 +808,11 @@ describe("ingestUsagePayload", () => {
       bucketCount: 1,
       sessionCount: 1,
       deviceId: "device-1234",
+      affectedDates: [],
     });
   });
 
-  it("persists muse-only buckets for personal usage without updating leaderboards", async () => {
+  it("persists muse-only buckets without fetching pricing catalog or updating leaderboards", async () => {
     const tx = buildTransactionClient();
     mocks.prisma.$transaction.mockImplementation(async (callback) =>
       callback(tx),
@@ -802,6 +858,8 @@ describe("ingestUsagePayload", () => {
       payload,
     });
 
+    // All sessions were token-only muse sessions, so pricing catalog fetch is skipped.
+    expect(mocks.getPricingCatalog).not.toHaveBeenCalled();
     // Bucket is persisted for personal /usage; muse session is dropped.
     expect(tx.$executeRaw).toHaveBeenCalledTimes(1);
     const values = boundValues(tx.$executeRaw);
@@ -813,6 +871,7 @@ describe("ingestUsagePayload", () => {
       bucketCount: 1,
       sessionCount: 0,
       deviceId: "device-1234",
+      affectedDates: [],
     });
 
     // Muse-only uploads never touch LeaderboardUserDay or age LeaderboardSnapshots.
@@ -820,6 +879,238 @@ describe("ingestUsagePayload", () => {
       userId: "user-1",
       deviceId: "device-1234",
       sessions: [],
+    });
+    expect(mocks.collectAffectedLeaderboardDates).toHaveBeenCalledWith({
+      bucketStarts: [],
+      sessionStarts: [],
+      existingSessionStarts: [],
+    });
+    expect(mocks.recomputeLeaderboardUserDays).not.toHaveBeenCalled();
+    expect(mocks.invalidateLeaderboardSnapshots).not.toHaveBeenCalled();
+  });
+
+  it("merges duplicate modelUsages, enforces session token cap, picks highest-token primaryModel, and leaves partially priced sessions null", async () => {
+    const tx = buildTransactionClient();
+    mocks.prisma.$transaction.mockImplementation(async (callback) =>
+      callback(tx),
+    );
+    mocks.getPricingCatalog.mockResolvedValue(
+      new Map([
+        [
+          "openai",
+          {
+            id: "openai",
+            name: "OpenAI",
+            modelsByLower: new Map([
+              [
+                "gpt-5.4",
+                {
+                  id: "gpt-5.4",
+                  name: "GPT-5.4",
+                  cost: { input: 2, output: 10 },
+                },
+              ],
+            ]),
+          },
+        ],
+      ]),
+    );
+
+    // Unvalidated direct call exercising defense-in-depth cap + partial pricing + highest-token primaryModel.
+    await ingestUsagePayload({
+      userId: "user-1",
+      payload: {
+        ...buildPayload(false),
+        sessions: [
+          {
+            source: "codex",
+            projectKey: "proj",
+            projectLabel: "Project",
+            sessionHash: "partial-priced",
+            firstMessageAt: "2026-12-03T02:00:00.000Z",
+            lastMessageAt: "2026-12-03T02:05:00.000Z",
+            durationSeconds: 300,
+            activeSeconds: 60,
+            messageCount: 10,
+            userMessageCount: 5,
+            modelUsages: [
+              {
+                model: "gpt-5.4",
+                inputTokens: 100,
+                outputTokens: 50,
+                reasoningTokens: 0,
+                cachedTokens: 0,
+                cacheCreationTokens: 0,
+                totalTokens: 150,
+              },
+              {
+                model: "unpriced-heavy-model",
+                inputTokens: 500,
+                outputTokens: 500,
+                reasoningTokens: 0,
+                cachedTokens: 0,
+                cacheCreationTokens: 0,
+                totalTokens: 1000,
+              },
+            ],
+          },
+          {
+            source: "codex",
+            projectKey: "proj",
+            projectLabel: "Project",
+            sessionHash: "merged-and-capped",
+            firstMessageAt: "2026-12-03T03:00:00.000Z",
+            lastMessageAt: "2026-12-03T03:05:00.000Z",
+            durationSeconds: 300,
+            activeSeconds: 60,
+            messageCount: 10,
+            userMessageCount: 5,
+            modelUsages: [
+              {
+                model: "gpt-5.4",
+                inputTokens: INGEST_MAX_SESSION_TOKEN_COUNT,
+                outputTokens: 0,
+                reasoningTokens: 0,
+                cachedTokens: 0,
+                cacheCreationTokens: 0,
+                totalTokens: INGEST_MAX_SESSION_TOKEN_COUNT,
+              },
+              {
+                model: "gpt-5.4",
+                inputTokens: 500_000,
+                outputTokens: 0,
+                reasoningTokens: 0,
+                cachedTokens: 0,
+                cacheCreationTokens: 0,
+                totalTokens: 500_000,
+              },
+              {
+                model: "zero-token-unpriced",
+                inputTokens: 0,
+                outputTokens: 0,
+                reasoningTokens: 0,
+                cachedTokens: 0,
+                cacheCreationTokens: 0,
+                totalTokens: 0,
+              },
+            ],
+          },
+        ],
+      },
+    });
+
+    const values = boundValues(tx.$executeRaw);
+
+    // Partial-priced session picks highest-token model and leaves cost null.
+    const partialModelIdx = values.indexOf("unpriced-heavy-model");
+    expect(partialModelIdx).toBeGreaterThan(-1);
+    expect(values[partialModelIdx + 1]).toBeNull();
+
+    // Duplicate gpt-5.4 entries are merged and capped at INGEST_MAX_SESSION_TOKEN_COUNT,
+    // and the 0-token unpriced model does not prevent pricing.
+    const cappedModelIdx = values.indexOf("gpt-5.4");
+    expect(cappedModelIdx).toBeGreaterThan(-1);
+    expect(values[cappedModelIdx - 1]).toBe(
+      BigInt(INGEST_MAX_SESSION_TOKEN_COUNT),
+    );
+    expect(values[cappedModelIdx + 1]).toBeCloseTo(
+      (INGEST_MAX_SESSION_TOKEN_COUNT / 1_000_000) * 2,
+      6,
+    );
+  });
+
+  it("clamps extreme messageCount relative to session duration", async () => {
+    const tx = buildTransactionClient();
+    mocks.prisma.$transaction.mockImplementation(async (callback) =>
+      callback(tx),
+    );
+    const payload = ingestRequestSchema.parse({
+      ...buildPayload(false),
+      sessions: [
+        {
+          source: "codex",
+          projectKey: "proj",
+          projectLabel: "Project",
+          sessionHash: "spam-messages",
+          firstMessageAt: "2026-12-03T02:00:00.000Z",
+          lastMessageAt: "2026-12-03T02:00:00.000Z",
+          durationSeconds: 0,
+          activeSeconds: 0,
+          messageCount: 2_147_483_647,
+          userMessageCount: 2_147_483_647,
+        },
+      ],
+    });
+
+    await ingestUsagePayload({ userId: "user-1", payload });
+    const values = boundValues(tx.$executeRaw);
+
+    expect(values).not.toContain(2_147_483_647);
+    expect(
+      values.filter((v) => v === INGEST_BASE_SESSION_MESSAGE_ALLOWANCE),
+    ).toHaveLength(2);
+  });
+
+  it("enforces MAX_DEVICES_PER_USER on new devices while allowing updates to existing devices", async () => {
+    const txFull = buildTransactionClient();
+    txFull.device.findUnique.mockResolvedValue(null);
+    txFull.device.count.mockResolvedValue(MAX_DEVICES_PER_USER);
+    mocks.prisma.$transaction.mockImplementation(async (callback) =>
+      callback(txFull),
+    );
+
+    await expect(
+      ingestUsagePayload({ userId: "user-1", payload: buildPayload(false) }),
+    ).rejects.toThrow(UsageDeviceLimitError);
+    expect(txFull.device.upsert).not.toHaveBeenCalled();
+
+    const txExisting = buildTransactionClient();
+    txExisting.device.findUnique.mockResolvedValue({ id: "existing-id" });
+    txExisting.device.count.mockResolvedValue(MAX_DEVICES_PER_USER);
+    mocks.prisma.$transaction.mockImplementation(async (callback) =>
+      callback(txExisting),
+    );
+
+    await expect(
+      ingestUsagePayload({ userId: "user-1", payload: buildPayload(false) }),
+    ).resolves.toMatchObject({ ok: true });
+    expect(txExisting.device.count).not.toHaveBeenCalled();
+    expect(txExisting.device.upsert).toHaveBeenCalledOnce();
+  });
+
+  it("persists qodercli buckets for personal usage without updating leaderboards", async () => {
+    const tx = buildTransactionClient();
+    mocks.prisma.$transaction.mockImplementation(async (callback) =>
+      callback(tx),
+    );
+    const payload = ingestRequestSchema.parse({
+      ...buildPayload(false),
+      buckets: [
+        {
+          source: "qodercli",
+          model: "credits",
+          projectKey: "proj",
+          projectLabel: "Project",
+          bucketStart: "2026-12-03T02:00:00.000Z",
+          inputTokens: 120,
+          outputTokens: 0,
+          reasoningTokens: 0,
+          cachedTokens: 0,
+          cacheCreationTokens: 0,
+          totalTokens: 120,
+        },
+      ],
+      sessions: [],
+    });
+
+    const result = await ingestUsagePayload({ userId: "user-1", payload });
+
+    expect(result).toEqual({
+      ok: true,
+      bucketCount: 1,
+      sessionCount: 0,
+      deviceId: "device-1234",
+      affectedDates: [],
     });
     expect(mocks.collectAffectedLeaderboardDates).toHaveBeenCalledWith({
       bucketStarts: [],

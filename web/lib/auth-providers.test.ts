@@ -1,10 +1,12 @@
 import type { OAuth2Tokens } from "better-auth/oauth2";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { resolveAuthMode } from "./auth-config";
 import {
   getEnabledLoginProviders,
   getEnabledOAuth2ProviderConfigs,
   isSocialProviderEnabled,
   mapLinuxdoProfile,
+  sanitizeOAuthImageUrl,
 } from "./auth-providers";
 
 const tokens = { accessToken: "access-token" } as OAuth2Tokens;
@@ -24,20 +26,31 @@ function env(values: Record<string, string>): NodeJS.ProcessEnv {
   return { NODE_ENV: "test", ...values };
 }
 
-function getUserInfo(values: Record<string, string>) {
+function getUserInfo(values: Record<string, string>, customTokens = tokens) {
   const [config] = getEnabledOAuth2ProviderConfigs(env(values));
-  return config?.getUserInfo?.(tokens);
+  return config?.getUserInfo?.(customTokens);
 }
 
 afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe("resolveAuthMode", () => {
+  it("defaults to self-hosted and validates explicit modes", () => {
+    expect(resolveAuthMode(undefined)).toBe("self-hosted");
+    expect(resolveAuthMode("   ")).toBe("self-hosted");
+    expect(resolveAuthMode("self-hosted")).toBe("self-hosted");
+    expect(resolveAuthMode("production")).toBe("production");
+    expect(() => resolveAuthMode("prod")).toThrow(/Invalid AUTH_MODE/);
+  });
+});
+
 describe("getEnabledLoginProviders", () => {
-  it("lists only providers whose configuration is complete", () => {
+  it("lists only providers whose configuration is complete in production mode", () => {
     expect(
       getEnabledLoginProviders(
         env({
+          AUTH_MODE: "production",
           GITHUB_CLIENT_ID: "github-id",
           GITHUB_CLIENT_SECRET: "github-secret",
           GOOGLE_CLIENT_ID: "google-id",
@@ -50,6 +63,28 @@ describe("getEnabledLoginProviders", () => {
       { id: "github", kind: "social", label: "GitHub" },
       { id: "watcha", kind: "oauth2", label: "Watcha" },
     ]);
+  });
+
+  it("returns no OAuth login providers in self-hosted mode even if credentials exist", () => {
+    expect(
+      getEnabledLoginProviders(
+        env({
+          AUTH_MODE: "self-hosted",
+          GITHUB_CLIENT_ID: "github-id",
+          GITHUB_CLIENT_SECRET: "github-secret",
+          ...watchaEnv,
+        }),
+      ),
+    ).toEqual([]);
+
+    expect(
+      getEnabledLoginProviders(
+        env({
+          GITHUB_CLIENT_ID: "github-id",
+          GITHUB_CLIENT_SECRET: "github-secret",
+        }),
+      ),
+    ).toEqual([]);
   });
 });
 
@@ -128,7 +163,10 @@ describe("GitLab user info", () => {
     });
     expect(fetchMock).toHaveBeenCalledWith(
       "https://gitlab.example.com/api/v4/user",
-      { headers: { Authorization: "Bearer access-token" } },
+      {
+        headers: { Authorization: "Bearer access-token" },
+        signal: expect.any(AbortSignal),
+      },
     );
   });
 
@@ -154,17 +192,23 @@ describe("GitLab user info", () => {
     });
   });
 
-  it("falls back to a placeholder email when the profile has none", async () => {
+  it("falls back to an immutable id-based placeholder email when the profile has none", async () => {
     vi.stubGlobal(
       "fetch",
-      vi.fn().mockResolvedValue(Response.json({ id: 42, username: "alice" })),
+      vi.fn().mockResolvedValue(
+        Response.json({
+          id: 42,
+          username: "alice",
+          avatar_url: "javascript:alert(1)",
+        }),
+      ),
     );
 
     await expect(getUserInfo(gitlabEnv)).resolves.toEqual({
       id: "42",
       name: "alice",
       image: undefined,
-      email: "alice@gitlab.local",
+      email: "42@gitlab.local",
       emailVerified: false,
     });
   });
@@ -180,7 +224,7 @@ describe("GitLab user info", () => {
 });
 
 describe("Watcha user info", () => {
-  it("maps the Watcha profile", async () => {
+  it("maps the Watcha profile and URL-encodes the access token", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       Response.json({
         statusCode: 200,
@@ -193,7 +237,11 @@ describe("Watcha user info", () => {
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    await expect(getUserInfo(watchaEnv)).resolves.toEqual({
+    await expect(
+      getUserInfo(watchaEnv, {
+        accessToken: "tok+en&extra=1",
+      } as OAuth2Tokens),
+    ).resolves.toEqual({
       id: "7",
       name: "Bob",
       image: "https://watcha.cn/bob.png",
@@ -201,17 +249,45 @@ describe("Watcha user info", () => {
       emailVerified: false,
     });
     expect(fetchMock).toHaveBeenCalledWith(
-      "https://watcha.cn/oauth/api/userinfo?access_token=access-token",
+      "https://watcha.cn/oauth/api/userinfo?access_token=tok%2Ben%26extra%3D1",
+      { signal: expect.any(AbortSignal) },
     );
   });
 
-  it("returns null when Watcha reports an error", async () => {
+  it("returns null on HTTP error or Watcha API error", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValue(new Response("upstream error", { status: 502 })),
+    );
+    await expect(getUserInfo(watchaEnv)).resolves.toBeNull();
+
     vi.stubGlobal(
       "fetch",
       vi.fn().mockResolvedValue(Response.json({ statusCode: 401 })),
     );
-
     await expect(getUserInfo(watchaEnv)).resolves.toBeNull();
+  });
+
+  it("strips non-http(s) avatar URLs", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        Response.json({
+          statusCode: 200,
+          data: {
+            user_id: 7,
+            nickname: "Bob",
+            avatar_url: "data:text/html,<script>alert(1)</script>",
+          },
+        }),
+      ),
+    );
+
+    await expect(getUserInfo(watchaEnv)).resolves.toMatchObject({
+      image: undefined,
+    });
   });
 });
 
@@ -235,6 +311,37 @@ describe("Linux.do profile mapping", () => {
       name: "neo",
       username: "neo",
     });
+  });
+
+  it("validates image URLs to http/https", () => {
+    expect(
+      mapLinuxdoProfile({
+        username: "neo",
+        name: "Neo",
+        avatar_url: "https://linux.do/avatar.png",
+      }),
+    ).toEqual({
+      name: "Neo",
+      username: "neo",
+      image: "https://linux.do/avatar.png",
+    });
+
+    expect(
+      mapLinuxdoProfile({
+        username: "neo",
+        name: "Neo",
+        image: "javascript:alert(1)",
+      }),
+    ).toEqual({
+      name: "Neo",
+      username: "neo",
+      image: undefined,
+    });
+
+    expect(sanitizeOAuthImageUrl("http://example.com/a.png")).toBe(
+      "http://example.com/a.png",
+    );
+    expect(sanitizeOAuthImageUrl("ftp://example.com/a.png")).toBeUndefined();
   });
 
   it("is wired into the Linux.do provider config", () => {

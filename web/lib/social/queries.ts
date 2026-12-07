@@ -237,19 +237,26 @@ function mapUserToListProfile(
   relationFlags: RelationFlags,
   viewerUserId?: string | null,
 ): SocialListProfile {
+  const publicProfileEnabled =
+    user.usagePreference?.publicProfileEnabled ?? false;
+  const isSelf = viewerUserId === user.id;
+
   return {
     id: user.id,
     name: user.name,
     username: user.username,
     image: user.image,
-    bio: user.usagePreference?.bio ?? null,
-    publicProfileEnabled: user.usagePreference?.publicProfileEnabled ?? false,
+    bio:
+      publicProfileEnabled || isSelf
+        ? (user.usagePreference?.bio ?? null)
+        : null,
+    publicProfileEnabled,
     followerCount: user._count.followers,
     followingCount: user._count.following,
     isFollowing: relationFlags.isFollowing,
     followTag: relationFlags.followTag,
     followsYou: relationFlags.followsYou,
-    isSelf: viewerUserId === user.id,
+    isSelf,
   };
 }
 
@@ -739,26 +746,31 @@ export async function getPublicProfilePageData(input: {
 
   const timezone = user.usagePreference?.timezone ?? "UTC";
   const selection = resolveProfileRange({ query: input.range, timezone });
-  const [relationFlags, linkedAccounts, usageSnapshot] = await Promise.all([
+  // Achievement reads must not replay history or prevent otherwise available
+  // usage statistics from rendering. An unavailable score stays unknown. All
+  // independent reads and the linked provider lookup run in parallel with usage.
+  const [
+    relationFlags,
+    linkedIdentity,
+    usageSnapshot,
+    arenaSummary,
+    achievementWall,
+  ] = await Promise.all([
     getRelationFlags(input.viewerUserId, user.id),
-    prisma.account.findMany({
-      where: {
-        userId: user.id,
-        providerId: { in: [...LINKED_PROFILE_PROVIDER_IDS] },
-      },
-      select: { providerId: true, accountId: true, accessToken: true },
-    }),
+    prisma.account
+      .findMany({
+        where: {
+          userId: user.id,
+          providerId: { in: [...LINKED_PROFILE_PROVIDER_IDS] },
+        },
+        select: { providerId: true, accountId: true, accessToken: true },
+      })
+      .then((linkedAccounts) => resolveLinkedIdentity(linkedAccounts)),
     loadPublicProfileUsageSnapshot({
       userId: user.id,
       timezone,
       range: selection.range,
     }),
-  ]);
-
-  // Achievement reads must not replay history or prevent otherwise available
-  // usage statistics from rendering. An unavailable score stays unknown. The
-  // provider lookup is a network call, so it runs alongside them.
-  const [arenaSummary, achievementWall, linkedIdentity] = await Promise.all([
     getArenaSummaryForProfile(user.id).catch((error: unknown) => {
       console.error("Failed to load profile arena summary", {
         userId: user.id,
@@ -773,7 +785,6 @@ export async function getPublicProfilePageData(input: {
       });
       return [];
     }),
-    resolveLinkedIdentity(linkedAccounts),
   ]);
 
   return {
@@ -813,13 +824,19 @@ export async function getPublicProfilePageData(input: {
   };
 }
 
+const MAX_PEOPLE_SEARCH_QUERY_LENGTH = 100;
+
+function normalizePeopleSearchQuery(query?: string) {
+  return query?.trim().slice(0, MAX_PEOPLE_SEARCH_QUERY_LENGTH) ?? "";
+}
+
 export async function searchPublicProfiles(input: {
   query?: string;
   viewerUserId?: string | null;
   limit?: number;
   offset?: number;
 }) {
-  const query = input.query?.trim();
+  const query = normalizePeopleSearchQuery(input.query);
   const users = await prisma.user.findMany({
     where: {
       AND: [
@@ -932,7 +949,7 @@ export async function countPublicProfiles(input: {
   query?: string;
   viewerUserId?: string | null;
 }) {
-  const query = input.query?.trim();
+  const query = normalizePeopleSearchQuery(input.query);
 
   return prisma.user.count({
     where: {
@@ -995,7 +1012,7 @@ type NetworkProfilePageQuery = NetworkProfileQuery & {
 function buildNetworkProfileSearch(
   query?: string,
 ): Prisma.UserWhereInput | null {
-  const search = query?.trim();
+  const search = normalizePeopleSearchQuery(query);
   if (!search) return null;
 
   return {
@@ -1004,7 +1021,10 @@ function buildNetworkProfileSearch(
       { name: { contains: search, mode: "insensitive" } },
       {
         usagePreference: {
-          is: { bio: { contains: search, mode: "insensitive" } },
+          is: {
+            publicProfileEnabled: true,
+            bio: { contains: search, mode: "insensitive" },
+          },
         },
       },
     ],

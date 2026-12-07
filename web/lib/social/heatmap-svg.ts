@@ -66,8 +66,12 @@ function formatMonthLabel(value: string, locale: string) {
   return formatter.format(parseDateKey(value));
 }
 
+// biome-ignore lint/suspicious/noControlCharactersInRegex: XML 1.0 forbids these C0 control characters
+const XML_ILLEGAL_CONTROL_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g;
+
 function escapeXml(value: string) {
   return value
+    .replace(XML_ILLEGAL_CONTROL_CHARS, "")
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")

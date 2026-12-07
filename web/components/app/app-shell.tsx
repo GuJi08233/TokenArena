@@ -9,8 +9,10 @@ import { LanguageSwitcher } from "@/components/shared/language-switcher";
 import { ThemeSwitcher } from "@/components/shared/theme-switcher";
 import { Button } from "@/components/ui/button";
 import { AccountMenu } from "@/components/usage/account-menu";
+import { PreferenceSaveAlert } from "@/components/usage/preference-save-alert";
 import { UsernameAutoAdjustedToast } from "@/components/usage/username-auto-adjusted-toast";
 import { Link } from "@/i18n/navigation";
+import { authConfig } from "@/lib/auth-config";
 import type { UsageShareCardData } from "@/lib/usage/share-card";
 import { cn } from "@/lib/utils";
 
@@ -25,6 +27,7 @@ type AppShellProps = {
     usernameAutoAdjusted?: boolean | null;
   } | null;
   usageReportShareData?: UsageShareCardData | null;
+  appOrigin?: string;
   mainClassName?: string;
   children: ReactNode;
 };
@@ -33,10 +36,14 @@ export async function AppShell({
   locale,
   viewer,
   usageReportShareData,
+  appOrigin,
   mainClassName,
   children,
 }: AppShellProps) {
-  const t = await getTranslations({ locale, namespace: "social.nav" });
+  const [t, tCommon] = await Promise.all([
+    getTranslations({ locale, namespace: "social.nav" }),
+    getTranslations({ locale, namespace: "common" }),
+  ]);
   const navItems = viewer
     ? [
         { href: "/usage", label: t("dashboard"), match: "prefix" as const },
@@ -50,9 +57,11 @@ export async function AppShell({
       ];
 
   return (
-    <main
+    <div
       className={cn("flex min-h-screen flex-col bg-muted/30", mainClassName)}
     >
+      <PreferenceSaveAlert />
+
       {viewer?.username ? (
         <UsernameAutoAdjustedToast
           enabled={viewer.usernameAutoAdjusted ?? false}
@@ -85,7 +94,10 @@ export async function AppShell({
               />
               Token Arena
             </Link>
-            <AppHeaderNav items={navItems} />
+            <AppHeaderNav
+              items={navItems}
+              ariaLabel={tCommon("primaryNavigation")}
+            />
           </div>
 
           <div className="flex shrink-0 flex-wrap items-center gap-2">
@@ -98,6 +110,7 @@ export async function AppShell({
                   <ThemeSwitcher authenticated variant="icon" />
                   <AchievementNotification
                     usageReportShareData={usageReportShareData}
+                    appOrigin={appOrigin}
                   />
                 </div>
                 <AccountMenu
@@ -113,23 +126,25 @@ export async function AppShell({
                   <LanguageSwitcher variant="icon" />
                 </Suspense>
                 <ThemeSwitcher variant="icon" />
-                <Button asChild type="button" variant="outline" size="sm">
+                <Button asChild variant="outline" size="sm">
                   <Link href="/login">{t("signIn")}</Link>
                 </Button>
-                <Button asChild type="button" size="sm">
-                  <Link href="/register">{t("register")}</Link>
-                </Button>
+                {!authConfig.isProduction ? (
+                  <Button asChild size="sm">
+                    <Link href="/register">{t("register")}</Link>
+                  </Button>
+                ) : null}
               </>
             )}
           </div>
         </div>
       </header>
 
-      <div className="mx-auto flex min-h-0 min-w-0 w-full max-w-7xl flex-1 flex-col px-4 py-6 sm:px-6 lg:px-8">
+      <main className="mx-auto flex min-h-0 min-w-0 w-full max-w-7xl flex-1 flex-col px-4 py-6 sm:px-6 lg:px-8">
         {children}
-      </div>
+      </main>
 
       <AppFooter />
-    </main>
+    </div>
   );
 }

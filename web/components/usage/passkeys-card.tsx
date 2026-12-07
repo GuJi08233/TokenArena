@@ -1,7 +1,7 @@
 "use client";
 
 import { KeyRound } from "lucide-react";
-import { useFormatter, useTranslations } from "next-intl";
+import { useLocale, useTranslations } from "next-intl";
 import { useState } from "react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -14,11 +14,16 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { authClient } from "@/lib/auth-client";
+import { formatDateTime } from "@/lib/usage/format";
 
-export function PasskeysCard() {
+type PasskeysCardProps = {
+  timezone?: string;
+};
+
+export function PasskeysCard({ timezone = "UTC" }: PasskeysCardProps) {
   const t = useTranslations("usage.settings.passkeys");
   const tPasskey = useTranslations("auth.passkey");
-  const format = useFormatter();
+  const locale = useLocale();
   const {
     data: passkeys,
     isPending,
@@ -116,10 +121,7 @@ export function PasskeysCard() {
                   <p className="truncate text-sm font-medium">{label}</p>
                   {passkey.createdAt ? (
                     <p className="text-xs text-muted-foreground">
-                      {format.dateTime(new Date(passkey.createdAt), {
-                        dateStyle: "medium",
-                        timeStyle: "short",
-                      })}
+                      {formatDateTime(passkey.createdAt, timezone, locale)}
                     </p>
                   ) : null}
                 </div>

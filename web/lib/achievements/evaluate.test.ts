@@ -102,6 +102,56 @@ describe("computeCurrentStreak", () => {
       }),
     ).toBe(0);
   });
+
+  it("ignores future day keys beyond todayKey so tomorrow buckets do not wipe today's streak", () => {
+    expect(
+      computeCurrentStreak({
+        activeDayKeys: ["2026-03-29", "2026-03-30", "2026-03-31", "2026-04-01"],
+        todayKey: "2026-03-31",
+        yesterdayKey: "2026-03-30",
+      }),
+    ).toBe(3);
+
+    expect(
+      computeCurrentStreak({
+        activeDayKeys: ["2026-03-29", "2026-03-30", "2026-04-01"],
+        todayKey: "2026-03-31",
+        yesterdayKey: "2026-03-30",
+      }),
+    ).toBe(2);
+  });
+
+  it("sets streakUnlockedAt to the exact day each streak milestone was first reached", () => {
+    const tenDayStreak = [
+      "2026-03-10", // unrelated earlier day
+      "2026-03-22", // day 1 of streak
+      "2026-03-23", // day 2
+      "2026-03-24", // day 3 -> streak_3 unlocked
+      "2026-03-25", // day 4
+      "2026-03-26", // day 5
+      "2026-03-27", // day 6
+      "2026-03-28", // day 7 -> streak_7 unlocked
+      "2026-03-29", // day 8
+      "2026-03-30", // day 9
+      "2026-03-31", // day 10
+      "2026-04-01", // future day key from +15h ingest tolerance
+    ];
+    const statuses = buildAchievementStatuses(
+      createMetrics({
+        activeDayKeys: tenDayStreak,
+        todayKey: "2026-03-31",
+        yesterdayKey: "2026-03-30",
+      }),
+    );
+
+    expect(statuses.find((s) => s.code === "streak_3")?.unlockedAt).toBe(
+      "2026-03-24T00:00:00.000Z",
+    );
+    expect(statuses.find((s) => s.code === "streak_7")?.unlockedAt).toBe(
+      "2026-03-28T00:00:00.000Z",
+    );
+    expect(statuses.find((s) => s.code === "streak_14")?.unlockedAt).toBeNull();
+  });
 });
 
 describe("buildAchievementStatuses", () => {

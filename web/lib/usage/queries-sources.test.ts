@@ -4,6 +4,7 @@ import { getActiveFilterChips } from "@/components/usage/filter-state";
 const mocks = vi.hoisted(() => ({
   buckets: vi.fn(),
   sessions: vi.fn(),
+  sessionGroupBy: vi.fn(),
   devices: vi.fn(),
   keys: vi.fn(),
   groupBy: vi.fn(),
@@ -12,7 +13,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@/lib/prisma", () => ({
   prisma: {
     usageBucket: { findMany: mocks.buckets, groupBy: mocks.groupBy },
-    usageSession: { findMany: mocks.sessions },
+    usageSession: { findMany: mocks.sessions, groupBy: mocks.sessionGroupBy },
     device: { findMany: mocks.devices },
     usageApiKey: { findMany: mocks.keys },
   },
@@ -69,6 +70,7 @@ beforeEach(() => {
   vi.resetAllMocks();
   mocks.buckets.mockResolvedValue([]);
   mocks.sessions.mockResolvedValue([]);
+  mocks.sessionGroupBy.mockResolvedValue([]);
   mocks.devices.mockResolvedValue([]);
   mocks.keys.mockResolvedValue([]);
   mocks.groupBy.mockResolvedValue([]);
@@ -114,10 +116,7 @@ describe("Snow dashboard read integration", () => {
       session("codex", 4),
     ];
     mocks.buckets.mockResolvedValueOnce(buckets).mockResolvedValueOnce([]);
-    mocks.sessions
-      .mockResolvedValueOnce(sessions)
-      .mockResolvedValueOnce([])
-      .mockResolvedValueOnce(sessions);
+    mocks.sessions.mockResolvedValueOnce(sessions).mockResolvedValueOnce([]);
     const result = await getUsageDashboardSnapshot({
       userId: "user",
       range,
@@ -205,7 +204,7 @@ describe("Snow dashboard read integration", () => {
     "snow",
     "snow-app",
     "codex",
-  ])("preserves every constraint for %s across current, previous and recent reads", async (source) => {
+  ])("preserves every constraint for %s across current and previous reads", async (source) => {
     const filters = {
       source: [source],
       apiKeyId: ["key"],
@@ -223,7 +222,7 @@ describe("Snow dashboard read integration", () => {
     };
     const previous = getPreviousRange(range);
     expect(mocks.buckets).toHaveBeenCalledTimes(2);
-    expect(mocks.sessions).toHaveBeenCalledTimes(3);
+    expect(mocks.sessions).toHaveBeenCalledTimes(2);
     for (const [index, window] of [range, previous].entries()) {
       expect(mocks.buckets.mock.calls[index][0].where).toEqual({
         ...common,
@@ -236,12 +235,6 @@ describe("Snow dashboard read integration", () => {
         firstMessageAt: { gte: window.from, lte: window.to },
       });
     }
-    expect(mocks.sessions.mock.calls[2][0].where).toEqual({
-      ...common,
-      primaryModel: "gpt-test",
-      firstMessageAt: { gte: range.from, lte: range.to },
-      totalTokens: { gt: 0 },
-    });
     expect(filters.source).toEqual([source]);
   });
 

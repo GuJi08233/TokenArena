@@ -26,10 +26,14 @@ vi.mock("@/lib/usage/api-keys", async (importOriginal) => {
   };
 });
 
-vi.mock("@/lib/usage/ingest", () => ({
-  ingestUsagePayload: mocks.ingestUsagePayload,
-  deleteUsageDeviceSnapshot: mocks.deleteUsageDeviceSnapshot,
-}));
+vi.mock("@/lib/usage/ingest", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/usage/ingest")>();
+  return {
+    ...actual,
+    ingestUsagePayload: mocks.ingestUsagePayload,
+    deleteUsageDeviceSnapshot: mocks.deleteUsageDeviceSnapshot,
+  };
+});
 
 import { DELETE, POST } from "@/app/api/usage/ingest/route";
 import {
@@ -38,6 +42,7 @@ import {
   resetRateLimiters,
 } from "@/lib/rate-limit";
 import { INGEST_MAX_PAYLOAD_BYTES } from "@/lib/usage/contracts";
+import { UsageDeviceLimitError } from "@/lib/usage/ingest";
 
 function ingestRequest(body: Record<string, unknown>) {
   return new Request("https://example.com/api/usage/ingest", {
@@ -73,6 +78,8 @@ async function runScheduledWork() {
   await Promise.all(mocks.after.mock.calls.map(([callback]) => callback()));
 }
 
+const AFFECTED_DATE = new Date("2026-04-01T00:00:00.000Z");
+
 describe("usage ingest route", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -86,6 +93,7 @@ describe("usage ingest route", () => {
       bucketCount: 0,
       sessionCount: 0,
       deviceId: "device-1234",
+      affectedDates: [AFFECTED_DATE],
     });
     mocks.synchronizeAchievementsInBackground.mockResolvedValue(undefined);
   });
@@ -115,6 +123,12 @@ describe("usage ingest route", () => {
     const response = await POST(ingestRequest({}));
 
     expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({
+      ok: true,
+      bucketCount: 0,
+      sessionCount: 0,
+      deviceId: "device-1234",
+    });
     expect(mocks.ingestUsagePayload).toHaveBeenCalledWith({
       userId: "user-1",
       apiKeyId: "key-1",
@@ -154,10 +168,39 @@ describe("usage ingest route", () => {
     expect(mocks.after).not.toHaveBeenCalled();
   });
 
+  it("skips achievement sync when no leaderboard-eligible dates were affected", async () => {
+    mocks.ingestUsagePayload.mockResolvedValue({
+      ok: true,
+      bucketCount: 2,
+      sessionCount: 0,
+      deviceId: "device-1234",
+      affectedDates: [],
+    });
+
+    const response = await POST(ingestRequest({ syncAchievements: true }));
+
+    expect(response.status).toBe(200);
+    expect(mocks.after).not.toHaveBeenCalled();
+  });
+
+  it("returns 409 when a user exceeds the per-account device limit", async () => {
+    mocks.ingestUsagePayload.mockRejectedValue(new UsageDeviceLimitError(50));
+
+    const response = await POST(ingestRequest({}));
+
+    expect(response.status).toBe(409);
+    await expect(response.json()).resolves.toEqual({
+      error: "DEVICE_LIMIT_REACHED",
+      maxDevices: 50,
+    });
+    expect(mocks.after).not.toHaveBeenCalled();
+  });
+
   it("schedules an award pass after deleting a device's usage", async () => {
     mocks.deleteUsageDeviceSnapshot.mockResolvedValue({
       deletedBuckets: 3,
       deletedSessions: 0,
+      affectedDates: [AFFECTED_DATE],
     });
 
     const response = await DELETE(deleteRequest());
@@ -174,10 +217,11 @@ describe("usage ingest route", () => {
     );
   });
 
-  it("schedules nothing when a delete removed nothing", async () => {
+  it("schedules nothing when a delete removed nothing or affected no dates", async () => {
     mocks.deleteUsageDeviceSnapshot.mockResolvedValue({
       deletedBuckets: 0,
       deletedSessions: 0,
+      affectedDates: [],
     });
 
     const response = await DELETE(deleteRequest());
@@ -239,6 +283,7 @@ describe("usage ingest route", () => {
     mocks.deleteUsageDeviceSnapshot.mockResolvedValue({
       deletedBuckets: 0,
       deletedSessions: 0,
+      affectedDates: [],
     });
 
     const allowedResponses = await Promise.all(

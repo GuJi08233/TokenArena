@@ -57,4 +57,46 @@ describe("/api/auth/[...all] route", () => {
     expect(mocks.post).toHaveBeenCalledOnce();
     expect(mocks.post.mock.calls[0]?.[0]).toBe(request);
   });
+
+  it("rejects POST requests whose declared content-length exceeds 64 KiB", async () => {
+    const request = new Request(
+      "https://token.yishiguji.com/api/auth/sign-up/email",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "content-length": String(65 * 1024),
+        },
+        body: "{}",
+      },
+    );
+
+    const response = await POST(request);
+
+    expect(response.status).toBe(413);
+    expect(mocks.post).not.toHaveBeenCalled();
+  });
+
+  it("rejects streamed POST bodies exceeding 64 KiB without content-length", async () => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(65 * 1024));
+        controller.close();
+      },
+    });
+    const request = new Request(
+      "https://token.yishiguji.com/api/auth/update-user",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body,
+        duplex: "half",
+      } as RequestInit,
+    );
+
+    const response = await POST(request);
+
+    expect(response.status).toBe(413);
+    expect(mocks.post).not.toHaveBeenCalled();
+  });
 });

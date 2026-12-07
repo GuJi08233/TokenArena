@@ -106,4 +106,27 @@ describe("useLocalStorageFlag", () => {
 
     expect(button.dataset.value).toBe("true");
   });
+
+  it("uses the updated memory value when setItem throws QuotaExceededError over a stored key", () => {
+    window.localStorage.setItem("flag:quota", "0");
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("Quota exceeded", "QuotaExceededError");
+    });
+
+    const button = render("flag:quota");
+
+    expect(button.dataset.value).toBe("false");
+
+    act(() => {
+      button.click();
+    });
+
+    expect(button.dataset.value).toBe("true");
+
+    act(() => {
+      button.click();
+    });
+
+    expect(button.dataset.value).toBe("false");
+  });
 });

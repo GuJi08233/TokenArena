@@ -32,9 +32,16 @@ const weekdayIndex: Record<string, number> = {
 };
 const dateOnlyPattern = /^\d{4}-\d{2}-\d{2}$/;
 const localDateTimePattern =
-  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/;
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/;
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
+
+export class InvalidDateRangeError extends Error {
+  constructor(message = "Custom range start must be before or equal to end.") {
+    super(message);
+    this.name = "InvalidDateRangeError";
+  }
+}
 
 /**
  * Widest span a `custom` range may cover, in days (a leap year).
@@ -112,7 +119,9 @@ export function getZonedWeekdayHour(date: Date, timezone: string) {
     date,
   )) {
     if (part.type === "weekday") {
-      const index = weekdayIndex[part.value];
+      const index = Object.hasOwn(weekdayIndex, part.value)
+        ? weekdayIndex[part.value]
+        : undefined;
       if (index === undefined)
         throw new Error(`Unknown weekday: ${part.value}`);
       weekday = index;
@@ -269,8 +278,9 @@ function localDateTimeToUtc(
   timezone: string,
   edge: "start" | "end",
 ) {
-  const [, year, month, day, hour, minute, second = "0"] = match;
-  const instant = zonedDateTimeToUtc(
+  const [, year, month, day, hour, minute, second = "0", fraction = ""] = match;
+  const ms = fraction ? Number.parseInt(fraction.padEnd(3, "0"), 10) : 0;
+  const baseInstant = zonedDateTimeToUtc(
     {
       year: Number.parseInt(year, 10),
       month: Number.parseInt(month, 10),
@@ -281,6 +291,7 @@ function localDateTimeToUtc(
     },
     timezone,
   );
+  const instant = ms > 0 ? new Date(baseInstant.getTime() + ms) : baseInstant;
 
   return edge === "end" ? new Date(instant.getTime() - 1) : instant;
 }
@@ -321,6 +332,13 @@ export function resolveDashboardRange(
   if (preset === "custom") {
     const to = toDate(input.to, now, "end", input.timezone);
     const requestedFrom = toDate(input.from, now, "start", input.timezone);
+    if (
+      Number.isNaN(requestedFrom.getTime()) ||
+      Number.isNaN(to.getTime()) ||
+      requestedFrom.getTime() > to.getTime()
+    ) {
+      throw new InvalidDateRangeError();
+    }
     // Clamp rather than reject: the resolved range travels back to the client,
     // so a too-wide request still renders, just over the capped window.
     const from =
@@ -358,12 +376,12 @@ export function resolveDashboardRange(
 }
 
 export function getPreviousRange(range: DashboardRange): DashboardRange {
-  const duration = range.to.getTime() - range.from.getTime();
+  const spanMs = Math.max(0, range.to.getTime() - range.from.getTime()) + 1;
 
   return {
     ...range,
-    from: new Date(range.from.getTime() - duration),
-    to: new Date(range.from.getTime()),
+    from: new Date(range.from.getTime() - spanMs),
+    to: new Date(range.from.getTime() - 1),
   };
 }
 

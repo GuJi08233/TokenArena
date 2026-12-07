@@ -9,6 +9,15 @@ import {
   startOfShanghaiDay,
 } from "../lib/leaderboard/date";
 
+if (
+  process.env.NODE_ENV === "production" &&
+  process.env.ALLOW_PRODUCTION_SEED !== "1"
+) {
+  throw new Error(
+    "Refusing to run database seed in production. Set ALLOW_PRODUCTION_SEED=1 to override.",
+  );
+}
+
 const connectionString = process.env.DATABASE_URL;
 if (!connectionString) {
   throw new Error("DATABASE_URL is not set");
@@ -20,8 +29,23 @@ const prisma = new PrismaClient({ adapter });
 // use `pnpm db:seed` to seed the database with mock data
 
 const MOCK_USER_NUM = 20;
+const SEED_UPSERT_BATCH_SIZE = 10;
 
 const MOCK_RANDOM_SEED = 0x5eed5eed;
+
+async function runInBatches<T, R>(
+  items: readonly T[],
+  batchSize: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results: R[] = [];
+  for (let start = 0; start < items.length; start += batchSize) {
+    const chunk = items.slice(start, start + batchSize);
+    const chunkResults = await Promise.all(chunk.map(worker));
+    results.push(...chunkResults);
+  }
+  return results;
+}
 
 const NAME_POOL = [
   "Alice",
@@ -164,7 +188,7 @@ async function seedLeaderboardDaysAndBuckets(
     return;
   }
 
-  const ops: Promise<unknown>[] = [];
+  const tasks: Array<() => Promise<unknown>> = [];
 
   for (let userIndex = 0; userIndex < userIds.length; userIndex++) {
     const userId = userIds[userIndex];
@@ -181,7 +205,7 @@ async function seedLeaderboardDaysAndBuckets(
       const sessions = 4 + (userIndex % 5) + (d % 3);
       const activeSeconds = 900 * sessions;
 
-      ops.push(
+      tasks.push(() =>
         prisma.leaderboardUserDay.upsert({
           where: {
             userId_statDate: {
@@ -216,7 +240,7 @@ async function seedLeaderboardDaysAndBuckets(
         }),
       );
 
-      ops.push(
+      tasks.push(() =>
         prisma.usageBucket.upsert({
           where: {
             userId_deviceId_source_model_projectKey_bucketStart: {
@@ -255,12 +279,14 @@ async function seedLeaderboardDaysAndBuckets(
     }
   }
 
-  await Promise.all(ops);
+  await runInBatches(tasks, SEED_UPSERT_BATCH_SIZE, (task) => task());
 }
 
 async function seedFollows(edges: Array<[string, string]>) {
-  await Promise.all(
-    edges.map(([followerId, followingId]) =>
+  await runInBatches(
+    edges,
+    SEED_UPSERT_BATCH_SIZE,
+    ([followerId, followingId]) =>
       prisma.follow.upsert({
         where: {
           followerId_followingId: {
@@ -277,7 +303,6 @@ async function seedFollows(edges: Array<[string, string]>) {
           tag: FollowTag.peer,
         },
       }),
-    ),
   );
 }
 
@@ -286,8 +311,10 @@ async function main() {
   const mockUsers = buildMockUsers(rng);
   const weeklyTotals = buildWeeklyTotals(rng, MOCK_USER_NUM);
 
-  await Promise.all(
-    mockUsers.map(async (u) => {
+  const resolvedIds = await runInBatches(
+    mockUsers,
+    SEED_UPSERT_BATCH_SIZE,
+    async (u) => {
       const user = await prisma.user.upsert({
         where: { email: u.email },
         create: {
@@ -323,10 +350,8 @@ async function main() {
       });
 
       return user.id;
-    }),
+    },
   );
-
-  const resolvedIds = mockUsers.map((u) => u.id);
 
   await seedLeaderboardDaysAndBuckets(resolvedIds, weeklyTotals);
 

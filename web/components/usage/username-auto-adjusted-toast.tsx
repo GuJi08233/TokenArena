@@ -1,7 +1,7 @@
 "use client";
 
 import { useTranslations } from "next-intl";
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { toast } from "sonner";
 
 type UsernameAutoAdjustedToastProps = {
@@ -18,20 +18,36 @@ export function UsernameAutoAdjustedToast({
   username,
 }: UsernameAutoAdjustedToastProps) {
   const t = useTranslations("usage.settings.identity");
+  const lastShownUsernameRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!enabled || !username) {
       return;
     }
 
-    const storageKey = getToastStorageKey(username);
-
-    if (window.sessionStorage.getItem(storageKey) === "1") {
+    if (lastShownUsernameRef.current === username) {
       return;
     }
 
+    const storageKey = getToastStorageKey(username);
+
+    try {
+      if (window.sessionStorage.getItem(storageKey) === "1") {
+        lastShownUsernameRef.current = username;
+        return;
+      }
+    } catch {
+      // Storage can be blocked in restricted browser contexts; still show the toast once per mount.
+    }
+
+    lastShownUsernameRef.current = username;
     toast.info(t("autoAdjustedNotice", { username }));
-    window.sessionStorage.setItem(storageKey, "1");
+
+    try {
+      window.sessionStorage.setItem(storageKey, "1");
+    } catch {
+      // Ignore write failures when sessionStorage is unavailable.
+    }
   }, [enabled, t, username]);
 
   return null;

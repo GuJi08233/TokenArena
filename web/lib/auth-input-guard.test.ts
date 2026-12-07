@@ -3,6 +3,8 @@ import {
   assertUserInputWithinBounds,
   EMAIL_MAX_LENGTH,
   NAME_MAX_LENGTH,
+  NAME_RAW_MAX_LENGTH,
+  normalizeUserName,
 } from "./auth-input-guard";
 
 describe("assertUserInputWithinBounds", () => {
@@ -47,6 +49,18 @@ describe("assertUserInputWithinBounds", () => {
     ).toThrow("Name is too long.");
   });
 
+  it("blocks whitespace-padded name bypass and trims input.name in place", () => {
+    expect(() =>
+      assertUserInputWithinBounds("/update-user", {
+        name: `${" ".repeat(NAME_RAW_MAX_LENGTH)}Alice`,
+      }),
+    ).toThrow("Name is too long.");
+
+    const payload = { name: "   Alice   " };
+    assertUserInputWithinBounds("/update-user", payload);
+    expect(payload.name).toBe("Alice");
+  });
+
   it("rejects a client-supplied profile image but allows clearing it", () => {
     for (const path of ["/sign-up/email", "/update-user"]) {
       expect(() =>
@@ -67,5 +81,14 @@ describe("assertUserInputWithinBounds", () => {
       }),
     ).not.toThrow();
     expect(() => assertUserInputWithinBounds(undefined, null)).not.toThrow();
+  });
+});
+
+describe("normalizeUserName", () => {
+  it("trims whitespace and caps length to NAME_MAX_LENGTH", () => {
+    expect(normalizeUserName("  Alice  ")).toBe("Alice");
+    expect(normalizeUserName(`  ${"x".repeat(80)}  `)).toBe(
+      "x".repeat(NAME_MAX_LENGTH),
+    );
   });
 });

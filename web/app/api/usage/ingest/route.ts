@@ -16,6 +16,7 @@ import {
 import {
   deleteUsageDeviceSnapshot,
   ingestUsagePayload,
+  UsageDeviceLimitError,
 } from "@/lib/usage/ingest";
 
 async function getAuthenticatedApiKey(request: Request) {
@@ -63,19 +64,36 @@ export async function POST(request: Request) {
     );
   }
 
-  const result = await ingestUsagePayload({
-    userId: apiKey.userId,
-    apiKeyId: apiKey.id,
-    payload: parsed.data,
-  });
+  let result: Awaited<ReturnType<typeof ingestUsagePayload>>;
+  try {
+    result = await ingestUsagePayload({
+      userId: apiKey.userId,
+      apiKeyId: apiKey.id,
+      payload: parsed.data,
+    });
+  } catch (error) {
+    if (error instanceof UsageDeviceLimitError) {
+      return NextResponse.json(
+        {
+          error: "DEVICE_LIMIT_REACHED",
+          maxDevices: error.limit,
+        },
+        { status: 409 },
+      );
+    }
+
+    throw error;
+  }
+
+  const { affectedDates, ...responseBody } = result;
 
   // The upload has committed; the award pass behind it runs after the
   // response, so its failure cannot make the CLI re-send the batch.
-  if (parsed.data.syncAchievements) {
+  if (parsed.data.syncAchievements && affectedDates.length > 0) {
     after(() => synchronizeAchievementsInBackground(apiKey.userId, "ingest"));
   }
 
-  return NextResponse.json(result);
+  return NextResponse.json(responseBody);
 }
 
 export async function DELETE(request: Request) {
@@ -105,14 +123,17 @@ export async function DELETE(request: Request) {
     );
   }
 
-  const result = await deleteUsageDeviceSnapshot({
+  const { affectedDates, ...responseBody } = await deleteUsageDeviceSnapshot({
     userId: apiKey.userId,
     deviceId: parsed.data.deviceId,
   });
 
-  if (result.deletedBuckets > 0 || result.deletedSessions > 0) {
+  if (
+    (responseBody.deletedBuckets > 0 || responseBody.deletedSessions > 0) &&
+    affectedDates.length > 0
+  ) {
     after(() => synchronizeAchievementsInBackground(apiKey.userId, "ingest"));
   }
 
-  return NextResponse.json(result);
+  return NextResponse.json(responseBody);
 }

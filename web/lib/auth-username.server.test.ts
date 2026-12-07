@@ -53,6 +53,34 @@ describe("generateUniqueUsername", () => {
     // Only "a" survives the separator trim, too short to be a username.
     expect(username).toBe("user");
   });
+  it("avoids generating reserved usernames and appends a suffix", async () => {
+    const findUserByUsername = vi.fn().mockResolvedValue(null);
+
+    const username = await generateUniqueUsername("admin", {
+      findUserByUsername,
+      createRandomSuffix: () => "abcdef",
+    });
+
+    expect(username).toBe("admin.abcdef");
+    expect(findUserByUsername).toHaveBeenCalledWith("admin.abcdef");
+    expect(findUserByUsername).not.toHaveBeenCalledWith("admin");
+  });
+
+  it("does not produce consecutive dots when slicing a long dotted base", async () => {
+    const findUserByUsername = vi
+      .fn()
+      .mockResolvedValueOnce({ id: "user-1" })
+      .mockResolvedValueOnce(null);
+
+    const base = `${"a".repeat(22)}.b`;
+    const username = await generateUniqueUsername(base, {
+      findUserByUsername,
+      createRandomSuffix: () => "abcdef",
+    });
+
+    expect(username).toBe(`${"a".repeat(22)}.abcdef`);
+    expect(username).not.toContain("..");
+  });
 });
 
 describe("resolveCreatedUsername", () => {
@@ -68,6 +96,21 @@ describe("resolveCreatedUsername", () => {
       username: "alice",
       usernameNeedsSetup: false,
       usernameAutoAdjusted: false,
+    });
+  });
+
+  it("auto-adjusts a reserved provided username", async () => {
+    await expect(
+      resolveCreatedUsername({
+        providedUsername: "admin",
+        seed: "admin@example.com",
+        findUserByUsername: vi.fn().mockResolvedValue(null),
+        createRandomSuffix: () => "abcdef",
+      }),
+    ).resolves.toEqual({
+      username: "admin.abcdef",
+      usernameNeedsSetup: false,
+      usernameAutoAdjusted: true,
     });
   });
 
@@ -120,5 +163,6 @@ describe("toUsernameCandidate", () => {
     expect(toUsernameCandidate(`${"a".repeat(29)}-b`)).toBe("a".repeat(29));
     expect(toUsernameCandidate("ab")).toBeNull();
     expect(toUsernameCandidate("-_-")).toBeNull();
+    expect(toUsernameCandidate("admin")).toBeNull();
   });
 });

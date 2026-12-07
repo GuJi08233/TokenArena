@@ -64,8 +64,14 @@ export function FollowTagBadge({ locale, username, tag }: FollowTagBadgeProps) {
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
-        <Badge variant="outline" className="cursor-pointer hover:bg-accent">
-          {tag ? tTags(`options.${tag}`) : tTags("selectLabel")}
+        <Badge
+          asChild
+          variant="outline"
+          className="cursor-pointer hover:bg-accent"
+        >
+          <button type="button">
+            {tag ? tTags(`options.${tag}`) : tTags("selectLabel")}
+          </button>
         </Badge>
       </PopoverTrigger>
       <PopoverContent align="end" className="w-40 p-1">

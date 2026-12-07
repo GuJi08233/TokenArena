@@ -123,4 +123,35 @@ describe("UsernameAutoAdjustedToast", () => {
 
     expect(toastInfo).toHaveBeenCalledTimes(2);
   });
+
+  it("still shows the toast without throwing when sessionStorage is blocked", () => {
+    const getItemSpy = vi
+      .spyOn(Storage.prototype, "getItem")
+      .mockImplementation(() => {
+        throw new DOMException("Blocked", "SecurityError");
+      });
+    const setItemSpy = vi
+      .spyOn(Storage.prototype, "setItem")
+      .mockImplementation(() => {
+        throw new DOMException("Blocked", "SecurityError");
+      });
+
+    try {
+      act(() => {
+        root.render(
+          <UsernameAutoAdjustedToast enabled username="alice.blocked" />,
+        );
+      });
+      act(() => {
+        root.render(
+          <UsernameAutoAdjustedToast enabled username="alice.blocked" />,
+        );
+      });
+
+      expect(toastInfo).toHaveBeenCalledTimes(1);
+    } finally {
+      getItemSpy.mockRestore();
+      setItemSpy.mockRestore();
+    }
+  });
 });

@@ -1,5 +1,3 @@
-"use client";
-
 import { useTranslations } from "next-intl";
 
 import { formatPercentage, formatTokenCount } from "@/lib/usage/format";

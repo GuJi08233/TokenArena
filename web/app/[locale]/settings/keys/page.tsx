@@ -1,4 +1,5 @@
 import { redirect } from "next/navigation";
+import { SETTINGS_CLI_KEYS_HREF } from "@/lib/usage/settings-routes";
 
 type UsageKeysPageProps = {
   params: Promise<{ locale: string }>;
@@ -7,5 +8,5 @@ type UsageKeysPageProps = {
 export default async function UsageKeysPage({ params }: UsageKeysPageProps) {
   const { locale } = await params;
 
-  redirect(`/${locale}/usage`);
+  redirect(`/${locale}${SETTINGS_CLI_KEYS_HREF}`);
 }

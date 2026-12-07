@@ -28,6 +28,12 @@
       "title": "页面不存在",
       "description": "你访问的页面不存在，或已被移动。",
       "home": "返回首页"
+    },
+    "close": "关闭",
+    "primaryNavigation": "主导航",
+    "pagination": {
+      "label": "分页",
+      "morePages": "更多页面"
     }
   },
   "auth": {
@@ -148,7 +154,8 @@
           "usernameTooLong": "用户名最多只能有 30 个字符。",
           "usernameInvalid": "用户名只能包含字母、数字、下划线和英文句点。",
           "usernameTaken": "该用户名已被占用。"
-        }
+        },
+        "usernamePlaceholder": "你的用户名"
       },
       "deleteAccount": {
         "title": "删除账户",
@@ -278,7 +285,8 @@
       "allTools": "全部工具",
       "allModels": "全部模型",
       "allProjects": "全部项目",
-      "today": "今天"
+      "today": "今天",
+      "invalidDateRange": "开始日期不能晚于结束日期。"
     },
     "kpis": {
       "estimatedCost": "预估费用",
@@ -456,7 +464,8 @@
       "emptyTools": "这个时间范围内没有工具使用数据。",
       "emptyModels": "这个时间范围内没有模型使用数据。",
       "emptyCost": "这个时间范围内没有可定价的模型使用数据。",
-      "emptyTime": "这个时间范围内没有可统计的会话时长。"
+      "emptyTime": "这个时间范围内没有可统计的会话时长。",
+      "tokens": "{value} Token"
     },
     "breakdowns": {
       "title": "分类明细",
@@ -616,7 +625,9 @@
         "cancel": "取消",
         "confirm": "确认删除",
         "deleting": "删除中..."
-      }
+      },
+      "copied": "已复制",
+      "dismissKey": "隐藏密钥"
     },
     "share": {
       "button": "小票",
@@ -817,7 +828,12 @@
         "imageAlt": "Token Arena 用户主页分享图"
       },
       "copyHeatmapMarkdown": "复制 Markdown",
-      "copiedHeatmapMarkdown": "已复制"
+      "copiedHeatmapMarkdown": "已复制",
+      "metaDescriptionFallback": "查看 ta 的 AI 使用数据与活跃记录",
+      "openPreferences": "前往偏好设置",
+      "heatmapTooltip": "{date} · {duration} · {sessions} 个会话 · {tokens} Token",
+      "heatmapLegendBelow": "< {tokens} Token",
+      "heatmapLegendAtLeast": "≥ {tokens} Token"
     },
     "people": {
       "title": "用户",
@@ -991,7 +1007,8 @@
       "emptyNextTargets": "当前没有更近的目标了，继续保持节奏。",
       "report": {
         "description": "点击打开小票打印机，生成并分享你的 AI 编程周度报告。"
-      }
+      },
+      "pointsAwarded": "+{points} 积分"
     },
     "items": {
       "first_sync": {

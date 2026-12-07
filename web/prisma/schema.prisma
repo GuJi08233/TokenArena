@@ -106,6 +106,7 @@ model Session {
 
   @@unique([token])
   @@index([userId])
+  @@index([expiresAt])
   @@map("session")
 }
 
@@ -125,6 +126,7 @@ model Account {
   createdAt             DateTime  @default(now())
   updatedAt             DateTime  @updatedAt
 
+  @@unique([providerId, accountId])
   @@index([userId])
   @@map("account")
 }
@@ -138,6 +140,7 @@ model Verification {
   updatedAt  DateTime @updatedAt
 
   @@index([identifier])
+  @@index([expiresAt])
   @@map("verification")
 }
 
@@ -220,6 +223,7 @@ model Device {
   user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@unique([userId, deviceId])
+  @@index([userId, lastSeenAt])
 }
 
 model UsageBucket {
@@ -248,7 +252,9 @@ model UsageBucket {
   user                  User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@unique([userId, deviceId, source, model, projectKey, bucketStart])
+  @@index([bucketStart, userId])
   @@index([userId, bucketStart])
+  @@index([userId, bucketStart, id])
   // `getLastSyncedAt` orders by `updatedAt`; without this it sorts every row
   // the user owns on each dashboard request.
   @@index([userId, updatedAt])
@@ -283,6 +289,7 @@ model UsageSession {
 
   @@unique([userId, deviceId, source, sessionHash])
   @@index([userId, firstMessageAt])
+  @@index([userId, firstMessageAt, id])
   // Mirrors the UsageBucket index above for the same `getLastSyncedAt` lookup.
   @@index([userId, updatedAt])
 }
@@ -307,7 +314,6 @@ model LeaderboardUserDay {
 
   @@unique([userId, statDate])
   @@index([statDate, userId])
-  @@index([userId, statDate])
   @@map("leaderboard_user_day")
 }
 
@@ -347,7 +353,6 @@ model LeaderboardSnapshotEntry {
 
   @@unique([snapshotId, userId])
   @@unique([snapshotId, rank])
-  @@index([snapshotId, rank])
   @@index([userId, rank])
   @@map("leaderboard_snapshot_entry")
 }
@@ -443,7 +448,6 @@ model LeaderboardPeriodEntry {
 
   @@unique([resultId, userId])
   @@unique([resultId, rank])
-  @@index([resultId, rank])
   @@index([userId, createdAt])
   @@map("leaderboard_period_entry")
 }

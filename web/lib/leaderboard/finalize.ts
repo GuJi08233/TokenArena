@@ -110,9 +110,10 @@ const FINALIZE_LOOKBACK_WINDOWS: Record<FinalizedPeriod, number> = {
 };
 
 async function rankLeaderboardWindow(
+  db: Pick<Prisma.TransactionClient, "leaderboardUserDay">,
   window: LeaderboardWindowRange,
 ): Promise<RankedLeaderboardEntry[]> {
-  const rows = await prisma.leaderboardUserDay.groupBy({
+  const rows = await db.leaderboardUserDay.groupBy({
     by: ["userId"],
     where: {
       statDate: {
@@ -168,6 +169,42 @@ async function rankLeaderboardWindow(
     }
     return acc;
   }, []);
+}
+
+/**
+ * Re-verify each ranked user's public visibility under a row-level `FOR SHARE`
+ * lock before writing period entries or issuing badges, closing the TOCTOU gap
+ * where a user toggles private mid-finalization.
+ */
+async function keepPublicRankedEntries(
+  tx: Prisma.TransactionClient,
+  entries: RankedLeaderboardEntry[],
+): Promise<RankedLeaderboardEntry[]> {
+  if (entries.length === 0) {
+    return entries;
+  }
+
+  const rows = await tx.$queryRaw<Array<{ userId: string }>>(Prisma.sql`
+    SELECT "userId" FROM "UsagePreference"
+    WHERE "userId" IN (${Prisma.join(entries.map((entry) => entry.userId))})
+      AND "publicProfileEnabled" = true
+    ORDER BY "userId" ASC
+    FOR SHARE
+  `);
+  const visible = new Set(rows.map((row) => row.userId));
+
+  if (visible.size === entries.length) {
+    return entries;
+  }
+
+  const kept: RankedLeaderboardEntry[] = [];
+  for (const entry of entries) {
+    if (visible.has(entry.userId)) {
+      kept.push({ ...entry, rank: kept.length + 1 });
+    }
+  }
+
+  return kept;
 }
 
 /** Add the new badges to each winner's count in one statement. */
@@ -247,6 +284,7 @@ async function addBadgePointsToSummaries(
     return;
   }
 
+  const nowLiteral = toUtcTimestampLiteral(now);
   const rows = summaries.map((summary) => {
     const score = countToPgInteger(
       summary.score + (pointsByUser.get(summary.userId) ?? 0),
@@ -263,7 +301,8 @@ async function addBadgePointsToSummaries(
     SET
       "score" = v."score",
       "level" = v."level",
-      "updatedAt" = ${toUtcTimestampLiteral(now)}::timestamp(3)
+      "computedAt" = ${nowLiteral}::timestamp(3),
+      "updatedAt" = ${nowLiteral}::timestamp(3)
     FROM (VALUES ${Prisma.join(rows)}) AS v("userId", "score", "level")
     WHERE summary."userId" = v."userId"
   `);
@@ -274,14 +313,6 @@ async function finalizeLeaderboardWindow(
   window: LeaderboardWindowRange,
   now: Date,
 ) {
-  const entries = await rankLeaderboardWindow(window);
-  const awards = buildLeaderboardBadgeAwards({
-    period,
-    windowStart: window.start,
-    windowEnd: window.end,
-    finalizedAt: now,
-    entries,
-  });
   const resultKey = {
     period,
     windowStart: window.start,
@@ -291,7 +322,8 @@ async function finalizeLeaderboardWindow(
   await prisma.$transaction(
     async (tx) => {
       // Two passes for one window used to race on the result row; the second
-      // now waits here and then finds the badges already issued.
+      // now waits here and then finds the badges already issued before running
+      // any ranking aggregation.
       await lockAdvisoryKeys(tx, ADVISORY_LOCK_NAMESPACE.leaderboardFinalize, [
         `${period}:${window.start.toISOString()}`,
       ]);
@@ -303,6 +335,18 @@ async function finalizeLeaderboardWindow(
       if (existing?.badgesIssuedAt) {
         return;
       }
+
+      // react-doctor-disable-next-line react-doctor/async-parallel -- ranking runs only once the window is locked and confirmed unissued
+      const ranked = await rankLeaderboardWindow(tx, window);
+      // react-doctor-disable-next-line react-doctor/server-sequential-independent-await -- privacy re-check locks preferences before awarding
+      const entries = await keepPublicRankedEntries(tx, ranked);
+      const awards = buildLeaderboardBadgeAwards({
+        period,
+        windowStart: window.start,
+        windowEnd: window.end,
+        finalizedAt: now,
+        entries,
+      });
 
       // Achievement synchronization rewrites these counts and scores under
       // the same per-user lock.

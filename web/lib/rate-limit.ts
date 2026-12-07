@@ -34,6 +34,15 @@ export class SlidingWindowRateLimiter {
     );
   }
 
+  private pruneExpired(cutoff: number) {
+    for (const [entryKey, timestamps] of this.entries) {
+      const latest = timestamps[timestamps.length - 1];
+      if (latest === undefined || latest <= cutoff) {
+        this.entries.delete(entryKey);
+      }
+    }
+  }
+
   check(key: string, now = Date.now()): RateLimitDecision {
     const cutoff = now - this.windowMs;
     const existing = this.entries.get(key) ?? [];
@@ -52,6 +61,15 @@ export class SlidingWindowRateLimiter {
         retryAfterSeconds,
         resetAt,
       };
+    }
+
+    if (
+      !this.entries.has(key) &&
+      this.entries.size >= this.entries.maxEntries
+    ) {
+      // Reclaim expired windows before LRU capacity eviction so active blocked
+      // windows are not reset by stale entries.
+      this.pruneExpired(cutoff);
     }
 
     active.push(now);
@@ -82,6 +100,7 @@ export function createRateLimitResponse(decision: RateLimitDecision) {
       status: 429,
       headers: {
         "Retry-After": String(decision.retryAfterSeconds),
+        "Cache-Control": "no-store",
       },
     },
   );
@@ -103,6 +122,21 @@ export const USAGE_KEY_CREATE_RATE_LIMIT = {
   windowMs: 60_000,
 } as const;
 
+export const USAGE_SETTINGS_RATE_LIMIT = {
+  limit: 60,
+  windowMs: 60_000,
+} as const;
+
+export const USAGE_PREFERENCES_PATCH_RATE_LIMIT = {
+  limit: 30,
+  windowMs: 60_000,
+} as const;
+
+export const WECHAT_SHARE_TICKET_RATE_LIMIT = {
+  limit: 20,
+  windowMs: 60_000,
+} as const;
+
 export const ingestPostRateLimiter = new SlidingWindowRateLimiter(
   INGEST_POST_RATE_LIMIT,
 );
@@ -115,9 +149,24 @@ export const usageKeyCreateRateLimiter = new SlidingWindowRateLimiter(
   USAGE_KEY_CREATE_RATE_LIMIT,
 );
 
+export const usageSettingsRateLimiter = new SlidingWindowRateLimiter(
+  USAGE_SETTINGS_RATE_LIMIT,
+);
+
+export const usagePreferencesPatchRateLimiter = new SlidingWindowRateLimiter(
+  USAGE_PREFERENCES_PATCH_RATE_LIMIT,
+);
+
+export const wechatShareTicketRateLimiter = new SlidingWindowRateLimiter(
+  WECHAT_SHARE_TICKET_RATE_LIMIT,
+);
+
 /** Reset all route rate limiters (intended for isolated unit tests). */
 export function resetRateLimiters() {
   ingestPostRateLimiter.reset();
   ingestDeleteRateLimiter.reset();
   usageKeyCreateRateLimiter.reset();
+  usageSettingsRateLimiter.reset();
+  usagePreferencesPatchRateLimiter.reset();
+  wechatShareTicketRateLimiter.reset();
 }

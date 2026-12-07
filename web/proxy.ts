@@ -8,14 +8,21 @@ import {
   stripLocalePrefix,
 } from "./lib/i18n";
 
-const PROTECTED_PREFIXES = ["/usage", "/settings", "/following", "/followers"];
+const PROTECTED_PREFIXES = [
+  "/usage",
+  "/settings",
+  "/following",
+  "/followers",
+  "/achievements",
+];
 const AUTH_PAGES = ["/login", "/register"];
 const handleI18nRouting = createMiddleware(routing);
 
 /**
  * Baseline protections for every page, which had none: any site could frame
- * them to stage clickjacking. The matcher below skips `/api` and file paths,
- * so the SVG routes keep their own, stricter policy.
+ * them to stage clickjacking. The matcher below skips `/api` and static asset
+ * extensions (including `.svg`), so the SVG routes keep their own policy while
+ * dotted usernames such as `/en/u/foo.bar` still run through the proxy.
  */
 const PAGE_SECURITY_HEADERS = {
   "content-security-policy":
@@ -23,6 +30,7 @@ const PAGE_SECURITY_HEADERS = {
   "x-frame-options": "DENY",
   "x-content-type-options": "nosniff",
   "referrer-policy": "strict-origin-when-cross-origin",
+  "permissions-policy": "camera=(), microphone=(), geolocation=()",
 } as const;
 
 function withSecurityHeaders<T extends Response>(response: T) {
@@ -44,8 +52,8 @@ export function proxy(request: NextRequest) {
   const { searchParams } = request.nextUrl;
   const pathname = stripLocalePrefix(request.nextUrl.pathname);
   const hasSessionCookie = Boolean(getSessionCookie(request));
-  const isProtectedPath = PROTECTED_PREFIXES.some((prefix) =>
-    pathname.startsWith(prefix),
+  const isProtectedPath = PROTECTED_PREFIXES.some(
+    (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`),
   );
   const isAuthPage = AUTH_PAGES.includes(pathname);
   const isInvalidSessionBounce = searchParams.get("invalid") === "1";
@@ -68,5 +76,7 @@ export function proxy(request: NextRequest) {
 }
 
 export const config = {
-  matcher: ["/((?!api|_next|_vercel|.*\\..*).*)"],
+  matcher: [
+    "/((?!api(?:/|$)|_next(?:/|$)|_vercel(?:/|$)|.*\\.(?:png|jpg|jpeg|gif|webp|svg|ico|css|js|map|txt|xml|json|woff|woff2|ttf|eot|pdf|webmanifest)$).*)",
+  ],
 };

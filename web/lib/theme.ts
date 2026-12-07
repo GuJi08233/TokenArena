@@ -7,12 +7,12 @@ export const defaultThemeMode: ThemeMode = "system";
 export const themeCookieName = "tb-theme";
 export const themeStorageKey = "tb-theme";
 
-function isThemeMode(value: string): value is ThemeMode {
-  return themeModes.includes(value as ThemeMode);
+export function isThemeMode(value: unknown): value is ThemeMode {
+  return typeof value === "string" && themeModes.includes(value as ThemeMode);
 }
 
 export function getThemeMode(value: string | null | undefined): ThemeMode {
-  return value && isThemeMode(value) ? value : defaultThemeMode;
+  return isThemeMode(value) ? value : defaultThemeMode;
 }
 
 export function resolveThemeAppearance(

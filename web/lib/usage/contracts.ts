@@ -47,6 +47,15 @@ export const INGEST_MAX_SESSION_ACTIVE_SECONDS = 7 * 24 * 60 * 60;
 /** Maximum reported wall-clock span for a single session (365 days). */
 export const INGEST_MAX_SESSION_DURATION_SECONDS = 365 * 24 * 60 * 60;
 
+/** Maximum normalized message count stored for a single session. */
+export const INGEST_MAX_SESSION_MESSAGE_COUNT = 100_000;
+
+/** Baseline message allowance for 0-second/date-only sessions before duration scaling. */
+export const INGEST_BASE_SESSION_MESSAGE_ALLOWANCE = 1_000;
+
+/** Maximum additional messages per second of session duration. */
+export const INGEST_MAX_MESSAGES_PER_SECOND = 10;
+
 /** Earliest timestamp accepted on ingest (blocks 1970/0001 backdating). */
 export const INGEST_MIN_TIMESTAMP_MS = Date.UTC(2020, 0, 1);
 
@@ -111,11 +120,21 @@ export function truncateUtf8(value: string, maxBytes: number) {
   return value.slice(0, end);
 }
 
+/** Reject NUL bytes (`\u0000`), which PostgreSQL UTF-8 text columns reject. */
+function noNullBytes(schema: z.ZodString = z.string()) {
+  return schema.refine((value) => !value.includes("\u0000"), {
+    message: "Must not contain NUL bytes.",
+  });
+}
+
 /** An identifier that must arrive intact: reject rather than shorten it. */
 function boundedId(maxBytes: number) {
-  return z.string().refine((value) => utf8.encode(value).length <= maxBytes, {
-    message: `Must be at most ${maxBytes} bytes.`,
-  });
+  return noNullBytes().refine(
+    (value) => utf8.encode(value).length <= maxBytes,
+    {
+      message: `Must be at most ${maxBytes} bytes.`,
+    },
+  );
 }
 
 /** An identifier that must arrive intact and non-empty. */
@@ -127,13 +146,28 @@ function nonEmptyBoundedId(maxBytes: number) {
     });
 }
 
+const ingestDeviceIdSchema = noNullBytes()
+  .trim()
+  .min(8, "Must be at least 8 characters.")
+  .refine((value) => utf8.encode(value).length <= INGEST_ID_MAX_BYTES, {
+    message: `Must be at most ${INGEST_ID_MAX_BYTES} bytes.`,
+  });
+
 /**
  * A name or label: shorten an oversized one deterministically, so the same
  * upload keeps mapping to the same row instead of failing the whole batch.
  */
 function truncatedText(maxBytes: number) {
-  return z.string().transform((value) => truncateUtf8(value, maxBytes));
+  return noNullBytes().transform((value) => truncateUtf8(value, maxBytes));
 }
+
+const ingestModelSchema = noNullBytes().transform((value) =>
+  truncateUtf8(value.trim() || "unknown", INGEST_MODEL_MAX_BYTES),
+);
+
+const ingestOptionalPrimaryModelSchema = noNullBytes()
+  .transform((value) => truncateUtf8(value.trim(), INGEST_MODEL_MAX_BYTES))
+  .optional();
 
 const tokenCountSchema = z
   .number()
@@ -224,31 +258,149 @@ const timezoneSchema = z
 // failed with a RangeError instead of rejecting the value.
 const DASHBOARD_DATE_MIN = Date.UTC(2000, 0, 1);
 const DASHBOARD_DATE_MAX = Date.UTC(2100, 0, 1);
+const DASHBOARD_DAY_MS = 24 * 60 * 60 * 1000;
 
-function parseDashboardDateParam(value: string) {
-  return /^\d{4}-\d{2}-\d{2}$/.test(value)
-    ? Date.parse(`${value}T00:00:00.000Z`)
-    : new Date(value).getTime();
+const DASHBOARD_DATE_ONLY_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
+const DASHBOARD_LOCAL_DATETIME_PATTERN =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/;
+const DASHBOARD_OFFSET_DATETIME_PATTERN =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
+
+function isValidCalendarDate(year: number, month: number, day: number) {
+  if (month < 1 || month > 12 || day < 1 || day > 31) {
+    return false;
+  }
+
+  const candidate = new Date(Date.UTC(year, month - 1, day));
+  return (
+    candidate.getUTCFullYear() === year &&
+    candidate.getUTCMonth() === month - 1 &&
+    candidate.getUTCDate() === day
+  );
+}
+
+function isValidClockTime(hour: number, minute: number, second: number) {
+  return (
+    hour >= 0 &&
+    hour <= 23 &&
+    minute >= 0 &&
+    minute <= 59 &&
+    second >= 0 &&
+    second <= 59
+  );
+}
+
+function parseStrictDashboardDateParam(value: string): {
+  kind: "date-only" | "local-datetime" | "instant";
+  sortMs: number;
+} | null {
+  const dateOnly = DASHBOARD_DATE_ONLY_PATTERN.exec(value);
+  if (dateOnly) {
+    const year = Number.parseInt(dateOnly[1], 10);
+    const month = Number.parseInt(dateOnly[2], 10);
+    const day = Number.parseInt(dateOnly[3], 10);
+    if (!isValidCalendarDate(year, month, day)) {
+      return null;
+    }
+
+    const time = Date.UTC(year, month - 1, day);
+    if (time < DASHBOARD_DATE_MIN || time >= DASHBOARD_DATE_MAX) {
+      return null;
+    }
+
+    return { kind: "date-only", sortMs: time };
+  }
+
+  const localDateTime = DASHBOARD_LOCAL_DATETIME_PATTERN.exec(value);
+  if (localDateTime) {
+    const year = Number.parseInt(localDateTime[1], 10);
+    const month = Number.parseInt(localDateTime[2], 10);
+    const day = Number.parseInt(localDateTime[3], 10);
+    const hour = Number.parseInt(localDateTime[4], 10);
+    const minute = Number.parseInt(localDateTime[5], 10);
+    const second = localDateTime[6] ? Number.parseInt(localDateTime[6], 10) : 0;
+    const ms = localDateTime[7]
+      ? Number.parseInt(localDateTime[7].padEnd(3, "0"), 10)
+      : 0;
+
+    if (
+      !isValidCalendarDate(year, month, day) ||
+      !isValidClockTime(hour, minute, second)
+    ) {
+      return null;
+    }
+
+    const time = Date.UTC(year, month - 1, day, hour, minute, second, ms);
+    if (time < DASHBOARD_DATE_MIN || time >= DASHBOARD_DATE_MAX) {
+      return null;
+    }
+
+    return { kind: "local-datetime", sortMs: time };
+  }
+
+  const offsetDateTime = DASHBOARD_OFFSET_DATETIME_PATTERN.exec(value);
+  if (offsetDateTime) {
+    const year = Number.parseInt(offsetDateTime[1], 10);
+    const month = Number.parseInt(offsetDateTime[2], 10);
+    const day = Number.parseInt(offsetDateTime[3], 10);
+    const hour = Number.parseInt(offsetDateTime[4], 10);
+    const minute = Number.parseInt(offsetDateTime[5], 10);
+    const second = offsetDateTime[6]
+      ? Number.parseInt(offsetDateTime[6], 10)
+      : 0;
+
+    if (
+      !isValidCalendarDate(year, month, day) ||
+      !isValidClockTime(hour, minute, second)
+    ) {
+      return null;
+    }
+
+    const time = Date.parse(value);
+    if (
+      Number.isNaN(time) ||
+      time < DASHBOARD_DATE_MIN ||
+      time >= DASHBOARD_DATE_MAX
+    ) {
+      return null;
+    }
+
+    return { kind: "instant", sortMs: time };
+  }
+
+  return null;
+}
+
+function isInvertedCustomDateRange(from: string, to: string): boolean {
+  const parsedFrom = parseStrictDashboardDateParam(from);
+  const parsedTo = parseStrictDashboardDateParam(to);
+  if (!parsedFrom || !parsedTo) {
+    return false;
+  }
+
+  if (parsedFrom.kind === "instant" && parsedTo.kind === "instant") {
+    return parsedFrom.sortMs > parsedTo.sortMs;
+  }
+
+  if (parsedFrom.kind !== "instant" && parsedTo.kind !== "instant") {
+    const fromWallMs = parsedFrom.sortMs;
+    const toWallMs =
+      parsedTo.kind === "date-only"
+        ? parsedTo.sortMs + DASHBOARD_DAY_MS - 1
+        : parsedTo.sortMs - 1;
+    return fromWallMs > toWallMs;
+  }
+
+  return false;
 }
 
 export const dashboardDateParamSchema = z
   .string()
   .trim()
   .min(1)
-  .refine(
-    (value) => {
-      const time = parseDashboardDateParam(value);
-
-      return (
-        !Number.isNaN(time) &&
-        time >= DASHBOARD_DATE_MIN &&
-        time < DASHBOARD_DATE_MAX
-      );
-    },
-    {
-      message: "Invalid date value.",
-    },
-  );
+  .refine((value) => parseStrictDashboardDateParam(value) !== null, {
+    message: "Invalid date value.",
+  });
 
 export const usageSettingsSchema = z.object({
   schemaVersion: z.literal(schemaVersion),
@@ -258,12 +410,12 @@ export const usageSettingsSchema = z.object({
 });
 
 export const usageDeleteQuerySchema = z.object({
-  deviceId: z.string().trim().min(8),
+  deviceId: ingestDeviceIdSchema,
 });
 
 const ingestBucketSchema = z.object({
   source: nonEmptyBoundedId(INGEST_SOURCE_MAX_BYTES),
-  model: truncatedText(INGEST_MODEL_MAX_BYTES),
+  model: ingestModelSchema,
   projectKey: truncatedText(INGEST_PROJECT_MAX_BYTES),
   projectLabel: truncatedText(INGEST_PROJECT_MAX_BYTES),
   bucketStart: bucketStartSchema,
@@ -283,9 +435,9 @@ const ingestSessionSchema = z
     sessionHash: nonEmptyBoundedId(INGEST_ID_MAX_BYTES),
     firstMessageAt: reportedAtSchema,
     lastMessageAt: reportedAtSchema,
-    // Keep integer column bounds in the schema and clamp extreme spans to
-    // INGEST_MAX_SESSION_*_SECONDS in `normalizeSessionTiming` so long-lived
-    // resumed or date-only CLI sessions never fail an entire upload batch.
+    // Keep integer column bounds in the schema and clamp extreme spans/counts
+    // in `normalizeSessionTiming` so long-lived resumed or date-only CLI
+    // sessions never fail an entire upload batch.
     durationSeconds: integerCountSchema,
     activeSeconds: integerCountSchema,
     messageCount: integerCountSchema,
@@ -296,11 +448,11 @@ const ingestSessionSchema = z
     cachedTokens: sessionTokenCountSchema.optional(),
     cacheCreationTokens: sessionTokenCountSchema.optional(),
     totalTokens: sessionTotalTokenCountSchema.optional(),
-    primaryModel: truncatedText(INGEST_MODEL_MAX_BYTES).optional(),
+    primaryModel: ingestOptionalPrimaryModelSchema,
     modelUsages: z
       .array(
         z.object({
-          model: truncatedText(INGEST_MODEL_MAX_BYTES),
+          model: ingestModelSchema,
           inputTokens: sessionTokenCountSchema,
           outputTokens: sessionTokenCountSchema,
           reasoningTokens: sessionTokenCountSchema,
@@ -334,15 +486,45 @@ const ingestSessionSchema = z
         message: "userMessageCount must not exceed messageCount.",
       });
     }
+
+    if (session.modelUsages?.length) {
+      let inputTotal = 0;
+      let outputTotal = 0;
+      let reasoningTotal = 0;
+      let cachedTotal = 0;
+      let cacheCreationTotal = 0;
+
+      for (const usage of session.modelUsages) {
+        inputTotal += usage.inputTokens;
+        outputTotal += usage.outputTokens;
+        reasoningTotal += usage.reasoningTokens;
+        cachedTotal += usage.cachedTokens;
+        cacheCreationTotal += usage.cacheCreationTokens;
+      }
+
+      if (
+        inputTotal > INGEST_MAX_SESSION_TOKEN_COUNT ||
+        outputTotal > INGEST_MAX_SESSION_TOKEN_COUNT ||
+        reasoningTotal > INGEST_MAX_SESSION_TOKEN_COUNT ||
+        cachedTotal > INGEST_MAX_SESSION_TOKEN_COUNT ||
+        cacheCreationTotal > INGEST_MAX_SESSION_TOKEN_COUNT
+      ) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["modelUsages"],
+          message: `Summed modelUsages token fields must not exceed ${INGEST_MAX_SESSION_TOKEN_COUNT}.`,
+        });
+      }
+    }
   });
 
 export const ingestRequestSchema = z.object({
   schemaVersion: z.literal(schemaVersion),
   device: z.object({
-    deviceId: boundedId(INGEST_ID_MAX_BYTES).min(8),
-    hostname: z
-      .string()
-      .min(1)
+    deviceId: ingestDeviceIdSchema,
+    hostname: noNullBytes()
+      .trim()
+      .min(1, "Must not be empty.")
       .transform((value) => truncateUtf8(value, INGEST_HOSTNAME_MAX_BYTES)),
   }),
   buckets: z
@@ -391,6 +573,17 @@ export const filterOptionsQuerySchema = z
       message: "Custom ranges require both from and to.",
       path: ["from"],
     },
+  )
+  .refine(
+    (input) =>
+      input.preset !== "custom" ||
+      !input.from ||
+      !input.to ||
+      !isInvertedCustomDateRange(input.from, input.to),
+    {
+      message: "Custom range start must be before or equal to end.",
+      path: ["from"],
+    },
   );
 
 export const dashboardQuerySchema = z
@@ -408,6 +601,17 @@ export const dashboardQuerySchema = z
     (input) => input.preset !== "custom" || Boolean(input.from && input.to),
     {
       message: "Custom ranges require both from and to.",
+      path: ["from"],
+    },
+  )
+  .refine(
+    (input) =>
+      input.preset !== "custom" ||
+      !input.from ||
+      !input.to ||
+      !isInvertedCustomDateRange(input.from, input.to),
+    {
+      message: "Custom range start must be before or equal to end.",
       path: ["from"],
     },
   );

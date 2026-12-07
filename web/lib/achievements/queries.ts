@@ -1,6 +1,7 @@
 import "server-only";
 
 import { ADVISORY_LOCK_NAMESPACE, lockAdvisoryKeys } from "@/lib/advisory-lock";
+import { BoundedMap } from "@/lib/bounded-map";
 import { settlePendingLeaderboardPeriods } from "@/lib/leaderboard/finalize";
 import { getUserGlobalLeaderboardRanksByTotalTokens } from "@/lib/leaderboard/rank";
 import type { PricingCatalog } from "@/lib/pricing/catalog";
@@ -10,6 +11,7 @@ import {
   resolveOfficialPricingMatch,
 } from "@/lib/pricing/resolve";
 import { prisma } from "@/lib/prisma";
+import { SlidingWindowRateLimiter } from "@/lib/rate-limit";
 import { toUtcTimestampLiteral } from "@/lib/sql-timestamp";
 import {
   countToPgInteger,
@@ -37,6 +39,7 @@ import {
   buildAchievementNotificationData,
   buildAchievementStatuses,
   buildAchievementsPageDataFromStatuses,
+  previousDateKey,
   SOCIAL_ACHIEVEMENT_TARGETS,
 } from "./evaluate";
 import {
@@ -294,8 +297,8 @@ export function buildAllTimeMetrics(input: {
   );
 
   const now = new Date();
-  const yesterday = new Date();
-  yesterday.setUTCDate(yesterday.getUTCDate() - 1);
+  const todayKey = formatDateInput(now, input.timezone);
+  const yesterdayKey = previousDateKey(todayKey);
 
   const followingMap = new Map(
     input.following.map(
@@ -375,8 +378,18 @@ export function buildAllTimeMetrics(input: {
     lastRecentSessionAt = session.firstMessageAt.toISOString();
   }
 
-  const topProjectTokens = Math.max(0, ...recentTotals.byProject.values());
-  const topModelTokens = Math.max(0, ...recentTotals.byModel.values());
+  let topProjectTokens = 0;
+  for (const value of recentTotals.byProject.values()) {
+    if (value > topProjectTokens) {
+      topProjectTokens = value;
+    }
+  }
+  let topModelTokens = 0;
+  for (const value of recentTotals.byModel.values()) {
+    if (value > topModelTokens) {
+      topModelTokens = value;
+    }
+  }
   const totalTokens30d = recentTotals.totalTokens;
   const reasoningShare30d =
     totalTokens30d > 0 ? recentTotals.reasoningTokens / totalTokens30d : 0;
@@ -407,8 +420,8 @@ export function buildAllTimeMetrics(input: {
     publicProfileEnabled: input.publicProfileEnabled,
     publicProfileUpdatedAt: input.publicProfileUpdatedAt?.toISOString() ?? null,
     activeDayKeys: sortedActivityDayKeys,
-    todayKey: formatDateInput(now, input.timezone),
-    yesterdayKey: formatDateInput(yesterday, input.timezone),
+    todayKey,
+    yesterdayKey,
     totalTokens,
     totalSessions: eligibleSessions.length,
     totalActiveSeconds,
@@ -469,20 +482,9 @@ function normalizeStoredAchievementRecord(row: {
 }
 
 async function loadAchievementMetrics(userId: string) {
-  const [preference, user, buckets, sessions, following, followers, catalog] =
+  const [preference, buckets, sessions, following, followers, catalog] =
     await Promise.all([
       getUsagePreference(userId),
-      prisma.user.findUniqueOrThrow({
-        where: { id: userId },
-        select: {
-          usagePreference: {
-            select: {
-              publicProfileEnabled: true,
-              updatedAt: true,
-            },
-          },
-        },
-      }),
       prisma.usageBucket.findMany({
         where: {
           userId,
@@ -533,10 +535,17 @@ async function loadAchievementMetrics(userId: string) {
       }),
       getPricingCatalog(),
     ]);
-  const publicProfileEnabled =
-    user.usagePreference?.publicProfileEnabled ?? false;
-  const leaderboardRanks =
-    await getUserGlobalLeaderboardRanksByTotalTokens(userId);
+  const publicProfileEnabled = preference.publicProfileEnabled ?? false;
+  // Private profiles are excluded from global leaderboards, so skip the 4x
+  // full-table rank scans completely when the profile is not public.
+  const leaderboardRanks = publicProfileEnabled
+    ? await getUserGlobalLeaderboardRanksByTotalTokens(userId)
+    : {
+        day: null,
+        week: null,
+        month: null,
+        all_time: null,
+      };
 
   return buildAllTimeMetrics({
     timezone: preference.timezone,
@@ -545,7 +554,7 @@ async function loadAchievementMetrics(userId: string) {
     following,
     followers,
     publicProfileEnabled,
-    publicProfileUpdatedAt: user.usagePreference?.updatedAt ?? null,
+    publicProfileUpdatedAt: preference.updatedAt ?? null,
     leaderboardRanks,
     catalog,
   });
@@ -734,13 +743,20 @@ async function synchronizeUserAchievements(input: {
   const evaluatedAt = new Date().toISOString();
   const statuses = buildAchievementStatuses(input.metrics);
 
-  return writeAchievementState({
+  const result = await writeAchievementState({
     userId: input.userId,
     metrics: input.metrics,
     statuses,
     source: input.source,
     evaluatedAt,
   });
+
+  rememberAchievementNotificationData(
+    input.userId,
+    buildAchievementNotificationData(result.pageData),
+  );
+
+  return result;
 }
 
 /**
@@ -985,10 +1001,231 @@ export async function getArenaSummaryForProfile(
   };
 }
 
+export const ACHIEVEMENT_SUMMARY_RATE_LIMIT = {
+  limit: 30,
+  windowMs: 60_000,
+} as const;
+
+export const achievementSummaryRateLimiter = new SlidingWindowRateLimiter(
+  ACHIEVEMENT_SUMMARY_RATE_LIMIT,
+);
+
+const ACHIEVEMENT_SUMMARY_CACHE_TTL_MS = 60_000;
+const ACHIEVEMENT_SUMMARY_CACHE_MAX_ENTRIES = 2048;
+const ACHIEVEMENT_SUMMARY_FRESH_MS = 5 * 60_000;
+
+type CachedNotificationSummary = {
+  data: AchievementNotificationData;
+  expiresAt: number;
+};
+
+const notificationSummaryCache = new BoundedMap<
+  string,
+  CachedNotificationSummary
+>(ACHIEVEMENT_SUMMARY_CACHE_MAX_ENTRIES);
+
+const pendingStoredSummaries = new Map<
+  string,
+  Promise<{ data: AchievementNotificationData; needsRefresh: boolean }>
+>();
+
+const pendingNotificationComputations = new Map<
+  string,
+  Promise<AchievementNotificationData>
+>();
+
+function rememberAchievementNotificationData(
+  userId: string,
+  data: AchievementNotificationData,
+) {
+  notificationSummaryCache.set(userId, {
+    data,
+    expiresAt: Date.now() + ACHIEVEMENT_SUMMARY_CACHE_TTL_MS,
+  });
+}
+
+function buildStoredSummaryMetrics(input: {
+  timezone: string;
+  publicProfileEnabled: boolean;
+  publicProfileUpdatedAt: Date | null;
+  totalTokens: number;
+  totalEstimatedCostUsd: number;
+  totalActiveSeconds: number;
+  totalSessions: number;
+  totalActiveDays: number;
+  now: Date;
+}): AchievementInputMetrics {
+  const todayKey = formatDateInput(input.now, input.timezone);
+  const yesterdayKey = previousDateKey(todayKey);
+  const hasUsage = input.totalTokens > 0 || input.totalSessions > 0;
+  // Use placeholder past dates solely so active_days_* targets reflect stored
+  // progress without falsely implying an active streak today.
+  const activeDayKeys = Array.from(
+    { length: Math.min(Math.max(0, input.totalActiveDays), 365) },
+    () => "1970-01-01",
+  );
+
+  return {
+    timezone: input.timezone,
+    firstSyncAt: hasUsage ? input.now.toISOString() : null,
+    publicProfileEnabled: input.publicProfileEnabled,
+    publicProfileUpdatedAt: input.publicProfileUpdatedAt?.toISOString() ?? null,
+    activeDayKeys,
+    todayKey,
+    yesterdayKey,
+    totalTokens: input.totalTokens,
+    totalSessions: input.totalSessions,
+    totalActiveSeconds: input.totalActiveSeconds,
+    tokenTimeline: [],
+    costTimeline: [],
+    totalEstimatedCostUsd: input.totalEstimatedCostUsd,
+    sessionTimeline: [],
+    activeSecondsTimeline: [],
+    modelTimeline: [],
+    toolTimeline: [],
+    projectTimeline: [],
+    deviceTimeline: [],
+    reasoningShare30d: 0,
+    cacheShare30d: 0,
+    topProjectShare30d: 0,
+    recentWindowUnlockedAt: null,
+    followingCount: 0,
+    firstFollowingAt: null,
+    followingTimeline: [],
+    followerCount: 0,
+    firstFollowerAt: null,
+    followerTimeline: [],
+    mutualCount: 0,
+    mutualReachedAt: null,
+    mutualTimeline: [],
+    currentPersona: null,
+    leaderboardDayRank: null,
+    leaderboardWeekRank: null,
+    leaderboardMonthRank: null,
+    leaderboardAllTimeRank: null,
+  };
+}
+
+/**
+ * Read-only achievement summary for `GET /api/achievements/summary`.
+ *
+ * Serves directly from the bounded process cache or the materialized
+ * `UserArenaSummary` + `UserAchievement` rows without settling leaderboard
+ * periods, scanning usage history, or opening a write transaction. Callers can
+ * schedule `synchronizeAchievementsInBackground` via `after()` only when
+ * `needsRefresh` is true.
+ */
+export async function getStoredAchievementSummary(
+  userId: string,
+): Promise<{ data: AchievementNotificationData; needsRefresh: boolean }> {
+  const now = Date.now();
+  const cached = notificationSummaryCache.get(userId);
+  if (cached) {
+    if (cached.expiresAt > now) {
+      return { data: cached.data, needsRefresh: false };
+    }
+    notificationSummaryCache.delete(userId);
+  }
+
+  const inflight = pendingStoredSummaries.get(userId);
+  if (inflight) {
+    return inflight;
+  }
+
+  const promise = (async () => {
+    const [preference, summary, storedRows] = await Promise.all([
+      getUsagePreference(userId),
+      prisma.userArenaSummary.findUnique({
+        where: { userId },
+      }),
+      prisma.userAchievement.findMany({
+        where: { userId },
+        select: {
+          code: true,
+          awardCount: true,
+          firstAwardedAt: true,
+          lastAwardedAt: true,
+          state: true,
+          updatedAt: true,
+        },
+      }),
+    ]);
+
+    const currentDate = new Date();
+    const storedRecords = toStoredAchievementRecords(storedRows);
+    const metrics = buildStoredSummaryMetrics({
+      timezone: preference.timezone,
+      publicProfileEnabled: preference.publicProfileEnabled ?? false,
+      publicProfileUpdatedAt: preference.updatedAt ?? null,
+      totalTokens: tokenCountToNumber(summary?.totalTokens),
+      totalEstimatedCostUsd: summary?.totalEstimatedCostUsd ?? 0,
+      totalActiveSeconds: summary?.totalActiveSeconds ?? 0,
+      totalSessions: summary?.totalSessions ?? 0,
+      totalActiveDays: summary?.totalActiveDays ?? 0,
+      now: currentDate,
+    });
+    const pageData = buildAchievementsPageDataFromStatuses({
+      metrics,
+      achievements: mergeAchievementRecords(
+        buildAchievementStatuses(metrics),
+        new Map(storedRecords.map((record) => [record.code, record])),
+      ),
+    });
+    const hasNewAchievement = summary
+      ? storedRows.some((row) => row.updatedAt > summary.computedAt)
+      : false;
+    const data = buildAchievementNotificationData(pageData);
+
+    if (summary && !hasNewAchievement) {
+      data.score = summary.score;
+      data.level = summary.level;
+    }
+
+    const isFresh =
+      summary !== null &&
+      !hasNewAchievement &&
+      currentDate.getTime() - summary.computedAt.getTime() <
+        ACHIEVEMENT_SUMMARY_FRESH_MS;
+
+    if (isFresh) {
+      rememberAchievementNotificationData(userId, data);
+    }
+
+    return { data, needsRefresh: !isFresh };
+  })().finally(() => {
+    pendingStoredSummaries.delete(userId);
+  });
+
+  pendingStoredSummaries.set(userId, promise);
+  return promise;
+}
+
 export async function getAchievementNotificationData(
   userId: string,
 ): Promise<AchievementNotificationData> {
-  return buildAchievementNotificationData(
-    await loadAchievementsPageData(userId),
-  );
+  const inflight = pendingNotificationComputations.get(userId);
+  if (inflight) {
+    return inflight;
+  }
+
+  const promise = (async () => {
+    const data = buildAchievementNotificationData(
+      await loadAchievementsPageData(userId),
+    );
+    rememberAchievementNotificationData(userId, data);
+    return data;
+  })().finally(() => {
+    pendingNotificationComputations.delete(userId);
+  });
+
+  pendingNotificationComputations.set(userId, promise);
+  return promise;
+}
+
+/** Reset summary caches and rate limiter for isolated unit tests. */
+export function resetAchievementSummaryState() {
+  achievementSummaryRateLimiter.reset();
+  notificationSummaryCache.clear();
+  pendingStoredSummaries.clear();
+  pendingNotificationComputations.clear();
 }

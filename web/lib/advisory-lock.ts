@@ -11,6 +11,8 @@ export const ADVISORY_LOCK_NAMESPACE = {
   leaderboardFinalize: 2,
   /** One user's usage rows and the leaderboard days derived from them. */
   usageWrite: 3,
+  /** One user's API key active-quota mutations. */
+  usageApiKey: 4,
 } as const;
 
 type AdvisoryLockClient = Pick<Prisma.TransactionClient, "$executeRaw">;
@@ -33,13 +35,14 @@ export async function lockAdvisoryKeys(
   }
 
   await db.$executeRaw(Prisma.sql`
-    SELECT pg_advisory_xact_lock(${namespace}::integer, ordered."key")
-    FROM (
+    WITH ordered AS MATERIALIZED (
       SELECT DISTINCT hashtext(requested."name") AS "key"
       FROM (VALUES ${Prisma.join(
         names.map((name) => Prisma.sql`(${name}::text)`),
       )}) AS requested("name")
       ORDER BY "key"
-    ) AS ordered
+    )
+    SELECT pg_advisory_xact_lock(${namespace}::integer, ordered."key")
+    FROM ordered
   `);
 }

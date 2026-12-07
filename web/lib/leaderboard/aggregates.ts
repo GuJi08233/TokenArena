@@ -1,10 +1,9 @@
+import { randomUUID } from "node:crypto";
 import { prisma } from "@/lib/prisma";
-import {
-  countToPgInteger,
-  tokenCountToBigInt,
-  tokenCountToNumber,
-} from "@/lib/token-counts";
+import { toUtcTimestampLiteral } from "@/lib/sql-timestamp";
+import { countToPgInteger, tokenCountToBigInt } from "@/lib/token-counts";
 import { getLeaderboardEligibleSourceFilter } from "@/lib/usage/sources";
+import { Prisma } from "../../generated/prisma/client";
 import { getShanghaiDateKey, startOfShanghaiDay } from "./date";
 import {
   resolveAffectedSnapshotPeriods,
@@ -12,41 +11,37 @@ import {
 } from "./snapshot";
 
 type LeaderboardAggregateWriteClient = {
+  $executeRaw: typeof prisma.$executeRaw;
   usageBucket: Pick<typeof prisma.usageBucket, "findMany">;
   usageSession: Pick<typeof prisma.usageSession, "findMany">;
-  leaderboardUserDay: Pick<
-    typeof prisma.leaderboardUserDay,
-    "upsert" | "deleteMany"
-  >;
-  leaderboardSnapshot: Pick<
-    typeof prisma.leaderboardSnapshot,
-    "updateMany" | "deleteMany"
-  >;
+  leaderboardUserDay: Pick<typeof prisma.leaderboardUserDay, "deleteMany">;
 };
 
 type LeaderboardAccumulator = {
   statDate: Date;
-  inputTokens: number;
-  outputTokens: number;
-  reasoningTokens: number;
-  cachedTokens: number;
-  cacheCreationTokens: number;
-  totalTokens: number;
+  inputTokens: bigint;
+  outputTokens: bigint;
+  reasoningTokens: bigint;
+  cachedTokens: bigint;
+  cacheCreationTokens: bigint;
+  totalTokens: bigint;
   activeSeconds: number;
   sessions: number;
   messages: number;
   userMessages: number;
 };
 
+const LEADERBOARD_DAY_UPSERT_CHUNK_SIZE = 1_000;
+
 function createAccumulator(statDate: Date): LeaderboardAccumulator {
   return {
     statDate,
-    inputTokens: 0,
-    outputTokens: 0,
-    reasoningTokens: 0,
-    cachedTokens: 0,
-    cacheCreationTokens: 0,
-    totalTokens: 0,
+    inputTokens: BigInt(0),
+    outputTokens: BigInt(0),
+    reasoningTokens: BigInt(0),
+    cachedTokens: BigInt(0),
+    cacheCreationTokens: BigInt(0),
+    totalTokens: BigInt(0),
     activeSeconds: 0,
     sessions: 0,
     messages: 0,
@@ -130,19 +125,33 @@ export async function findExistingSessionStartDates(
  * For a profile visibility change, which affects every board. Reads re-check
  * visibility (`hydrateEntries`), so a profile turning private leaves every
  * board at once; ageing lets one turning public join within the snapshot's
- * minimum lifetime. Deleting the snapshots instead let one account force a
- * full rebuild of every board on each view just by toggling its visibility.
+ * minimum lifetime. Locking candidate rows in deterministic `ORDER BY "id"`
+ * order avoids `40P01` deadlocks across concurrent invalidations.
  */
 export async function ageAllLeaderboardSnapshots(
-  db: Pick<LeaderboardAggregateWriteClient, "leaderboardSnapshot"> = prisma,
+  db: Pick<LeaderboardAggregateWriteClient, "$executeRaw"> = prisma,
   now = new Date(),
 ) {
-  const staleGeneratedAt = resolveStaleSnapshotGeneratedAt(now);
+  const staleLiteral = toUtcTimestampLiteral(
+    resolveStaleSnapshotGeneratedAt(now),
+  );
+  const nowLiteral = toUtcTimestampLiteral(now);
 
-  await db.leaderboardSnapshot.updateMany({
-    where: { generatedAt: { gt: staleGeneratedAt } },
-    data: { generatedAt: staleGeneratedAt },
-  });
+  await db.$executeRaw(Prisma.sql`
+    UPDATE "leaderboard_snapshot" AS snapshot
+    SET
+      "generatedAt" = ${staleLiteral}::timestamp(3),
+      "updatedAt" = ${nowLiteral}::timestamp(3)
+    FROM (
+      SELECT "id"
+      FROM "leaderboard_snapshot"
+      WHERE "generatedAt" > ${staleLiteral}::timestamp(3)
+      ORDER BY "id" ASC
+      FOR UPDATE
+    ) AS target
+    WHERE snapshot."id" = target."id"
+      AND snapshot."generatedAt" > ${staleLiteral}::timestamp(3)
+  `);
 }
 
 /**
@@ -150,11 +159,11 @@ export async function ageAllLeaderboardSnapshots(
  *
  * See `resolveStaleSnapshotGeneratedAt` for why this ages rather than deletes:
  * the snapshot stays serveable for a short floor so a burst of ingests cannot
- * force a full rebuild per request. `ageAllLeaderboardSnapshots` does the
- * same for every period.
+ * force a full rebuild per request. Candidate rows are locked in deterministic
+ * `ORDER BY "id"` order to prevent `40P01` deadlocks under concurrent ingests.
  */
 export async function invalidateLeaderboardSnapshots(
-  db: Pick<LeaderboardAggregateWriteClient, "leaderboardSnapshot"> = prisma,
+  db: Pick<LeaderboardAggregateWriteClient, "$executeRaw"> = prisma,
   input: { dates: Date[]; now?: Date },
 ) {
   const now = input.now ?? new Date();
@@ -164,17 +173,30 @@ export async function invalidateLeaderboardSnapshots(
     return;
   }
 
-  const staleGeneratedAt = resolveStaleSnapshotGeneratedAt(now);
+  const staleLiteral = toUtcTimestampLiteral(
+    resolveStaleSnapshotGeneratedAt(now),
+  );
+  const nowLiteral = toUtcTimestampLiteral(now);
+  const periodLiterals = periods.map(
+    (period) => Prisma.sql`${period}::"LeaderboardSnapshotPeriod"`,
+  );
 
-  await db.leaderboardSnapshot.updateMany({
-    where: {
-      period: { in: periods },
-      // Only pull a snapshot forward to the stale mark, never push an
-      // already-expired one back into the fresh window.
-      generatedAt: { gt: staleGeneratedAt },
-    },
-    data: { generatedAt: staleGeneratedAt },
-  });
+  await db.$executeRaw(Prisma.sql`
+    UPDATE "leaderboard_snapshot" AS snapshot
+    SET
+      "generatedAt" = ${staleLiteral}::timestamp(3),
+      "updatedAt" = ${nowLiteral}::timestamp(3)
+    FROM (
+      SELECT "id"
+      FROM "leaderboard_snapshot"
+      WHERE "period" IN (${Prisma.join(periodLiterals)})
+        AND "generatedAt" > ${staleLiteral}::timestamp(3)
+      ORDER BY "id" ASC
+      FOR UPDATE
+    ) AS target
+    WHERE snapshot."id" = target."id"
+      AND snapshot."generatedAt" > ${staleLiteral}::timestamp(3)
+  `);
 }
 
 export async function recomputeLeaderboardUserDays(
@@ -188,9 +210,14 @@ export async function recomputeLeaderboardUserDays(
     return;
   }
 
-  const sortedDates = input.dates
-    .map((value) => startOfShanghaiDay(value))
-    .sort((left, right) => left.getTime() - right.getTime());
+  const sortedDates = Array.from(
+    new Map(
+      input.dates
+        .map((value) => startOfShanghaiDay(value))
+        .map((statDate) => [statDate.getTime(), statDate] as const),
+    ).values(),
+  ).sort((left, right) => left.getTime() - right.getTime());
+
   const dateRanges: Array<{ gte: Date; lt: Date }> = [];
   for (const statDate of sortedDates) {
     const end = new Date(statDate.getTime());
@@ -251,12 +278,12 @@ export async function recomputeLeaderboardUserDays(
 
   for (const bucket of buckets) {
     const row = ensureAccumulator(rows, bucket.bucketStart);
-    row.inputTokens += tokenCountToNumber(bucket.inputTokens);
-    row.outputTokens += tokenCountToNumber(bucket.outputTokens);
-    row.reasoningTokens += tokenCountToNumber(bucket.reasoningTokens);
-    row.cachedTokens += tokenCountToNumber(bucket.cachedTokens);
-    row.cacheCreationTokens += tokenCountToNumber(bucket.cacheCreationTokens);
-    row.totalTokens += tokenCountToNumber(bucket.totalTokens);
+    row.inputTokens += tokenCountToBigInt(bucket.inputTokens);
+    row.outputTokens += tokenCountToBigInt(bucket.outputTokens);
+    row.reasoningTokens += tokenCountToBigInt(bucket.reasoningTokens);
+    row.cachedTokens += tokenCountToBigInt(bucket.cachedTokens);
+    row.cacheCreationTokens += tokenCountToBigInt(bucket.cacheCreationTokens);
+    row.totalTokens += tokenCountToBigInt(bucket.totalTokens);
   }
 
   for (const session of sessions) {
@@ -267,55 +294,102 @@ export async function recomputeLeaderboardUserDays(
     row.userMessages += session.userMessageCount;
   }
 
-  await Promise.all(
-    sortedDates.map(async (statDate) => {
-      const key = getShanghaiDateKey(statDate);
-      const row = rows.get(key);
+  const datesToDelete: Date[] = [];
+  const rowsToUpsert: LeaderboardAccumulator[] = [];
 
-      if (!row) {
-        await db.leaderboardUserDay.deleteMany({
-          where: {
-            userId: input.userId,
-            statDate,
-          },
-        });
-        return;
-      }
+  for (const statDate of sortedDates) {
+    const key = getShanghaiDateKey(statDate);
+    const row = rows.get(key);
 
-      await db.leaderboardUserDay.upsert({
-        where: {
-          userId_statDate: {
-            userId: input.userId,
-            statDate,
-          },
-        },
-        update: {
-          inputTokens: tokenCountToBigInt(row.inputTokens),
-          outputTokens: tokenCountToBigInt(row.outputTokens),
-          reasoningTokens: tokenCountToBigInt(row.reasoningTokens),
-          cachedTokens: tokenCountToBigInt(row.cachedTokens),
-          cacheCreationTokens: tokenCountToBigInt(row.cacheCreationTokens),
-          totalTokens: tokenCountToBigInt(row.totalTokens),
-          activeSeconds: countToPgInteger(row.activeSeconds),
-          sessions: countToPgInteger(row.sessions),
-          messages: countToPgInteger(row.messages),
-          userMessages: countToPgInteger(row.userMessages),
-        },
-        create: {
-          userId: input.userId,
-          statDate,
-          inputTokens: tokenCountToBigInt(row.inputTokens),
-          outputTokens: tokenCountToBigInt(row.outputTokens),
-          reasoningTokens: tokenCountToBigInt(row.reasoningTokens),
-          cachedTokens: tokenCountToBigInt(row.cachedTokens),
-          cacheCreationTokens: tokenCountToBigInt(row.cacheCreationTokens),
-          totalTokens: tokenCountToBigInt(row.totalTokens),
-          activeSeconds: countToPgInteger(row.activeSeconds),
-          sessions: countToPgInteger(row.sessions),
-          messages: countToPgInteger(row.messages),
-          userMessages: countToPgInteger(row.userMessages),
-        },
-      });
-    }),
-  );
+    if (!row) {
+      datesToDelete.push(statDate);
+    } else {
+      rowsToUpsert.push(row);
+    }
+  }
+
+  if (datesToDelete.length > 0) {
+    await db.leaderboardUserDay.deleteMany({
+      where: {
+        userId: input.userId,
+        statDate: { in: datesToDelete },
+      },
+    });
+  }
+
+  if (rowsToUpsert.length > 0) {
+    const nowLiteral = toUtcTimestampLiteral(new Date());
+
+    for (
+      let offset = 0;
+      offset < rowsToUpsert.length;
+      offset += LEADERBOARD_DAY_UPSERT_CHUNK_SIZE
+    ) {
+      const chunk = rowsToUpsert.slice(
+        offset,
+        offset + LEADERBOARD_DAY_UPSERT_CHUNK_SIZE,
+      );
+      const values = chunk.map(
+        (row) => Prisma.sql`(
+          ${randomUUID()}::text,
+          ${toUtcTimestampLiteral(row.statDate)}::timestamp(3),
+          ${tokenCountToBigInt(row.inputTokens)}::bigint,
+          ${tokenCountToBigInt(row.outputTokens)}::bigint,
+          ${tokenCountToBigInt(row.reasoningTokens)}::bigint,
+          ${tokenCountToBigInt(row.cachedTokens)}::bigint,
+          ${tokenCountToBigInt(row.cacheCreationTokens)}::bigint,
+          ${tokenCountToBigInt(row.totalTokens)}::bigint,
+          ${countToPgInteger(row.activeSeconds)}::integer,
+          ${countToPgInteger(row.sessions)}::integer,
+          ${countToPgInteger(row.messages)}::integer,
+          ${countToPgInteger(row.userMessages)}::integer
+        )`,
+      );
+
+      // react-doctor-disable-next-line react-doctor/async-await-in-loop -- chunks execute sequentially on one transaction connection
+      await db.$executeRaw(Prisma.sql`
+        INSERT INTO "leaderboard_user_day" (
+          "id", "userId", "statDate",
+          "inputTokens", "outputTokens", "reasoningTokens",
+          "cachedTokens", "cacheCreationTokens", "totalTokens",
+          "activeSeconds", "sessions", "messages", "userMessages",
+          "createdAt", "updatedAt"
+        )
+        SELECT
+          v."id",
+          ${input.userId}::text,
+          v."statDate",
+          v."inputTokens",
+          v."outputTokens",
+          v."reasoningTokens",
+          v."cachedTokens",
+          v."cacheCreationTokens",
+          v."totalTokens",
+          v."activeSeconds",
+          v."sessions",
+          v."messages",
+          v."userMessages",
+          ${nowLiteral}::timestamp(3),
+          ${nowLiteral}::timestamp(3)
+        FROM (VALUES ${Prisma.join(values)}) AS v(
+          "id", "statDate",
+          "inputTokens", "outputTokens", "reasoningTokens",
+          "cachedTokens", "cacheCreationTokens", "totalTokens",
+          "activeSeconds", "sessions", "messages", "userMessages"
+        )
+        ON CONFLICT ("userId", "statDate") DO UPDATE SET
+          "inputTokens" = EXCLUDED."inputTokens",
+          "outputTokens" = EXCLUDED."outputTokens",
+          "reasoningTokens" = EXCLUDED."reasoningTokens",
+          "cachedTokens" = EXCLUDED."cachedTokens",
+          "cacheCreationTokens" = EXCLUDED."cacheCreationTokens",
+          "totalTokens" = EXCLUDED."totalTokens",
+          "activeSeconds" = EXCLUDED."activeSeconds",
+          "sessions" = EXCLUDED."sessions",
+          "messages" = EXCLUDED."messages",
+          "userMessages" = EXCLUDED."userMessages",
+          "updatedAt" = EXCLUDED."updatedAt"
+      `);
+    }
+  }
 }

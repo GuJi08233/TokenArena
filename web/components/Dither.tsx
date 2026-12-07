@@ -3,7 +3,8 @@
 import { Canvas, ThreeEvent, useFrame, useThree } from "@react-three/fiber";
 import { EffectComposer, wrapEffect } from "@react-three/postprocessing";
 import { Effect } from "postprocessing";
-import { forwardRef, useEffect, useRef } from "react";
+import type { Ref } from "react";
+import { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 
 const waveVertexShader = `
@@ -157,18 +158,21 @@ class RetroEffectImpl extends Effect {
   }
 }
 
-const RetroEffect = forwardRef<
-  RetroEffectImpl,
-  { colorNum: number; pixelSize: number }
->((props, ref) => {
-  const { colorNum, pixelSize } = props;
-  const WrappedRetroEffect = wrapEffect(RetroEffectImpl);
+const WrappedRetroEffect = wrapEffect(RetroEffectImpl);
+
+function RetroEffect({
+  colorNum,
+  pixelSize,
+  ref,
+}: {
+  colorNum: number;
+  pixelSize: number;
+  ref?: Ref<RetroEffectImpl>;
+}) {
   return (
     <WrappedRetroEffect ref={ref} colorNum={colorNum} pixelSize={pixelSize} />
   );
-});
-
-RetroEffect.displayName = "RetroEffect";
+}
 
 interface WaveUniforms {
   [key: string]: THREE.Uniform<any>;
@@ -325,6 +329,25 @@ export default function Dither({
   enableMouseInteraction = true,
   mouseRadius = 1,
 }: DitherProps) {
+  const [prefersReducedMotion, setPrefersReducedMotion] = useState(false);
+
+  useEffect(() => {
+    const mediaQuery = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+    if (!mediaQuery) {
+      return;
+    }
+
+    setPrefersReducedMotion(mediaQuery.matches);
+    const handleChange = (event: MediaQueryListEvent) => {
+      setPrefersReducedMotion(event.matches);
+    };
+    mediaQuery.addEventListener("change", handleChange);
+
+    return () => {
+      mediaQuery.removeEventListener("change", handleChange);
+    };
+  }, []);
+
   return (
     <Canvas
       className="relative block h-full w-full touch-manipulation"
@@ -336,7 +359,6 @@ export default function Dither({
         depth: true,
         failIfMajorPerformanceCaveat: false,
         powerPreference: "default",
-        preserveDrawingBuffer: true,
         stencil: false,
       }}
     >
@@ -347,7 +369,7 @@ export default function Dither({
         waveColor={waveColor}
         colorNum={colorNum}
         pixelSize={pixelSize}
-        disableAnimation={disableAnimation}
+        disableAnimation={disableAnimation || prefersReducedMotion}
         enableMouseInteraction={enableMouseInteraction}
         mouseRadius={mouseRadius}
       />

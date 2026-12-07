@@ -84,8 +84,16 @@ export const TOKEN_ARENA_LOGO_PATHS = {
     "M452.94 771.59c0 85.16 68.5 154.32 153.4 155.4-55.11-0.31-107.18-13.43-153.4-36.52-114.26-57.1-192.71-175.18-192.71-311.59V193.36c0-53 43.37-96.35 96.35-96.35 53 0 96.35 43.35 96.35 96.35v37.4H667.4c22.42 0 43.1 7.76 59.53 20.73 22.39 17.68 36.83 45.06 36.83 75.63 0 26.51-10.84 50.59-28.3 68.06-17.47 17.46-41.55 28.3-68.06 28.3H452.94v348.11z",
 } as const;
 
+export const MAX_BADGE_LABEL_LENGTH = 64;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: XML 1.0 forbids these C0 control characters
+const XML_ILLEGAL_CONTROL_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g;
+
+function stripXmlControlChars(value: string) {
+  return value.replace(XML_ILLEGAL_CONTROL_CHARS, "");
+}
+
 function escapeXml(value: string) {
-  return value
+  return stripXmlControlChars(value)
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
@@ -323,10 +331,7 @@ async function loadCurrentStreakDays(input: {
   now: Date;
 }) {
   const todayKey = formatDateInput(input.now, input.timezone);
-  const yesterdayKey = formatDateInput(
-    new Date(input.now.getTime() - DAY_MS),
-    input.timezone,
-  );
+  const yesterdayKey = shiftDateKey(todayKey, -1);
 
   if (input.timezone === "Asia/Shanghai") {
     // Leaderboard rows already hold one row per active Shanghai day.
@@ -380,7 +385,7 @@ async function loadCurrentStreakDays(input: {
         ...sessionRows.map((row) => row.firstMessageAt),
       ],
       input.timezone,
-    );
+    ).filter((dayKey) => dayKey <= todayKey);
     const streak = computeCurrentStreak({
       activeDayKeys,
       todayKey,
@@ -407,6 +412,7 @@ async function loadCurrentStreakDays(input: {
 
 export async function getPublicBadgeData(input: {
   username: string;
+  metric?: PublicBadgeMetric;
 }): Promise<PublicBadgeState> {
   const username = normalizeUsername(input.username);
   const user = await prisma.user.findUnique({
@@ -440,59 +446,87 @@ export async function getPublicBadgeData(input: {
   const timezone = user.usagePreference?.timezone ?? "UTC";
   const now = new Date();
   const eligibleSources = getLeaderboardEligibleSourceFilter();
-  const [catalog, modelTotals, currentStreakDays, sessionSummary] =
-    await Promise.all([
-      getPricingCatalog(),
-      prisma.usageBucket.groupBy({
-        by: ["model"],
-        where: { userId: user.id, source: eligibleSources },
-        _sum: {
-          totalTokens: true,
-          inputTokens: true,
-          outputTokens: true,
-          reasoningTokens: true,
-          cachedTokens: true,
-          cacheCreationTokens: true,
-        },
-      }),
-      loadCurrentStreakDays({ userId: user.id, timezone, now }),
-      prisma.usageSession.aggregate({
-        where: { userId: user.id, source: eligibleSources },
-        _sum: {
-          activeSeconds: true,
-          durationSeconds: true,
-        },
-        _count: {
-          _all: true,
-        },
-      }),
-    ]);
+  const metric = input.metric;
+  const needsTokenSumOnly = metric === "tokens";
+  const needsModelPricing = !metric || metric === "cost";
+  const needsStreak = !metric || metric === "streak";
+  const needsSessions =
+    !metric || metric === "active_time" || metric === "total_time";
 
-  let totalTokens = 0;
+  const [
+    tokenAggregate,
+    catalog,
+    modelTotals,
+    currentStreakDays,
+    sessionSummary,
+  ] = await Promise.all([
+    needsTokenSumOnly
+      ? prisma.usageBucket.aggregate({
+          where: { userId: user.id, source: eligibleSources },
+          _sum: { totalTokens: true },
+        })
+      : Promise.resolve(null),
+    needsModelPricing ? getPricingCatalog() : Promise.resolve(null),
+    needsModelPricing
+      ? prisma.usageBucket.groupBy({
+          by: ["model"],
+          where: { userId: user.id, source: eligibleSources },
+          _sum: {
+            totalTokens: true,
+            inputTokens: true,
+            outputTokens: true,
+            reasoningTokens: true,
+            cachedTokens: true,
+            cacheCreationTokens: true,
+          },
+        })
+      : Promise.resolve([]),
+    needsStreak
+      ? loadCurrentStreakDays({ userId: user.id, timezone, now })
+      : Promise.resolve(0),
+    needsSessions
+      ? prisma.usageSession.aggregate({
+          where: { userId: user.id, source: eligibleSources },
+          _sum: {
+            activeSeconds: true,
+            durationSeconds: true,
+          },
+          _count: {
+            _all: true,
+          },
+        })
+      : Promise.resolve(null),
+  ]);
+
+  let totalTokens = tokenAggregate
+    ? tokenCountToNumber(tokenAggregate._sum.totalTokens)
+    : 0;
   let estimatedCostUsd = 0;
 
-  for (const row of modelTotals) {
-    const normalized = {
-      totalTokens: tokenCountToNumber(row._sum.totalTokens),
-      inputTokens: tokenCountToNumber(row._sum.inputTokens),
-      outputTokens: tokenCountToNumber(row._sum.outputTokens),
-      reasoningTokens: tokenCountToNumber(row._sum.reasoningTokens),
-      cachedTokens: tokenCountToNumber(row._sum.cachedTokens),
-      cacheCreationTokens: tokenCountToNumber(row._sum.cacheCreationTokens),
-    };
+  if (needsModelPricing) {
+    for (const row of modelTotals) {
+      const normalized = {
+        totalTokens: tokenCountToNumber(row._sum.totalTokens),
+        inputTokens: tokenCountToNumber(row._sum.inputTokens),
+        outputTokens: tokenCountToNumber(row._sum.outputTokens),
+        reasoningTokens: tokenCountToNumber(row._sum.reasoningTokens),
+        cachedTokens: tokenCountToNumber(row._sum.cachedTokens),
+        cacheCreationTokens: tokenCountToNumber(row._sum.cacheCreationTokens),
+      };
 
-    totalTokens += normalized.totalTokens;
-    estimatedCostUsd += estimateBucketCostUsd(
-      {
-        model: row.model,
-        inputTokens: normalized.inputTokens,
-        outputTokens: normalized.outputTokens,
-        reasoningTokens: normalized.reasoningTokens,
-        cachedTokens: normalized.cachedTokens,
-        cacheCreationTokens: normalized.cacheCreationTokens ?? 0,
-      },
-      catalog,
-    );
+      totalTokens += normalized.totalTokens;
+      estimatedCostUsd += estimateBucketCostUsd(
+        {
+          model: row.model,
+          inputTokens: normalized.inputTokens,
+          outputTokens: normalized.outputTokens,
+          reasoningTokens: normalized.reasoningTokens,
+          cachedTokens: normalized.cachedTokens,
+          cacheCreationTokens: normalized.cacheCreationTokens ?? 0,
+        },
+        catalog,
+      );
+    }
   }
 
   return {
@@ -502,9 +536,9 @@ export async function getPublicBadgeData(input: {
       publicProfileEnabled: true,
       totalTokens,
       estimatedCostUsd,
-      activeSeconds: sessionSummary._sum.activeSeconds ?? 0,
-      totalSeconds: sessionSummary._sum.durationSeconds ?? 0,
-      sessions: sessionSummary._count._all,
+      activeSeconds: sessionSummary?._sum.activeSeconds ?? 0,
+      totalSeconds: sessionSummary?._sum.durationSeconds ?? 0,
+      sessions: sessionSummary?._count._all ?? 0,
       currentStreakDays,
     },
   };
@@ -543,7 +577,13 @@ export function renderBadgeSvg(
     state.kind === "ok"
       ? getMetricValue(state.data, config.metric)
       : "unavailable";
-  const label = config.label?.trim() || getMetricLabel(config.metric);
+  const sanitizedLabel = config.label
+    ? stripXmlControlChars(config.label)
+        .trim()
+        .slice(0, MAX_BADGE_LABEL_LENGTH)
+        .trim()
+    : "";
+  const label = sanitizedLabel || getMetricLabel(config.metric);
 
   // Neutral palette aligned with web/app/globals.css (:root / .dark), hex for SVG portability.
   const palette =

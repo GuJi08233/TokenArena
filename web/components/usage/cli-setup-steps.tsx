@@ -1,5 +1,6 @@
-import { getTranslations } from "next-intl/server";
+import { getLocale, getTranslations } from "next-intl/server";
 import type { ReactNode } from "react";
+import { defaultLocale } from "@/lib/i18n";
 import { getRequestOrigin } from "@/lib/request-origin";
 import {
   getApiUrl,
@@ -16,12 +17,13 @@ type CliSetupStepsProps = {
 
 /** Key → install/update → init steps, shared by the empty state and the persistent setup section. */
 export async function CliSetupSteps({ step1Action }: CliSetupStepsProps) {
-  const [t, origin] = await Promise.all([
+  const [t, origin, locale] = await Promise.all([
     getTranslations("usage.emptyState"),
     getRequestOrigin(),
+    getLocale().catch(() => defaultLocale),
   ]);
   const apiUrl = getApiUrl(origin);
-  const initGuide = getDetailedInitGuide(apiUrl);
+  const initGuide = getDetailedInitGuide(apiUrl, locale);
 
   return (
     <ol className="list-inside list-decimal space-y-3 pl-6 text-sm text-muted-foreground sm:pl-8">
@@ -30,17 +32,15 @@ export async function CliSetupSteps({ step1Action }: CliSetupStepsProps) {
 
       {/* step2 */}
       <li className="space-y-2">
-        {t("step2")}
-        <br />
+        <span>{t("step2")}</span>
+        <UsageEmptyCopyableCommand command={USAGE_EMPTY_INSTALL_COMMAND} />
       </li>
-      <UsageEmptyCopyableCommand command={USAGE_EMPTY_INSTALL_COMMAND} />
 
       {/* step3 */}
       <li className="space-y-2">
-        {t("step3")}
-        <br />
+        <span>{t("step3")}</span>
+        <UsageEmptyCopyableCommand command={initGuide} />
       </li>
-      <UsageEmptyCopyableCommand command={initGuide} />
     </ol>
   );
 }

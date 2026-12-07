@@ -166,6 +166,44 @@ export function normalizePricingCost(
   return hasAnyTokenRate ? normalized : null;
 }
 
+function extractSnapshotSortDate(value: string): number {
+  const ymdDashed = /-20(\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.exec(
+    value,
+  );
+  if (ymdDashed) {
+    return Number(`20${ymdDashed[1]}${ymdDashed[2]}${ymdDashed[3]}`);
+  }
+
+  const ymdCompact = /-20(\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])$/.exec(
+    value,
+  );
+  if (ymdCompact) {
+    return Number(`20${ymdCompact[1]}${ymdCompact[2]}${ymdCompact[3]}`);
+  }
+
+  const myDashed = /-(0[1-9]|1[0-2])-(20\d{2})$/.exec(value);
+  if (myDashed) {
+    return Number(`${myDashed[2]}${myDashed[1]}00`);
+  }
+
+  const shortYmd = /-(2\d)(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])$/.exec(value);
+  if (shortYmd) {
+    return Number(`20${shortYmd[1]}${shortYmd[2]}${shortYmd[3]}`);
+  }
+
+  const shortYm = /-(2[3-9])(0[1-9]|1[0-2])$/.exec(value);
+  if (shortYm) {
+    return Number(`20${shortYm[1]}${shortYm[2]}00`);
+  }
+
+  const shortMd = /-(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])$/.exec(value);
+  if (shortMd) {
+    return Number(`${shortMd[1]}${shortMd[2]}`);
+  }
+
+  return 0;
+}
+
 export function createPricingCatalogSnapshot(
   payload: RawCatalogPayload,
   providerIds?: ReadonlySet<string>,
@@ -195,14 +233,17 @@ export function createPricingCatalogSnapshot(
     const rawModels = providerValue.models;
 
     if (rawModels && typeof rawModels === "object") {
-      const parsedEntries: Array<{
+      type ParsedEntry = {
         lookupKey: string;
         modelId: string;
         modelNameOverride: string | null;
         cost: PricingCost | null;
         canonicalKey: string | null;
         deprecated: boolean;
-      }> = [];
+      };
+
+      const parsedEntries: ParsedEntry[] = [];
+      const indexByLookupKey = new Map<string, number>();
 
       for (const [modelKey, modelValue] of Object.entries(rawModels)) {
         if (!modelValue || typeof modelValue !== "object") {
@@ -226,17 +267,42 @@ export function createPricingCatalogSnapshot(
           ? (rawCanonical.split("/").at(-1) ?? "")
           : rawCanonical;
         const canonicalKey = normalizeModelLookupKey(canonicalSegment) || null;
-
-        serializedModels.push([lookupKey, modelId, modelNameOverride, cost]);
-        seenLookupKeys.add(lookupKey);
-        parsedEntries.push({
+        const deprecated = modelValue.status === "deprecated";
+        const nextEntry: ParsedEntry = {
           lookupKey,
           modelId,
           modelNameOverride,
           cost,
           canonicalKey,
-          deprecated: modelValue.status === "deprecated",
-        });
+          deprecated,
+        };
+
+        const existingIndex = indexByLookupKey.get(lookupKey);
+        if (existingIndex === undefined) {
+          indexByLookupKey.set(lookupKey, serializedModels.length);
+          serializedModels.push([lookupKey, modelId, modelNameOverride, cost]);
+          seenLookupKeys.add(lookupKey);
+          parsedEntries.push(nextEntry);
+          continue;
+        }
+
+        const existingEntry = parsedEntries[existingIndex];
+        const shouldReplace =
+          existingEntry !== undefined &&
+          ((existingEntry.cost === null && cost !== null) ||
+            ((existingEntry.cost !== null) === (cost !== null) &&
+              existingEntry.deprecated &&
+              !deprecated));
+
+        if (shouldReplace) {
+          serializedModels[existingIndex] = [
+            lookupKey,
+            modelId,
+            modelNameOverride,
+            cost,
+          ];
+          parsedEntries[existingIndex] = nextEntry;
+        }
       }
 
       // Secondary aliases (canonical_model_id and date-stripped base names)
@@ -255,13 +321,20 @@ export function createPricingCatalogSnapshot(
           return rightActive - leftActive;
         }
 
+        const leftDate =
+          extractSnapshotSortDate(left.lookupKey) ||
+          extractSnapshotSortDate(left.canonicalKey ?? "");
+        const rightDate =
+          extractSnapshotSortDate(right.lookupKey) ||
+          extractSnapshotSortDate(right.canonicalKey ?? "");
+        if (rightDate !== leftDate) {
+          return rightDate - leftDate;
+        }
+
         return right.lookupKey.localeCompare(left.lookupKey);
       });
 
-      const registerAlias = (
-        aliasKey: string | null,
-        entry: (typeof parsedEntries)[number],
-      ) => {
+      const registerAlias = (aliasKey: string | null, entry: ParsedEntry) => {
         if (!aliasKey || seenLookupKeys.has(aliasKey)) {
           return;
         }
@@ -315,6 +388,11 @@ export function hydratePricingCatalogSnapshot(
       cost,
     ] of serializedModels) {
       if (!lookupKey || !modelId) {
+        continue;
+      }
+
+      const existing = modelsByLower.get(lookupKey);
+      if (existing && existing.cost !== null && cost === null) {
         continue;
       }
 
@@ -590,6 +668,17 @@ export async function fetchPricingCatalogSnapshot(): Promise<SerializedPricingCa
   );
 }
 
+export const PRICING_CATALOG_FAILURE_COOLDOWN_MS = 60_000;
+
+let pricingCatalogFailureCooldownUntil = 0;
+let inflightPricingCatalogLoad: Promise<PricingCatalog | null> | null = null;
+
+/** Reset the in-process upstream failure cooldown (intended for unit tests). */
+export function resetPricingCatalogFailureCooldown() {
+  pricingCatalogFailureCooldownUntil = 0;
+  inflightPricingCatalogLoad = null;
+}
+
 const getCachedPricingCatalogSnapshot = unstable_cache(
   fetchPricingCatalogSnapshot,
   [PRICING_CATALOG_CACHE_KEY],
@@ -598,15 +687,38 @@ const getCachedPricingCatalogSnapshot = unstable_cache(
   },
 );
 
-export const getPricingCatalog = cache(
-  async (): Promise<PricingCatalog | null> => {
+async function loadPricingCatalogWithCircuitBreaker(): Promise<PricingCatalog | null> {
+  if (Date.now() < pricingCatalogFailureCooldownUntil) {
+    return null;
+  }
+
+  if (inflightPricingCatalogLoad) {
+    return inflightPricingCatalogLoad;
+  }
+
+  const loadPromise = (async (): Promise<PricingCatalog | null> => {
     try {
-      return hydratePricingCatalogSnapshot(
-        await getCachedPricingCatalogSnapshot(),
-      );
+      const snapshot = await getCachedPricingCatalogSnapshot();
+      pricingCatalogFailureCooldownUntil = 0;
+      return hydratePricingCatalogSnapshot(snapshot);
     } catch (error) {
+      pricingCatalogFailureCooldownUntil =
+        Date.now() + PRICING_CATALOG_FAILURE_COOLDOWN_MS;
       console.error("Failed to load the pricing catalog", { error });
       return null;
     }
+  })();
+
+  inflightPricingCatalogLoad = loadPromise;
+  return loadPromise.finally(() => {
+    if (inflightPricingCatalogLoad === loadPromise) {
+      inflightPricingCatalogLoad = null;
+    }
+  });
+}
+
+export const getPricingCatalog = cache(
+  async (): Promise<PricingCatalog | null> => {
+    return loadPricingCatalogWithCircuitBreaker();
   },
 );

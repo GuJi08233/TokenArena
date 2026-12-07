@@ -274,7 +274,7 @@ describe("achievement synchronization", () => {
 
     const [lock] = rawStatements();
     expect(lock?.sql).toContain("pg_advisory_xact_lock");
-    expect(lock?.values).toEqual([1, "user-1"]);
+    expect(lock?.values).toEqual(["user-1", 1]);
     expect(mocks.tx.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(
       mocks.tx.userAchievement.findMany.mock.invocationCallOrder[0],
     );

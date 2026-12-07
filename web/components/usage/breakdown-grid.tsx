@@ -3,7 +3,7 @@
 import dynamic from "next/dynamic";
 import { useSearchParams } from "next/navigation";
 import { useLocale, useTranslations } from "next-intl";
-import { Suspense, useState } from "react";
+import { Suspense, useMemo, useState } from "react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -259,9 +259,13 @@ function BreakdownGridInner({
 
   const metric: BreakdownMetric =
     metricView === "cost" ? "estimatedCostUsd" : "totalTokens";
-  const visibleCards = dimensions
-    ? cards.filter((card) => dimensions.includes(card.key))
-    : cards;
+  const visibleCards = useMemo(
+    () =>
+      dimensions
+        ? cards.filter((card) => dimensions.includes(card.key))
+        : cards,
+    [dimensions],
+  );
   const isDevicesAndProjectsOnly =
     visibleCards.length === 2 &&
     visibleCards.every(
@@ -275,6 +279,25 @@ function BreakdownGridInner({
       buildUsageHref(searchParams.toString(), { [filterKey]: nextValue }),
     );
   };
+
+  const othersLabel = t("others");
+  const cardItems = useMemo(
+    () =>
+      visibleCards.map((card) => {
+        const rows = getDisplayRows(
+          sortRowsByMetric(breakdowns[card.key], metric),
+          othersLabel,
+        );
+        const chartData = toChartData(rows, metric, locale);
+        return {
+          card,
+          chartData,
+          chartHeight: Math.max(chartData.length * 40 + 20, 196),
+          hasMetricData: chartData.some((row) => row.value > 0),
+        };
+      }),
+    [breakdowns, locale, metric, othersLabel, visibleCards],
+  );
 
   return (
     <CollapsibleSection
@@ -295,6 +318,7 @@ function BreakdownGridInner({
                 key={view.value}
                 type="button"
                 size="xs"
+                aria-pressed={isActive}
                 variant={isActive ? "secondary" : "ghost"}
                 className={cn(
                   "h-6 rounded-md px-2 text-xs font-medium",
@@ -312,14 +336,7 @@ function BreakdownGridInner({
       }
     >
       <div className="grid gap-3 md:grid-cols-2">
-        {visibleCards.map((card) => {
-          const rows = getDisplayRows(
-            sortRowsByMetric(breakdowns[card.key], metric),
-            t("others"),
-          );
-          const chartData = toChartData(rows, metric, locale);
-          const chartHeight = Math.max(chartData.length * 40 + 20, 196);
-          const hasMetricData = chartData.some((row) => row.value > 0);
+        {cardItems.map(({ card, chartData, chartHeight, hasMetricData }) => {
           const filterKey = FILTER_KEY_BY_BREAKDOWN[card.key];
           const selectedKeys = activeFilters?.[filterKey] ?? [];
 

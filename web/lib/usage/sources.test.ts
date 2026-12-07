@@ -84,23 +84,27 @@ describe("Snow read-side grouping", () => {
     }
   });
 
-  it("excludes muse from leaderboard-eligible sources while keeping all other official tools", () => {
-    expect(LEADERBOARD_EXCLUDED_TOOL_SOURCES).toEqual(["muse"]);
+  it("excludes muse and qodercli from leaderboard-eligible sources while keeping all other official tools", () => {
+    expect(LEADERBOARD_EXCLUDED_TOOL_SOURCES).toEqual(["muse", "qodercli"]);
+    const excluded = new Set<string>(LEADERBOARD_EXCLUDED_TOOL_SOURCES);
     expect(LEADERBOARD_ELIGIBLE_TOOL_SOURCES).toEqual(
-      OFFICIAL_TOOL_SOURCES.filter((id) => id !== "muse"),
+      OFFICIAL_TOOL_SOURCES.filter((id) => !excluded.has(id)),
     );
     expect(LEADERBOARD_ELIGIBLE_TOOL_SOURCES).toHaveLength(
       SUPPORTED_TOOLS.length - LEADERBOARD_EXCLUDED_TOOL_SOURCES.length,
     );
     expect(isOfficialToolSource("muse")).toBe(true);
+    expect(isOfficialToolSource("qodercli")).toBe(true);
     expect(isLeaderboardEligibleSource("muse")).toBe(false);
+    expect(isLeaderboardEligibleSource("qodercli")).toBe(false);
     expect(getLeaderboardEligibleSourceFilter()).toEqual({
       in: [...LEADERBOARD_ELIGIBLE_TOOL_SOURCES],
     });
     expect(getLeaderboardEligibleSourceFilter().in).not.toContain("muse");
+    expect(getLeaderboardEligibleSourceFilter().in).not.toContain("qodercli");
 
     for (const tool of SUPPORTED_TOOLS) {
-      expect(isLeaderboardEligibleSource(tool.id)).toBe(tool.id !== "muse");
+      expect(isLeaderboardEligibleSource(tool.id)).toBe(!excluded.has(tool.id));
     }
     for (const custom of ["", "custom-bot", "my-script", "seed", "unknown"]) {
       expect(isLeaderboardEligibleSource(custom)).toBe(false);

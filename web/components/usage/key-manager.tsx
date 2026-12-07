@@ -1,9 +1,9 @@
 "use client";
 
-import { Copy, Pencil, Plus, Power, Trash2 } from "lucide-react";
+import { Check, Copy, Pencil, Plus, Power, Trash2, X } from "lucide-react";
 import { useSearchParams } from "next/navigation";
 import { useLocale, useTranslations } from "next-intl";
-import { Suspense, useEffect, useReducer, useState } from "react";
+import { Suspense, useEffect, useReducer, useRef, useState } from "react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -24,6 +24,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { usePathname, useRouter } from "@/i18n/navigation";
+import { formatDateTime } from "@/lib/usage/format";
 import { SETTINGS_CLI_KEY_CREATE_QUERY } from "@/lib/usage/settings-routes";
 import type { UsageApiKeyStatus } from "@/lib/usage/types";
 import { cn } from "@/lib/utils";
@@ -44,6 +45,7 @@ type DialogState = {
   isCreateOpen: boolean;
   renameTarget: UsageKeyRecord | null;
   deleteTarget: UsageKeyRecord | null;
+  dialogError: string | null;
   deleteError: string | null;
   pendingKeyId: string | null;
   isDialogPending: boolean;
@@ -57,6 +59,7 @@ type DialogAction =
   | { type: "CLOSE_DELETE" }
   | { type: "START_DIALOG" }
   | { type: "FINISH_DIALOG" }
+  | { type: "SET_DIALOG_ERROR"; error: string | null }
   | { type: "SET_PENDING_KEY"; keyId: string | null }
   | { type: "SET_DELETE_ERROR"; error: string | null };
 
@@ -64,6 +67,7 @@ const initialDialogState: DialogState = {
   isCreateOpen: false,
   renameTarget: null,
   deleteTarget: null,
+  dialogError: null,
   deleteError: null,
   pendingKeyId: null,
   isDialogPending: false,
@@ -72,19 +76,21 @@ const initialDialogState: DialogState = {
 function dialogReducer(state: DialogState, action: DialogAction): DialogState {
   switch (action.type) {
     case "OPEN_CREATE":
-      return { ...state, isCreateOpen: true };
+      return { ...state, isCreateOpen: true, dialogError: null };
     case "CLOSE_CREATE":
-      return { ...state, isCreateOpen: false };
+      return { ...state, isCreateOpen: false, dialogError: null };
     case "SET_RENAME_TARGET":
-      return { ...state, renameTarget: action.target };
+      return { ...state, renameTarget: action.target, dialogError: null };
     case "OPEN_DELETE":
       return { ...state, deleteTarget: action.target, deleteError: null };
     case "CLOSE_DELETE":
       return { ...state, deleteTarget: null, deleteError: null };
     case "START_DIALOG":
-      return { ...state, isDialogPending: true };
+      return { ...state, isDialogPending: true, dialogError: null };
     case "FINISH_DIALOG":
       return { ...state, isDialogPending: false };
+    case "SET_DIALOG_ERROR":
+      return { ...state, dialogError: action.error };
     case "SET_PENDING_KEY":
       return { ...state, pendingKeyId: action.keyId };
     case "SET_DELETE_ERROR":
@@ -96,6 +102,7 @@ function dialogReducer(state: DialogState, action: DialogAction): DialogState {
 
 type KeyManagerProps = {
   initialKeys: UsageKeyRecord[];
+  timezone?: string;
   variant?: "page" | "dialog";
   /** Hide the card title when the parent already shows a section heading (e.g. settings layout). */
   omitCardTitle?: boolean;
@@ -117,6 +124,7 @@ const activeBadgeClassName =
 
 export function KeyManager({
   initialKeys,
+  timezone = "UTC",
   variant = "page",
   omitCardTitle = false,
   sectionHeading,
@@ -125,6 +133,7 @@ export function KeyManager({
     <Suspense fallback={null}>
       <KeyManagerInner
         initialKeys={initialKeys}
+        timezone={timezone}
         variant={variant}
         omitCardTitle={omitCardTitle}
         sectionHeading={sectionHeading}
@@ -135,6 +144,7 @@ export function KeyManager({
 
 function KeyManagerInner({
   initialKeys,
+  timezone = "UTC",
   variant = "page",
   omitCardTitle = false,
   sectionHeading,
@@ -148,11 +158,14 @@ function KeyManagerInner({
   const [keys, setKeys] = useState(initialKeys);
   const [error, setError] = useState<string | null>(null);
   const [rawKey, setRawKey] = useState<string | null>(null);
+  const [copiedRawKey, setCopiedRawKey] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [dialog, dispatch] = useReducer(dialogReducer, initialDialogState);
   const {
     isCreateOpen,
     renameTarget,
     deleteTarget,
+    dialogError,
     deleteError,
     pendingKeyId,
     isDialogPending,
@@ -160,6 +173,14 @@ function KeyManagerInner({
   const isDialog = variant === "dialog";
   const isDeletePending =
     deleteTarget != null && pendingKeyId === deleteTarget.id;
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (
@@ -188,10 +209,18 @@ function KeyManagerInner({
       },
     });
 
-    const payload = await response.json();
+    const payload = (await response.json().catch(() => null)) as
+      | (T & { error?: unknown })
+      | null;
 
     if (!response.ok) {
-      throw new Error(payload.error ?? t("requestFailed"));
+      throw new Error(
+        typeof payload?.error === "string" ? payload.error : t("requestFailed"),
+      );
+    }
+
+    if (!payload) {
+      throw new Error(t("requestFailed"));
     }
 
     return payload as T;
@@ -204,9 +233,27 @@ function KeyManagerInner({
 
     try {
       await navigator.clipboard.writeText(rawKey);
+      setCopiedRawKey(true);
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = setTimeout(() => {
+        setCopiedRawKey(false);
+        copyTimerRef.current = null;
+      }, 2000);
     } catch {
+      setCopiedRawKey(false);
       setError(t("copyFailed"));
     }
+  };
+
+  const dismissRawKey = () => {
+    if (copyTimerRef.current !== null) {
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+    setCopiedRawKey(false);
+    setRawKey(null);
   };
 
   const toggleStatus = async (key: UsageKeyRecord) => {
@@ -281,14 +328,15 @@ function KeyManagerInner({
       );
 
       setKeys((current) => [response.key, ...current]);
+      setCopiedRawKey(false);
       setRawKey(response.rawKey);
       dispatch({ type: "CLOSE_CREATE" });
     } catch (requestError) {
-      setError(
+      const message =
         requestError instanceof Error
           ? requestError.message
-          : t("createFailed"),
-      );
+          : t("createFailed");
+      dispatch({ type: "SET_DIALOG_ERROR", error: message });
     } finally {
       dispatch({ type: "FINISH_DIALOG" });
     }
@@ -318,18 +366,18 @@ function KeyManagerInner({
       );
       dispatch({ type: "SET_RENAME_TARGET", target: null });
     } catch (requestError) {
-      setError(
+      const message =
         requestError instanceof Error
           ? requestError.message
-          : t("renameFailed"),
-      );
+          : t("renameFailed");
+      dispatch({ type: "SET_DIALOG_ERROR", error: message });
     } finally {
       dispatch({ type: "FINISH_DIALOG" });
     }
   };
 
   const formatTimestamp = (value: string | null) =>
-    value ? new Date(value).toLocaleString(locale) : t("table.never");
+    value ? formatDateTime(value, timezone, locale) : t("table.never");
 
   const createKeyButton = (
     <Button
@@ -382,23 +430,46 @@ function KeyManagerInner({
         ) : null}
 
         {rawKey ? (
-          <div className="space-y-3 rounded-lg bg-muted/30 p-4">
+          <div
+            data-clarity-mask="true"
+            className="space-y-3 rounded-lg bg-muted/30 p-4"
+          >
             <div className="flex flex-wrap items-center justify-between gap-3">
               <p className="min-w-0 text-sm text-muted-foreground">
                 {t("copyShownOnce")}
               </p>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className={cn("shrink-0", mutedControlClassName)}
-                onClick={copyRawKey}
-              >
-                <Copy />
-                {t("copyKey")}
-              </Button>
+              <div className="flex shrink-0 items-center gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className={cn("shrink-0", mutedControlClassName)}
+                  onClick={copyRawKey}
+                >
+                  {copiedRawKey ? (
+                    <Check className="text-emerald-600 dark:text-emerald-400" />
+                  ) : (
+                    <Copy />
+                  )}
+                  {copiedRawKey ? t("copied") : t("copyKey")}
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="shrink-0 text-muted-foreground hover:text-foreground"
+                  onClick={dismissRawKey}
+                >
+                  <X />
+                  {t("dismissKey")}
+                </Button>
+              </div>
             </div>
-            <code className="block overflow-x-auto rounded-lg border border-border/60 bg-background px-3 py-2 text-xs text-foreground">
+            <code
+              data-clarity-mask="true"
+              translate="no"
+              className="block overflow-x-auto rounded-lg border border-border/60 bg-background px-3 py-2 text-xs text-foreground"
+            >
               {rawKey}
             </code>
           </div>
@@ -539,6 +610,7 @@ function KeyManagerInner({
         onOpenChange={(open) =>
           dispatch(open ? { type: "OPEN_CREATE" } : { type: "CLOSE_CREATE" })
         }
+        error={isCreateOpen ? dialogError : null}
         pending={isDialogPending}
         onSubmit={createKey}
       />
@@ -551,6 +623,7 @@ function KeyManagerInner({
           }
         }}
         initialName={renameTarget?.name}
+        error={renameTarget ? dialogError : null}
         pending={isDialogPending}
         onSubmit={renameKey}
       />

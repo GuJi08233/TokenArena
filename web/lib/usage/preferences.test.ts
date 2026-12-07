@@ -208,6 +208,9 @@ describe("updateUsagePreference", () => {
     const result = await updateUsagePreference("user_123", { locale: "zh" });
 
     expect(result).toEqual({ ...existing, locale: "zh" });
+    expect(mocks.prismaTransaction).toHaveBeenCalledWith(expect.any(Function), {
+      timeout: expect.any(Number),
+    });
     expect(mocks.usagePreferenceCreate).not.toHaveBeenCalled();
     expect(mocks.ageAllLeaderboardSnapshots).not.toHaveBeenCalled();
   });

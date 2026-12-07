@@ -36,8 +36,8 @@ export function AuthShell({
   return (
     <div className="relative min-h-screen-ios">
       {background}
-      <main className="relative z-10 flex min-h-screen-ios flex-col">
-        <div className="flex flex-1 flex-col items-center justify-center p-4">
+      <div className="relative z-10 flex min-h-screen-ios flex-col">
+        <main className="flex flex-1 flex-col items-center justify-center p-4">
           <div
             className={`w-full max-w-md ${heroTitle ? "space-y-5" : "space-y-3"}`}
           >
@@ -51,16 +51,20 @@ export function AuthShell({
             ) : null}
             <Card className="w-full">
               <CardHeader>
-                {heroTitle ? null : <CardTitle>{title}</CardTitle>}
+                {heroTitle ? null : (
+                  <CardTitle>
+                    <h1>{title}</h1>
+                  </CardTitle>
+                )}
                 <CardDescription>{description}</CardDescription>
               </CardHeader>
               <CardContent>{children}</CardContent>
             </Card>
             {cardFooter ? cardFooter : null}
           </div>
-        </div>
+        </main>
         <AppFooter actions={footerActions} />
-      </main>
+      </div>
     </div>
   );
 }

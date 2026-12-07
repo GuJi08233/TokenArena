@@ -115,17 +115,19 @@ export default async function PeoplePage({
   searchParams,
 }: PeoplePageProps) {
   const { locale } = await params;
-  const [viewer, t, tNetwork, tCard, tTags] = await Promise.all([
-    getOptionalSession(),
-    getTranslations({ locale, namespace: "social.people" }),
-    getTranslations({
-      locale,
-      namespace: "social.network",
-    }),
-    getTranslations({ locale, namespace: "social.card" }),
-    getTranslations({ locale, namespace: "social.tags" }),
-  ]);
-  const resolvedSearchParams = searchParams ? await searchParams : undefined;
+  const [viewer, resolvedSearchParams, t, tNetwork, tCard, tTags, tCommon] =
+    await Promise.all([
+      getOptionalSession(),
+      searchParams ?? Promise.resolve(undefined),
+      getTranslations({ locale, namespace: "social.people" }),
+      getTranslations({
+        locale,
+        namespace: "social.network",
+      }),
+      getTranslations({ locale, namespace: "social.card" }),
+      getTranslations({ locale, namespace: "social.tags" }),
+      getTranslations({ locale, namespace: "common" }),
+    ]);
   const query = firstValue(resolvedSearchParams?.query)?.trim() ?? "";
   const tab = normalizePeopleTab(
     firstValue(resolvedSearchParams?.tab),
@@ -134,52 +136,83 @@ export default async function PeoplePage({
   const pageSize = PEOPLE_PAGE_SIZE;
   const pageParam = firstValue(resolvedSearchParams?.page);
   const currentPage = normalizePositiveInteger(pageParam, 1);
+  const initialOffset = (currentPage - 1) * pageSize;
 
   const peopleData = await (async () => {
     if (tab === "following" && viewer) {
       const input = { viewerUserId: viewer.user.id, query };
-      const totalCount = await countFollowingProfiles(input);
+      const [totalCount, initialProfiles] = await Promise.all([
+        countFollowingProfiles(input),
+        listFollowingProfiles({
+          ...input,
+          offset: initialOffset,
+          limit: pageSize,
+        }),
+      ]);
       const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
       const validPage = Math.min(currentPage, totalPages);
 
       return {
         totalCount,
-        profiles: await listFollowingProfiles({
-          ...input,
-          offset: (validPage - 1) * pageSize,
-          limit: pageSize,
-        }),
+        profiles:
+          validPage === currentPage
+            ? initialProfiles
+            : await listFollowingProfiles({
+                ...input,
+                offset: (validPage - 1) * pageSize,
+                limit: pageSize,
+              }),
       };
     }
 
     if (tab === "followers" && viewer) {
       const input = { viewerUserId: viewer.user.id, query };
-      const totalCount = await countFollowerProfiles(input);
+      const [totalCount, initialProfiles] = await Promise.all([
+        countFollowerProfiles(input),
+        listFollowerProfiles({
+          ...input,
+          offset: initialOffset,
+          limit: pageSize,
+        }),
+      ]);
       const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
       const validPage = Math.min(currentPage, totalPages);
 
       return {
         totalCount,
-        profiles: await listFollowerProfiles({
-          ...input,
-          offset: (validPage - 1) * pageSize,
-          limit: pageSize,
-        }),
+        profiles:
+          validPage === currentPage
+            ? initialProfiles
+            : await listFollowerProfiles({
+                ...input,
+                offset: (validPage - 1) * pageSize,
+                limit: pageSize,
+              }),
       };
     }
 
-    const totalCount = await countPublicProfiles({
+    const publicInput = {
       query,
       viewerUserId: viewer?.user.id ?? null,
-    });
+    };
+    const [totalCount, initialProfiles] = await Promise.all([
+      countPublicProfiles(publicInput),
+      searchPublicProfiles({
+        ...publicInput,
+        offset: initialOffset,
+        limit: pageSize,
+      }),
+    ]);
     const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
     const validPage = Math.min(currentPage, totalPages);
-    const profiles = await searchPublicProfiles({
-      query,
-      viewerUserId: viewer?.user.id ?? null,
-      offset: (validPage - 1) * pageSize,
-      limit: pageSize,
-    });
+    const profiles =
+      validPage === currentPage
+        ? initialProfiles
+        : await searchPublicProfiles({
+            ...publicInput,
+            offset: (validPage - 1) * pageSize,
+            limit: pageSize,
+          });
 
     return {
       totalCount,
@@ -292,6 +325,7 @@ export default async function PeoplePage({
               name="query"
               defaultValue={query}
               placeholder={t("searchPlaceholder")}
+              aria-label={t("searchPlaceholder")}
               className="w-full sm:w-72"
             />
             <Button type="submit" size="icon" aria-label={t("search")}>
@@ -326,13 +360,22 @@ export default async function PeoplePage({
             </div>
             {totalPages > 1 ? (
               <div className="flex justify-center pt-4">
-                <Pagination className="mx-0 w-auto">
+                <Pagination
+                  aria-label={tCommon("pagination.label")}
+                  className="mx-0 w-auto"
+                >
                   <PaginationContent>
                     <PaginationItem>
                       <PaginationPrevious
-                        href={buildPageUrl(validPage - 1)}
+                        href={
+                          validPage <= 1
+                            ? undefined
+                            : buildPageUrl(validPage - 1)
+                        }
                         iconOnly
                         text={t("pagination.previous")}
+                        aria-disabled={validPage <= 1 ? "true" : undefined}
+                        tabIndex={validPage <= 1 ? -1 : undefined}
                         className={
                           validPage <= 1
                             ? "pointer-events-none opacity-50"
@@ -343,7 +386,9 @@ export default async function PeoplePage({
                     {pages.map((p) =>
                       p.type === "ellipsis" ? (
                         <PaginationItem key={p.key}>
-                          <PaginationEllipsis />
+                          <PaginationEllipsis
+                            label={tCommon("pagination.morePages")}
+                          />
                         </PaginationItem>
                       ) : (
                         <PaginationItem key={p.value}>
@@ -358,9 +403,17 @@ export default async function PeoplePage({
                     )}
                     <PaginationItem>
                       <PaginationNext
-                        href={buildPageUrl(validPage + 1)}
+                        href={
+                          validPage >= totalPages
+                            ? undefined
+                            : buildPageUrl(validPage + 1)
+                        }
                         iconOnly
                         text={t("pagination.next")}
+                        aria-disabled={
+                          validPage >= totalPages ? "true" : undefined
+                        }
+                        tabIndex={validPage >= totalPages ? -1 : undefined}
                         className={
                           validPage >= totalPages
                             ? "pointer-events-none opacity-50"

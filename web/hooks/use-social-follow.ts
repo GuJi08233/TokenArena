@@ -29,6 +29,23 @@ export function useSocialFollow({
   const [isPending, startTransition] = useTransition();
   const [tagMenuOpen, setTagMenuOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [syncedProps, setSyncedProps] = useState({
+    username,
+    initialFollowing,
+    initialTag,
+  });
+
+  if (
+    syncedProps.username !== username ||
+    syncedProps.initialFollowing !== initialFollowing ||
+    syncedProps.initialTag !== initialTag
+  ) {
+    setSyncedProps({ username, initialFollowing, initialTag });
+    setFollowing(initialFollowing);
+    setTag(initialTag);
+    setTagMenuOpen(false);
+    setError(null);
+  }
 
   const handleFollowToggle = () => {
     startTransition(async () => {
@@ -43,6 +60,7 @@ export function useSocialFollow({
         );
 
         if (response.status === 401) {
+          setTagMenuOpen(false);
           router.push(`/${locale}/login`);
           return;
         }
@@ -91,6 +109,7 @@ export function useSocialFollow({
         );
 
         if (response.status === 401) {
+          setTagMenuOpen(false);
           router.push(`/${locale}/login`);
           return;
         }

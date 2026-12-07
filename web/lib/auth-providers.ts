@@ -3,7 +3,31 @@ import type {
   GenericOAuthConfig,
   GenericOAuthUserInfo,
 } from "better-auth/plugins/generic-oauth";
+import { resolveAuthMode } from "./auth-config";
 import { toUsernameCandidate } from "./auth-username.server";
+
+const OAUTH_USERINFO_TIMEOUT_MS = 8_000;
+
+export function sanitizeOAuthImageUrl(value: unknown): string | undefined {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return undefined;
+    }
+    return parsed.toString();
+  } catch {
+    return undefined;
+  }
+}
 
 type ProviderEnvName =
   | "DISCORD_CLIENT_ID"
@@ -52,6 +76,7 @@ type OAuth2ProviderDefinition = ProviderBase & {
   mapProfileToUser?: (profile: Record<string, unknown>) => {
     name?: string;
     username?: string;
+    image?: string;
   };
 };
 
@@ -61,9 +86,21 @@ export type LoginProvider = Pick<
 >;
 
 async function getWatchaUserInfo(tokens: OAuth2Tokens) {
+  if (!tokens.accessToken) {
+    return null;
+  }
+
   const response = await fetch(
-    `https://watcha.cn/oauth/api/userinfo?access_token=${tokens.accessToken}`,
+    `https://watcha.cn/oauth/api/userinfo?access_token=${encodeURIComponent(tokens.accessToken)}`,
+    {
+      signal: AbortSignal.timeout(OAUTH_USERINFO_TIMEOUT_MS),
+    },
   );
+
+  if (!response.ok) {
+    return null;
+  }
+
   const data = (await response.json()) as {
     statusCode: number;
     data?: {
@@ -80,7 +117,7 @@ async function getWatchaUserInfo(tokens: OAuth2Tokens) {
   return {
     id: String(data.data.user_id),
     name: data.data.nickname,
-    image: data.data.avatar_url || undefined,
+    image: sanitizeOAuthImageUrl(data.data.avatar_url),
     // Watcha shares no email. A synthesized address is verified by nobody, and
     // better-auth links an existing account on a verified email match, so it
     // must not be reported as verified.
@@ -104,10 +141,14 @@ export function mapLinuxdoProfile(profile: Record<string, unknown>) {
   const username =
     typeof profile.username === "string" ? profile.username.trim() : "";
   const name = typeof profile.name === "string" ? profile.name.trim() : "";
+  const image = sanitizeOAuthImageUrl(
+    profile.image ?? profile.avatar_url ?? profile.picture,
+  );
 
   return {
     name: name || username || undefined,
     username: toUsernameCandidate(username) ?? undefined,
+    image,
   };
 }
 
@@ -121,6 +162,7 @@ async function getGitLabUserInfo(tokens: OAuth2Tokens, env = process.env) {
     headers: {
       Authorization: `Bearer ${tokens.accessToken}`,
     },
+    signal: AbortSignal.timeout(OAUTH_USERINFO_TIMEOUT_MS),
   });
 
   if (!response.ok) {
@@ -143,10 +185,8 @@ async function getGitLabUserInfo(tokens: OAuth2Tokens, env = process.env) {
   return {
     id,
     name: data.name || data.username || "GitLab User",
-    image: data.avatar_url || undefined,
-    email:
-      profileEmail ||
-      (data.username ? `${data.username}@gitlab.local` : `${id}@gitlab.local`),
+    image: sanitizeOAuthImageUrl(data.avatar_url),
+    email: profileEmail || `${id}@gitlab.local`,
     // better-auth links an existing account whose email matches a verified
     // provider email. A self-managed GitLab with "soft" or "off" email
     // confirmation lets users sign in before confirming, so an address GitLab
@@ -300,6 +340,10 @@ function getProviderCredentials(
 }
 
 export function getEnabledLoginProviders(env = process.env): LoginProvider[] {
+  if (resolveAuthMode(env.AUTH_MODE) !== "production") {
+    return [];
+  }
+
   return providerDefinitions.reduce<LoginProvider[]>((acc, provider) => {
     const isEnabled =
       provider.kind === "social"

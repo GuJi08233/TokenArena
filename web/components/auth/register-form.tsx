@@ -8,7 +8,6 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Link, useRouter } from "@/i18n/navigation";
 import { authClient } from "@/lib/auth-client";
-import { authConfig } from "@/lib/auth-config";
 import { getAuthErrorMessage } from "@/lib/auth-errors";
 import {
   isValidUsername,
@@ -17,11 +16,6 @@ import {
   USERNAME_MIN_LENGTH,
   USERNAME_TAKEN_ERROR_MESSAGE,
 } from "@/lib/auth-username";
-
-// Registration is only available in self-hosted mode
-if (!authConfig.isSelfHosted) {
-  throw new Error("Registration is not available in production mode");
-}
 
 type FormStatus = {
   nameError: string | null;
@@ -225,7 +219,7 @@ export function RegisterForm() {
   };
 
   return (
-    <form className="space-y-4" onSubmit={handleSubmit}>
+    <form className="space-y-4" noValidate onSubmit={handleSubmit}>
       {status.formError ? (
         <Alert variant="destructive">
           <AlertDescription>{status.formError}</AlertDescription>
@@ -241,11 +235,18 @@ export function RegisterForm() {
           value={name}
           onChange={(event) => setName(event.target.value)}
           aria-invalid={Boolean(status.nameError)}
+          aria-describedby="register-name-help"
         />
         {status.nameError ? (
-          <p className="text-sm text-destructive">{status.nameError}</p>
+          <p
+            id="register-name-help"
+            role="alert"
+            className="text-sm text-destructive"
+          >
+            {status.nameError}
+          </p>
         ) : (
-          <p className="text-xs text-muted-foreground">
+          <p id="register-name-help" className="text-xs text-muted-foreground">
             {t("register.nameHint")}
           </p>
         )}
@@ -260,11 +261,21 @@ export function RegisterForm() {
           value={username}
           onChange={(event) => setUsername(event.target.value)}
           aria-invalid={Boolean(status.usernameError)}
+          aria-describedby="register-username-help"
         />
         {status.usernameError ? (
-          <p className="text-sm text-destructive">{status.usernameError}</p>
+          <p
+            id="register-username-help"
+            role="alert"
+            className="text-sm text-destructive"
+          >
+            {status.usernameError}
+          </p>
         ) : (
-          <p className="text-xs text-muted-foreground">
+          <p
+            id="register-username-help"
+            className="text-xs text-muted-foreground"
+          >
             {t("register.usernameHint")}
           </p>
         )}
@@ -279,9 +290,18 @@ export function RegisterForm() {
           value={email}
           onChange={(event) => setEmail(event.target.value)}
           aria-invalid={Boolean(status.emailError)}
+          aria-describedby={
+            status.emailError ? "register-email-error" : undefined
+          }
         />
         {status.emailError ? (
-          <p className="text-sm text-destructive">{status.emailError}</p>
+          <p
+            id="register-email-error"
+            role="alert"
+            className="text-sm text-destructive"
+          >
+            {status.emailError}
+          </p>
         ) : null}
       </div>
 
@@ -294,9 +314,18 @@ export function RegisterForm() {
           value={password}
           onChange={(event) => setPassword(event.target.value)}
           aria-invalid={Boolean(status.passwordError)}
+          aria-describedby={
+            status.passwordError ? "register-password-error" : undefined
+          }
         />
         {status.passwordError ? (
-          <p className="text-sm text-destructive">{status.passwordError}</p>
+          <p
+            id="register-password-error"
+            role="alert"
+            className="text-sm text-destructive"
+          >
+            {status.passwordError}
+          </p>
         ) : null}
       </div>
 

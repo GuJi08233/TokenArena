@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 
+import { assertJsonContentType, assertSameOriginRequest } from "@/lib/csrf";
 import { parseJsonBody } from "@/lib/json-body";
 import { getOptionalSession } from "@/lib/session";
 import {
@@ -8,6 +9,10 @@ import {
   updateUsageApiKey,
 } from "@/lib/usage/api-keys";
 import { usageKeyUpdateSchema } from "@/lib/usage/contracts";
+
+const NO_STORE_HEADERS = {
+  "Cache-Control": "no-store",
+} as const;
 
 async function getSessionUserId() {
   const session = await getOptionalSession();
@@ -19,10 +24,23 @@ export async function PATCH(
   request: Request,
   context: RouteContext<"/api/usage/keys/[id]">,
 ) {
+  const csrfError = assertSameOriginRequest(request);
+  if (csrfError) {
+    return csrfError;
+  }
+
   const userId = await getSessionUserId();
 
   if (!userId) {
-    return NextResponse.json({ error: "UNAUTHORIZED" }, { status: 401 });
+    return NextResponse.json(
+      { error: "UNAUTHORIZED" },
+      { status: 401, headers: NO_STORE_HEADERS },
+    );
+  }
+
+  const contentTypeError = assertJsonContentType(request);
+  if (contentTypeError) {
+    return contentTypeError;
   }
 
   const body = await parseJsonBody(request, usageKeyUpdateSchema);
@@ -36,10 +54,13 @@ export async function PATCH(
     const key = await updateUsageApiKey(userId, id, body.data);
 
     if (!key) {
-      return NextResponse.json({ error: "NOT_FOUND" }, { status: 404 });
+      return NextResponse.json(
+        { error: "NOT_FOUND" },
+        { status: 404, headers: NO_STORE_HEADERS },
+      );
     }
 
-    return NextResponse.json({ key });
+    return NextResponse.json({ key }, { headers: NO_STORE_HEADERS });
   } catch (error) {
     if (error instanceof UsageApiKeyLimitError) {
       return NextResponse.json(
@@ -47,7 +68,7 @@ export async function PATCH(
           error: "API_KEY_LIMIT_REACHED",
           maxActiveKeys: error.limit,
         },
-        { status: 409 },
+        { status: 409, headers: NO_STORE_HEADERS },
       );
     }
 
@@ -56,21 +77,32 @@ export async function PATCH(
 }
 
 export async function DELETE(
-  _request: Request,
+  request: Request,
   context: RouteContext<"/api/usage/keys/[id]">,
 ) {
+  const csrfError = assertSameOriginRequest(request);
+  if (csrfError) {
+    return csrfError;
+  }
+
   const userId = await getSessionUserId();
 
   if (!userId) {
-    return NextResponse.json({ error: "UNAUTHORIZED" }, { status: 401 });
+    return NextResponse.json(
+      { error: "UNAUTHORIZED" },
+      { status: 401, headers: NO_STORE_HEADERS },
+    );
   }
 
   const { id } = await context.params;
   const deleted = await deleteUsageApiKey(userId, id);
 
   if (!deleted) {
-    return NextResponse.json({ error: "NOT_FOUND" }, { status: 404 });
+    return NextResponse.json(
+      { error: "NOT_FOUND" },
+      { status: 404, headers: NO_STORE_HEADERS },
+    );
   }
 
-  return NextResponse.json({ success: true });
+  return NextResponse.json({ success: true }, { headers: NO_STORE_HEADERS });
 }

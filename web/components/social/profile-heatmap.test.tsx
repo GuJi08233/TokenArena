@@ -1,6 +1,23 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 
+vi.mock("next-intl", () => ({
+  useTranslations:
+    () =>
+    (key: string, values?: Record<string, string | number>): string => {
+      if (key === "heatmapTooltip") {
+        return `${values?.date ?? ""} · ${values?.duration ?? ""} · ${values?.sessions ?? 0} sessions · ${values?.tokens ?? ""} tokens`;
+      }
+      if (key === "heatmapLegendBelow") {
+        return `< ${values?.tokens ?? ""} tokens`;
+      }
+      if (key === "heatmapLegendAtLeast") {
+        return `≥ ${values?.tokens ?? ""} tokens`;
+      }
+      return key;
+    },
+}));
+
 vi.mock("./profile-heatmap.module.css", () => ({
   default: new Proxy(
     {},
@@ -76,7 +93,7 @@ describe("ProfileHeatmap", () => {
     expect(markup).toContain("ring-border/35");
   });
 
-  it("states each legend level's token threshold", () => {
+  it("states each legend level's token threshold and day tooltip", () => {
     const markup = renderToStaticMarkup(
       <ProfileHeatmap
         locale="en-US"
@@ -94,6 +111,9 @@ describe("ProfileHeatmap", () => {
       />,
     );
 
+    expect(markup).toContain(
+      'title="2026-03-28 · 2h · 5 sessions · 1.7B tokens"',
+    );
     expect(markup).toContain('title="&lt; 100K tokens"');
     expect(markup).toContain('title="≥ 537.6M tokens"');
   });

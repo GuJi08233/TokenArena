@@ -5,6 +5,7 @@ const mocks = vi.hoisted(() => ({
   usageBucketGroupBy: vi.fn(),
   usageBucketFindFirst: vi.fn(),
   usageSessionFindMany: vi.fn(),
+  usageSessionGroupBy: vi.fn(),
   usageSessionFindFirst: vi.fn(),
   deviceFindMany: vi.fn(),
   deviceFindFirst: vi.fn(),
@@ -27,6 +28,7 @@ vi.mock("@/lib/prisma", () => ({
     },
     usageSession: {
       findMany: mocks.usageSessionFindMany,
+      groupBy: mocks.usageSessionGroupBy,
       findFirst: mocks.usageSessionFindFirst,
     },
     device: {
@@ -105,7 +107,7 @@ describe("loadUsagePages read limit", () => {
 });
 
 describe("complete usage pagination", () => {
-  it("includes records beyond 10,000 buckets and 5,000 sessions", async () => {
+  it("paginates beyond 10,000 buckets and 5,000 sessions using composite (timestamp, id) keysets", async () => {
     vi.clearAllMocks();
     mocks.tokenCountToNumber.mockImplementation((value) => Number(value ?? 0));
     const buckets = Array.from({ length: 10_001 }, (_, index) => ({
@@ -115,7 +117,9 @@ describe("complete usage pagination", () => {
       model: "claude-sonnet-4",
       projectKey: "project",
       projectLabel: "Project",
-      bucketStart: range.from,
+      bucketStart: new Date(
+        range.from.getTime() + Math.floor(index / 2500) * 30 * 60 * 1000,
+      ),
       inputTokens: 1,
       outputTokens: 0,
       reasoningTokens: 0,
@@ -125,7 +129,9 @@ describe("complete usage pagination", () => {
     }));
     const sessions = Array.from({ length: 5_001 }, (_, index) => ({
       id: `session-${String(index).padStart(6, "0")}`,
-      firstMessageAt: range.from,
+      firstMessageAt: new Date(
+        range.from.getTime() + Math.floor(index / 1500) * 60 * 1000,
+      ),
       activeSeconds: 1,
       durationSeconds: 2,
       messageCount: 2,
@@ -134,18 +140,32 @@ describe("complete usage pagination", () => {
     function page<T extends { id: string }>(
       rows: T[],
       args: {
-        cursor?: { id: string };
         take: number;
-        where: Record<string, unknown>;
+        where: {
+          OR?: Array<Record<string, unknown>>;
+          [key: string]: unknown;
+        };
       },
-      dateField: string,
+      dateField: keyof T & string,
     ) {
-      const dateFilter = args.where[dateField] as { gte: Date };
-      if (dateFilter.gte.getTime() !== range.from.getTime()) return [];
-      const offset = args.cursor
-        ? rows.findIndex((row) => row.id === args.cursor?.id) + 1
-        : 0;
-      return rows.slice(offset, offset + args.take);
+      const dateFilter = args.where[dateField] as { gte: Date; lte: Date };
+      if (dateFilter.lte.getTime() < range.from.getTime()) return [];
+      const orClauses = args.where.OR;
+      const filtered = rows.filter((row) => {
+        const ts = (row[dateField] as Date).getTime();
+        if (ts < dateFilter.gte.getTime() || ts > dateFilter.lte.getTime()) {
+          return false;
+        }
+        if (!orClauses) return true;
+        const gtClause = orClauses[0]?.[dateField] as { gt: Date };
+        const eqClause = orClauses[1] as Record<string, unknown>;
+        const cursorTs = (eqClause[dateField] as Date).getTime();
+        const cursorId = (eqClause.id as { gt: string }).gt;
+        return (
+          ts > gtClause.gt.getTime() || (ts === cursorTs && row.id > cursorId)
+        );
+      });
+      return filtered.slice(0, args.take);
     }
     mocks.usageBucketFindMany.mockImplementation((args) =>
       Promise.resolve(page(buckets, args, "bucketStart")),
@@ -164,8 +184,16 @@ describe("complete usage pagination", () => {
     expect(overview.totalTokens.previous).toBe(0);
     expect(mocks.usageBucketFindMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        cursor: { id: "bucket-009999" },
-        skip: 1,
+        orderBy: [{ bucketStart: "asc" }, { id: "asc" }],
+        where: expect.objectContaining({
+          OR: [
+            { bucketStart: { gt: buckets[9_999].bucketStart } },
+            {
+              bucketStart: buckets[9_999].bucketStart,
+              id: { gt: "bucket-009999" },
+            },
+          ],
+        }),
       }),
     );
   });
@@ -177,6 +205,7 @@ describe("getBreakdowns", () => {
     mocks.usageBucketFindMany.mockResolvedValue([]);
     mocks.usageBucketGroupBy.mockResolvedValue([]);
     mocks.usageSessionFindMany.mockResolvedValue([]);
+    mocks.usageSessionGroupBy.mockResolvedValue([]);
     mocks.deviceFindMany.mockResolvedValue([]);
     mocks.usageApiKeyFindMany.mockResolvedValue([]);
     mocks.getPricingCatalog.mockResolvedValue(null);
@@ -244,6 +273,7 @@ describe("getFilterOptions", () => {
     mocks.usageBucketFindMany.mockResolvedValue([]);
     mocks.usageBucketGroupBy.mockResolvedValue([]);
     mocks.usageSessionFindMany.mockResolvedValue([]);
+    mocks.usageSessionGroupBy.mockResolvedValue([]);
     mocks.deviceFindMany.mockResolvedValue([]);
     mocks.usageApiKeyFindMany.mockResolvedValue([]);
     mocks.getPricingCatalog.mockResolvedValue(null);
@@ -289,6 +319,7 @@ describe("getFilterOptions", () => {
     ]);
     expect(options.hasAnyApiKey).toBe(false);
     expect(mocks.usageBucketGroupBy).toHaveBeenCalledTimes(3);
+    expect(mocks.usageSessionGroupBy).toHaveBeenCalledTimes(3);
   });
 
   it("scopes filter options to the given range and sorts by token volume", async () => {
@@ -343,6 +374,7 @@ describe("getFilterOptions", () => {
     });
 
     expect(mocks.usageBucketGroupBy).toHaveBeenCalledTimes(5);
+    expect(mocks.usageSessionGroupBy).toHaveBeenCalledTimes(5);
     expect(options.hasAnyApiKey).toBe(true);
     expect(options.apiKeys).toEqual([
       { id: "key-1", name: "Laptop", status: "active" },
@@ -360,6 +392,95 @@ describe("getFilterOptions", () => {
       "gpt-5.4",
     ]);
     expect(options.projects.map((item) => item.value)).toEqual(["p2", "p1"]);
+  });
+
+  it("includes session-only dimensions and selects projectLabel deterministically", async () => {
+    mocks.usageApiKeyFindMany.mockResolvedValue([
+      { id: "key-bucket", name: "BucketKey", status: "active" },
+      { id: "key-session", name: "SessionOnlyKey", status: "active" },
+    ]);
+    mocks.deviceFindMany.mockResolvedValue([
+      { deviceId: "dev-bucket", hostname: "BucketHost" },
+      { deviceId: "dev-session", hostname: "SessionOnlyHost" },
+    ]);
+    mocks.usageBucketGroupBy.mockImplementation(({ by }: { by: string[] }) => {
+      if (by[0] === "projectKey") {
+        // Higher-token label arrives BEFORE lower-token label to verify order-independence.
+        return Promise.resolve([
+          {
+            projectKey: "proj-shared",
+            projectLabel: "Canonical Label",
+            _sum: { totalTokens: 500 },
+          },
+          {
+            projectKey: "proj-shared",
+            projectLabel: "Stale Label",
+            _sum: { totalTokens: 10 },
+          },
+        ]);
+      }
+      if (by[0] === "deviceId") {
+        return Promise.resolve([
+          { deviceId: "dev-bucket", _sum: { totalTokens: 500 } },
+        ]);
+      }
+      if (by[0] === "apiKeyId") {
+        return Promise.resolve([
+          { apiKeyId: "key-bucket", _sum: { totalTokens: 500 } },
+        ]);
+      }
+      return Promise.resolve([]);
+    });
+    mocks.usageSessionGroupBy.mockImplementation(({ by }: { by: string[] }) => {
+      if (by[0] === "source") {
+        return Promise.resolve([
+          { source: "qoder-cn", _sum: { totalTokens: 0 } },
+        ]);
+      }
+      if (by[0] === "primaryModel") {
+        return Promise.resolve([
+          { primaryModel: "session-model", _sum: { totalTokens: 0 } },
+        ]);
+      }
+      if (by[0] === "projectKey") {
+        return Promise.resolve([
+          {
+            projectKey: "proj-session",
+            projectLabel: "Session Project",
+            _sum: { totalTokens: 0 },
+          },
+        ]);
+      }
+      if (by[0] === "deviceId") {
+        return Promise.resolve([
+          { deviceId: "dev-session", _sum: { totalTokens: 0 } },
+        ]);
+      }
+      return Promise.resolve([
+        { apiKeyId: "key-session", _sum: { totalTokens: 0 } },
+      ]);
+    });
+
+    const options = await getFilterOptions("user_123", {
+      range: { from: range.from, to: range.to },
+    });
+
+    expect(options.sources).toEqual([{ value: "qoder-cn", label: "qoder-cn" }]);
+    expect(options.models).toEqual([
+      { value: "session-model", label: "session-model" },
+    ]);
+    expect(options.devices.map((d) => d.value)).toEqual([
+      "dev-bucket",
+      "dev-session",
+    ]);
+    expect(options.apiKeys.map((k) => k.id)).toEqual([
+      "key-bucket",
+      "key-session",
+    ]);
+    expect(options.projects).toEqual([
+      { value: "proj-shared", label: "Canonical Label" },
+      { value: "proj-session", label: "Session Project" },
+    ]);
   });
 });
 
@@ -610,13 +731,13 @@ describe("getSessionRows", () => {
 describe("getUsageDashboardSnapshot", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mocks.usageBucketFindMany.mockResolvedValue([]);
-    mocks.usageSessionFindMany.mockResolvedValue([]);
-    mocks.deviceFindMany.mockResolvedValue([]);
-    mocks.getPricingCatalog.mockResolvedValue(new Map());
-    mocks.resolveOfficialPricingMatch.mockReturnValue(null);
-    mocks.resolveOfficialPricingProvider.mockReturnValue(null);
-    mocks.estimateCostUsd.mockReturnValue(null);
+    mocks.usageBucketFindMany.mockReset().mockResolvedValue([]);
+    mocks.usageSessionFindMany.mockReset().mockResolvedValue([]);
+    mocks.deviceFindMany.mockReset().mockResolvedValue([]);
+    mocks.getPricingCatalog.mockReset().mockResolvedValue(new Map());
+    mocks.resolveOfficialPricingMatch.mockReset().mockReturnValue(null);
+    mocks.resolveOfficialPricingProvider.mockReset().mockReturnValue(null);
+    mocks.estimateCostUsd.mockReset().mockReturnValue(null);
   });
 
   it("reuses one current and one previous dataset for every dashboard panel", async () => {
@@ -627,18 +748,21 @@ describe("getUsageDashboardSnapshot", () => {
     });
 
     expect(mocks.usageBucketFindMany).toHaveBeenCalledTimes(2);
-    expect(mocks.usageSessionFindMany).toHaveBeenCalledTimes(3);
+    expect(mocks.usageSessionFindMany).toHaveBeenCalledTimes(2);
     expect(mocks.usageSessionFindMany).toHaveBeenNthCalledWith(
       1,
-      expect.objectContaining({ take: 1_000 }),
+      expect.objectContaining({
+        take: 1_000,
+        select: expect.objectContaining({
+          sessionHash: true,
+          primaryModel: true,
+          estimatedCostUsd: true,
+        }),
+      }),
     );
     expect(mocks.usageSessionFindMany).toHaveBeenNthCalledWith(
       2,
       expect.objectContaining({ take: 1_000 }),
-    );
-    expect(mocks.usageSessionFindMany).toHaveBeenNthCalledWith(
-      3,
-      expect.objectContaining({ take: 50 }),
     );
     expect(mocks.deviceFindMany).toHaveBeenCalledTimes(1);
     expect(snapshot.sessions).toEqual([]);
@@ -665,8 +789,6 @@ describe("getUsageDashboardSnapshot", () => {
       cacheCreationUsd: 0,
     });
     mocks.usageSessionFindMany
-      .mockResolvedValueOnce([])
-      .mockResolvedValueOnce([])
       .mockResolvedValueOnce([
         {
           id: "session_xhigh",
@@ -690,7 +812,8 @@ describe("getUsageDashboardSnapshot", () => {
           messageCount: 4,
           userMessageCount: 2,
         },
-      ]);
+      ])
+      .mockResolvedValueOnce([]);
 
     const snapshot = await getUsageDashboardSnapshot({
       userId: "user_123",
@@ -705,35 +828,6 @@ describe("getUsageDashboardSnapshot", () => {
 
   it("counts only non-empty sessions in sessionListTotalCount while preserving overview session totals", async () => {
     mocks.usageSessionFindMany
-      .mockResolvedValueOnce([
-        {
-          id: "s1",
-          deviceId: "dev_1",
-          source: "cherry-studio",
-          projectKey: "proj",
-          projectLabel: "Project",
-          firstMessageAt: new Date("2026-03-25T04:00:00.000Z"),
-          durationSeconds: 60,
-          activeSeconds: 30,
-          totalTokens: 500,
-          messageCount: 2,
-          userMessageCount: 1,
-        },
-        {
-          id: "s2",
-          deviceId: "dev_1",
-          source: "cherry-studio",
-          projectKey: "proj",
-          projectLabel: "Project",
-          firstMessageAt: new Date("2026-03-25T03:00:00.000Z"),
-          durationSeconds: 10,
-          activeSeconds: 0,
-          totalTokens: 0,
-          messageCount: 2,
-          userMessageCount: 1,
-        },
-      ])
-      .mockResolvedValueOnce([])
       .mockResolvedValueOnce([
         {
           id: "s1",
@@ -757,7 +851,30 @@ describe("getUsageDashboardSnapshot", () => {
           messageCount: 2,
           userMessageCount: 1,
         },
-      ]);
+        {
+          id: "s2",
+          sessionHash: "h2",
+          source: "cherry-studio",
+          projectKey: "proj",
+          projectLabel: "Project",
+          deviceId: "dev_1",
+          firstMessageAt: new Date("2026-03-25T03:00:00.000Z"),
+          lastMessageAt: new Date("2026-03-25T03:00:10.000Z"),
+          durationSeconds: 10,
+          activeSeconds: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          reasoningTokens: 0,
+          cachedTokens: 0,
+          cacheCreationTokens: 0,
+          totalTokens: 0,
+          primaryModel: "",
+          estimatedCostUsd: null,
+          messageCount: 2,
+          userMessageCount: 1,
+        },
+      ])
+      .mockResolvedValueOnce([]);
 
     const snapshot = await getUsageDashboardSnapshot({
       userId: "user_123",
@@ -767,6 +884,7 @@ describe("getUsageDashboardSnapshot", () => {
 
     expect(snapshot.overview.sessions.current).toBe(2);
     expect(snapshot.sessions).toHaveLength(1);
+    expect(snapshot.sessions[0]?.id).toBe("s1");
     expect(snapshot.sessionListTotalCount).toBe(1);
   });
 
@@ -809,19 +927,27 @@ describe("getUsageDashboardSnapshot", () => {
       .mockResolvedValueOnce([
         {
           id: "s1",
+          sessionHash: "h1",
           deviceId: "dev_1",
           source: "zcode",
           projectKey: "proj",
           projectLabel: "Project",
           firstMessageAt: new Date("2026-03-25T04:00:00.000Z"),
+          lastMessageAt: new Date("2026-03-25T04:05:00.000Z"),
           durationSeconds: 300,
           activeSeconds: 120,
+          inputTokens: 500_000,
+          outputTokens: 500_000,
+          reasoningTokens: 0,
+          cachedTokens: 0,
+          cacheCreationTokens: 0,
           totalTokens: 1_000_000,
+          primaryModel: "deepseek-v4.1-flash-1017",
+          estimatedCostUsd: 0.75,
           messageCount: 6,
           userMessageCount: 3,
         },
       ])
-      .mockResolvedValueOnce([])
       .mockResolvedValueOnce([]);
 
     const snapshot = await getUsageDashboardSnapshot({
@@ -866,8 +992,8 @@ describe("getUsageDashboardSnapshot", () => {
 describe("getTokenTrend", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mocks.usageBucketFindMany.mockResolvedValue([]);
-    mocks.usageSessionFindMany.mockResolvedValue([]);
+    mocks.usageBucketFindMany.mockReset().mockResolvedValue([]);
+    mocks.usageSessionFindMany.mockReset().mockResolvedValue([]);
     mocks.deviceFindMany.mockResolvedValue([]);
     mocks.usageApiKeyFindMany.mockResolvedValue([]);
     mocks.getPricingCatalog.mockResolvedValue(new Map());
@@ -926,8 +1052,8 @@ describe("getTokenTrend", () => {
 describe("getHourlyActivityHeatmap", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mocks.usageBucketFindMany.mockResolvedValue([]);
-    mocks.usageSessionFindMany.mockResolvedValue([]);
+    mocks.usageBucketFindMany.mockReset().mockResolvedValue([]);
+    mocks.usageSessionFindMany.mockReset().mockResolvedValue([]);
     mocks.deviceFindMany.mockResolvedValue([]);
     mocks.usageApiKeyFindMany.mockResolvedValue([]);
     mocks.getPricingCatalog.mockResolvedValue(new Map());
@@ -995,8 +1121,8 @@ describe("getHourlyActivityHeatmap", () => {
 describe("getOverviewMetrics", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mocks.usageBucketFindMany.mockResolvedValue([]);
-    mocks.usageSessionFindMany.mockResolvedValue([]);
+    mocks.usageBucketFindMany.mockReset().mockResolvedValue([]);
+    mocks.usageSessionFindMany.mockReset().mockResolvedValue([]);
     mocks.deviceFindMany.mockResolvedValue([]);
     mocks.usageApiKeyFindMany.mockResolvedValue([]);
     mocks.getPricingCatalog.mockResolvedValue(null);
@@ -1023,9 +1149,6 @@ describe("getOverviewMetrics", () => {
         },
       ])
       // Previous period: empty
-      .mockResolvedValueOnce([])
-      // For getOverviewMetrics, loadBuckets is called 2x (current + previous)
-      // But getTokenTrend etc. not used here
       .mockResolvedValueOnce([]);
 
     mocks.usageSessionFindMany
@@ -1068,8 +1191,8 @@ describe("getOverviewMetrics", () => {
 describe("getActivityTrend", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mocks.usageBucketFindMany.mockResolvedValue([]);
-    mocks.usageSessionFindMany.mockResolvedValue([]);
+    mocks.usageBucketFindMany.mockReset().mockResolvedValue([]);
+    mocks.usageSessionFindMany.mockReset().mockResolvedValue([]);
     mocks.deviceFindMany.mockResolvedValue([]);
     mocks.usageApiKeyFindMany.mockResolvedValue([]);
     mocks.getPricingCatalog.mockResolvedValue(null);
@@ -1115,8 +1238,8 @@ describe("getActivityTrend", () => {
 describe("getPricingSummaryAndRows", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mocks.usageBucketFindMany.mockResolvedValue([]);
-    mocks.usageSessionFindMany.mockResolvedValue([]);
+    mocks.usageBucketFindMany.mockReset().mockResolvedValue([]);
+    mocks.usageSessionFindMany.mockReset().mockResolvedValue([]);
     mocks.deviceFindMany.mockResolvedValue([]);
     mocks.usageApiKeyFindMany.mockResolvedValue([]);
     mocks.getPricingCatalog.mockResolvedValue(new Map());

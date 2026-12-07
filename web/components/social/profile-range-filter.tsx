@@ -57,6 +57,7 @@ export function ProfileRangeFilter({
   const tFilters = useTranslations("usage.filters");
   const { replace } = useRouter();
   const [isCustomOpen, setIsCustomOpen] = useState(false);
+  const [customError, setCustomError] = useState<string | null>(null);
   // react-doctor-disable-next-line react-doctor/no-derived-useState -- draft inputs, seeded from the active range
   const [customFrom, setCustomFrom] = useState(() =>
     toDateValue(from, timezone),
@@ -69,6 +70,12 @@ export function ProfileRangeFilter({
       return;
     }
 
+    if (customFrom > customTo) {
+      setCustomError(tFilters("invalidDateRange"));
+      return;
+    }
+
+    setCustomError(null);
     const params = new URLSearchParams({
       preset: "custom",
       from: customFrom,
@@ -111,6 +118,7 @@ export function ProfileRangeFilter({
         onOpenChange={(open) => {
           setIsCustomOpen(open);
           if (open) {
+            setCustomError(null);
             setCustomFrom(toDateValue(from, timezone));
             setCustomTo(toDateValue(to, timezone));
           }
@@ -141,7 +149,12 @@ export function ProfileRangeFilter({
                   id="profile-range-from"
                   type="date"
                   value={customFrom}
-                  onChange={(event) => setCustomFrom(event.target.value)}
+                  max={customTo || undefined}
+                  aria-invalid={customError ? true : undefined}
+                  onChange={(event) => {
+                    setCustomError(null);
+                    setCustomFrom(event.target.value);
+                  }}
                 />
               </div>
               <div className="space-y-2">
@@ -150,9 +163,19 @@ export function ProfileRangeFilter({
                   id="profile-range-to"
                   type="date"
                   value={customTo}
-                  onChange={(event) => setCustomTo(event.target.value)}
+                  min={customFrom || undefined}
+                  aria-invalid={customError ? true : undefined}
+                  onChange={(event) => {
+                    setCustomError(null);
+                    setCustomTo(event.target.value);
+                  }}
                 />
               </div>
+              {customError ? (
+                <p role="alert" className="text-xs text-destructive">
+                  {customError}
+                </p>
+              ) : null}
               <Button type="button" onClick={applyCustomRange}>
                 {tFilters("apply")}
               </Button>

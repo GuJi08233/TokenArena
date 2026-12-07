@@ -55,6 +55,15 @@ vi.mock("next-intl", () => ({
       } as const;
 
       if (namespace === "social.profile") {
+        if (key === "heatmapTooltip") {
+          return `${values?.date ?? ""} · ${values?.duration ?? ""} · ${values?.sessions ?? 0} sessions · ${values?.tokens ?? 0} tokens`;
+        }
+        if (key === "heatmapLegendBelow") {
+          return `< ${values?.tokens ?? 0} tokens`;
+        }
+        if (key === "heatmapLegendAtLeast") {
+          return `≥ ${values?.tokens ?? 0} tokens`;
+        }
         return key;
       }
 

@@ -1,7 +1,12 @@
 import { NextResponse } from "next/server";
+import { assertJsonContentType, assertSameOriginRequest } from "@/lib/csrf";
 import { normalizeLocale } from "@/lib/i18n";
 import { parseJsonBody } from "@/lib/json-body";
 import { prisma } from "@/lib/prisma";
+import {
+  createRateLimitResponse,
+  wechatShareTicketRateLimiter,
+} from "@/lib/rate-limit";
 import { getOptionalSession } from "@/lib/session";
 import {
   createWechatProfileShareTicketPayload,
@@ -9,17 +14,39 @@ import {
   wechatShareTicketRequestSchema,
 } from "@/lib/wechat/share-server";
 
+const NO_STORE_HEADERS = {
+  "Cache-Control": "no-store",
+} as const;
+
 export async function POST(request: Request) {
+  const csrfError = assertSameOriginRequest(request);
+  if (csrfError) {
+    return csrfError;
+  }
+
   const session = await getOptionalSession();
 
   if (!session) {
-    return NextResponse.json({ error: "UNAUTHORIZED" }, { status: 401 });
+    return NextResponse.json(
+      { error: "UNAUTHORIZED" },
+      { status: 401, headers: NO_STORE_HEADERS },
+    );
+  }
+
+  const contentTypeError = assertJsonContentType(request);
+  if (contentTypeError) {
+    return contentTypeError;
+  }
+
+  const rateLimit = wechatShareTicketRateLimiter.check(session.user.id);
+  if (!rateLimit.allowed) {
+    return createRateLimitResponse(rateLimit);
   }
 
   if (!isWechatShareConfigured()) {
     return NextResponse.json(
       { error: "WECHAT_SHARE_NOT_CONFIGURED" },
-      { status: 503 },
+      { status: 503, headers: NO_STORE_HEADERS },
     );
   }
 
@@ -53,11 +80,17 @@ export async function POST(request: Request) {
   });
 
   if (!user?.username) {
-    return NextResponse.json({ error: "USERNAME_REQUIRED" }, { status: 400 });
+    return NextResponse.json(
+      { error: "USERNAME_REQUIRED" },
+      { status: 400, headers: NO_STORE_HEADERS },
+    );
   }
 
   if (!user.usagePreference?.publicProfileEnabled) {
-    return NextResponse.json({ error: "PROFILE_PRIVATE" }, { status: 403 });
+    return NextResponse.json(
+      { error: "PROFILE_PRIVATE" },
+      { status: 403, headers: NO_STORE_HEADERS },
+    );
   }
 
   try {
@@ -72,12 +105,33 @@ export async function POST(request: Request) {
       source: body?.source,
     });
 
-    return NextResponse.json(payload);
+    return NextResponse.json(payload, { headers: NO_STORE_HEADERS });
   } catch (error) {
-    const message =
-      error instanceof Error ? error.message : "WECHAT_SHARE_FAILED";
-    const status = message === "APP_ORIGIN_NOT_CONFIGURED" ? 503 : 502;
+    if (
+      error instanceof Error &&
+      error.message === "APP_ORIGIN_NOT_CONFIGURED"
+    ) {
+      return NextResponse.json(
+        { error: "APP_ORIGIN_NOT_CONFIGURED" },
+        { status: 503, headers: NO_STORE_HEADERS },
+      );
+    }
 
-    return NextResponse.json({ error: message }, { status });
+    if (
+      error instanceof Error &&
+      error.message === "WECHAT_SHARE_NOT_CONFIGURED"
+    ) {
+      return NextResponse.json(
+        { error: "WECHAT_SHARE_NOT_CONFIGURED" },
+        { status: 503, headers: NO_STORE_HEADERS },
+      );
+    }
+
+    console.error("[wechat/share-ticket] failed to create share ticket", error);
+
+    return NextResponse.json(
+      { error: "WECHAT_SHARE_FAILED" },
+      { status: 502, headers: NO_STORE_HEADERS },
+    );
   }
 }

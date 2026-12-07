@@ -29,6 +29,7 @@ import type { UsageShareCardPrivacy } from "./share-card-preview";
 
 type UsageShareDialogProps = {
   data: UsageShareCardData;
+  appOrigin?: string;
   defaultTemplate?: UsageShareCardTemplate;
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
@@ -144,6 +145,7 @@ function ShareActionButton({
 
 export function UsageShareDialog({
   data,
+  appOrigin,
   defaultTemplate = "receipt",
   open,
   onOpenChange,
@@ -156,10 +158,10 @@ export function UsageShareDialog({
   const [status, setStatus] = useState<ShareStatus | null>(null);
   const [lastAction, setLastAction] = useState<ShareFooterAction | null>(null);
   const [isExporting, setIsExporting] = useState(false);
-  const [isPreviewReady, setIsPreviewReady] = useState(false);
+  const [isExportReady, setIsExportReady] = useState(false);
 
-  const handlePreviewReady = useCallback(() => {
-    setIsPreviewReady(true);
+  const handleExportReady = useCallback(() => {
+    setIsExportReady(true);
   }, []);
 
   const canCopyImage =
@@ -251,7 +253,7 @@ export function UsageShareDialog({
   const resetState = () => {
     setStatus(null);
     setLastAction(null);
-    setIsPreviewReady(false);
+    setIsExportReady(false);
   };
 
   return (
@@ -289,12 +291,12 @@ export function UsageShareDialog({
           <div className="min-h-0 min-w-0 flex-1 basis-0 overflow-y-auto overscroll-contain p-2 sm:p-3 [scrollbar-width:none] [-webkit-overflow-scrolling:touch] [&::-webkit-scrollbar]:hidden">
             <UsageShareCardPreviewLoader
               data={data}
+              appOrigin={appOrigin}
               template={template}
               privacy={defaultPrivacy}
               locale={locale}
               size="preview"
               className="mx-auto w-full !max-w-[min(34rem,76svh)]"
-              onReady={handlePreviewReady}
             />
           </div>
         </div>
@@ -304,7 +306,7 @@ export function UsageShareDialog({
             <ShareActionButton
               variant="outline"
               actionState={copyState}
-              disabled={!canCopyImage || isExporting || !isPreviewReady}
+              disabled={!canCopyImage || isExporting || !isExportReady}
               title={!canCopyImage ? t("copyImageUnsupported") : undefined}
               icon={<Copy className="size-4 shrink-0" aria-hidden />}
               label={t("actions.copyImage")}
@@ -312,7 +314,7 @@ export function UsageShareDialog({
             />
             <ShareActionButton
               actionState={downloadState}
-              disabled={isExporting || !isPreviewReady}
+              disabled={isExporting || !isExportReady}
               icon={<Download className="size-4 shrink-0" aria-hidden />}
               label={t("actions.download")}
               onClick={handleDownload}
@@ -327,10 +329,12 @@ export function UsageShareDialog({
           <div ref={exportRef} className="receipt-export-surface inline-block">
             <UsageShareCardPreviewLoader
               data={data}
+              appOrigin={appOrigin}
               template={template}
               privacy={defaultPrivacy}
               locale={locale}
               size="export"
+              onReady={handleExportReady}
             />
           </div>
         </div>

@@ -106,96 +106,111 @@ describe("invalidateLeaderboardSnapshots", () => {
   const staleGeneratedAt = new Date("2026-03-25T05:55:30.000Z");
 
   function createDb() {
-    const updateMany = vi.fn().mockResolvedValue({ count: 0 });
-    const deleteMany = vi.fn().mockResolvedValue({ count: 0 });
+    const $executeRaw = vi.fn().mockResolvedValue(0);
     return {
-      db: { leaderboardSnapshot: { updateMany, deleteMany } },
-      updateMany,
-      deleteMany,
+      db: { $executeRaw },
+      $executeRaw,
     };
   }
 
-  it("ages only the periods whose window covers the changed day", async () => {
-    const { db, updateMany } = createDb();
+  function lastSql($executeRaw: ReturnType<typeof vi.fn>) {
+    const [statement] = $executeRaw.mock.calls.at(-1) ?? [];
+    return statement as { sql: string; values: unknown[] };
+  }
+
+  it("ages only the periods whose window covers the changed day with deterministic ORDER BY id locking", async () => {
+    const { db, $executeRaw } = createDb();
 
     await invalidateLeaderboardSnapshots(db, {
       dates: [new Date("2026-03-25T04:00:00.000Z")],
       now,
     });
 
-    expect(updateMany).toHaveBeenCalledWith({
-      where: {
-        period: { in: ["day", "week", "month", "all_time"] },
-        generatedAt: { gt: staleGeneratedAt },
-      },
-      data: { generatedAt: staleGeneratedAt },
-    });
+    expect($executeRaw).toHaveBeenCalledOnce();
+    const stmt = lastSql($executeRaw);
+    expect(stmt.sql).toContain('UPDATE "leaderboard_snapshot"');
+    expect(stmt.sql).toContain('ORDER BY "id" ASC');
+    expect(stmt.sql).toContain("FOR UPDATE");
+    expect(stmt.sql).toContain('"LeaderboardSnapshotPeriod"');
+    expect(stmt.values).toEqual(
+      expect.arrayContaining([
+        "day",
+        "week",
+        "month",
+        "all_time",
+        staleGeneratedAt.toISOString(),
+        now.toISOString(),
+      ]),
+    );
   });
 
   it("leaves the bounded periods alone when a sync only backfills history", async () => {
-    const { db, updateMany } = createDb();
+    const { db, $executeRaw } = createDb();
 
     await invalidateLeaderboardSnapshots(db, {
       dates: [new Date("2024-01-05T04:00:00.000Z")],
       now,
     });
 
-    expect(updateMany).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: expect.objectContaining({
-          period: { in: ["all_time"] },
-        }),
-      }),
-    );
+    const stmt = lastSql($executeRaw);
+    expect(stmt.values).toContain("all_time");
+    expect(stmt.values).not.toContain("day");
+    expect(stmt.values).not.toContain("week");
+    expect(stmt.values).not.toContain("month");
   });
 
   it("does not touch snapshots when nothing changed", async () => {
-    const { db, updateMany } = createDb();
+    const { db, $executeRaw } = createDb();
 
     await invalidateLeaderboardSnapshots(db, { dates: [], now });
 
-    expect(updateMany).not.toHaveBeenCalled();
+    expect($executeRaw).not.toHaveBeenCalled();
   });
 
   it("never ages a snapshot that is already past the stale mark", async () => {
-    const { db, updateMany } = createDb();
+    const { db, $executeRaw } = createDb();
 
     await invalidateLeaderboardSnapshots(db, {
       dates: [new Date("2026-03-25T04:00:00.000Z")],
       now,
     });
 
-    const [call] = updateMany.mock.calls;
-    expect(call[0].where.generatedAt).toEqual({ gt: staleGeneratedAt });
+    const stmt = lastSql($executeRaw);
+    expect(stmt.sql).toContain('"generatedAt" >');
+    expect(stmt.values).toContain(staleGeneratedAt.toISOString());
   });
 });
 
 describe("ageAllLeaderboardSnapshots", () => {
-  it("ages every snapshot instead of deleting them", async () => {
-    // Deleting let a visibility toggle force a rebuild of every board on the
-    // next view; reads drop a newly private profile on their own.
-    const deleteMany = vi.fn().mockResolvedValue({ count: 0 });
-    const updateMany = vi.fn().mockResolvedValue({ count: 0 });
+  it("ages every snapshot in deterministic ORDER BY id lock order", async () => {
+    const $executeRaw = vi.fn().mockResolvedValue(0);
     const now = new Date("2026-03-25T06:00:00.000Z");
     // TTL (5min) minus the min lifetime (30s) before `now`.
     const staleGeneratedAt = new Date("2026-03-25T05:55:30.000Z");
 
-    await ageAllLeaderboardSnapshots(
-      { leaderboardSnapshot: { deleteMany, updateMany } },
-      now,
-    );
+    await ageAllLeaderboardSnapshots({ $executeRaw }, now);
 
-    expect(updateMany).toHaveBeenCalledWith({
-      where: { generatedAt: { gt: staleGeneratedAt } },
-      data: { generatedAt: staleGeneratedAt },
-    });
-    expect(deleteMany).not.toHaveBeenCalled();
+    expect($executeRaw).toHaveBeenCalledOnce();
+    const [stmt] = $executeRaw.mock.calls[0] as [
+      { sql: string; values: unknown[] },
+    ];
+    expect(stmt.sql).toContain('UPDATE "leaderboard_snapshot"');
+    expect(stmt.sql).toContain('ORDER BY "id" ASC');
+    expect(stmt.sql).toContain("FOR UPDATE");
+    expect(stmt.sql).toContain('"generatedAt" >');
+    expect(stmt.values).toEqual(
+      expect.arrayContaining([
+        staleGeneratedAt.toISOString(),
+        now.toISOString(),
+      ]),
+    );
   });
 });
 
 describe("recomputeLeaderboardUserDays", () => {
   function createMockDb(overrides: Record<string, unknown> = {}) {
     return {
+      $executeRaw: vi.fn().mockResolvedValue(0),
       usageBucket: {
         findMany: vi.fn().mockResolvedValue([]),
         ...((overrides.usageBucket as Record<string, unknown>) ?? {}),
@@ -205,15 +220,15 @@ describe("recomputeLeaderboardUserDays", () => {
         ...((overrides.usageSession as Record<string, unknown>) ?? {}),
       },
       leaderboardUserDay: {
-        upsert: vi.fn().mockResolvedValue(undefined),
-        deleteMany: vi.fn().mockResolvedValue(undefined),
+        deleteMany: vi.fn().mockResolvedValue({ count: 0 }),
         ...((overrides.leaderboardUserDay as Record<string, unknown>) ?? {}),
       },
-      leaderboardSnapshot: {
-        updateMany: vi.fn().mockResolvedValue(undefined),
-        deleteMany: vi.fn().mockResolvedValue(undefined),
-      },
     };
+  }
+
+  function rawUpsert(db: ReturnType<typeof createMockDb>) {
+    const [statement] = db.$executeRaw.mock.calls[0] ?? [];
+    return statement as { sql: string; values: unknown[] };
   }
 
   it("returns early when dates array is empty", async () => {
@@ -226,9 +241,10 @@ describe("recomputeLeaderboardUserDays", () => {
 
     expect(db.usageBucket.findMany).not.toHaveBeenCalled();
     expect(db.usageSession.findMany).not.toHaveBeenCalled();
+    expect(db.$executeRaw).not.toHaveBeenCalled();
   });
 
-  it("accumulates buckets and sessions into leaderboard user days", async () => {
+  it("accumulates buckets and sessions into one bulk leaderboard_user_day upsert", async () => {
     const bucketStart = new Date("2026-03-28T00:00:00.000Z");
     const firstMessageAt = new Date("2026-03-28T05:00:00.000Z");
 
@@ -263,19 +279,71 @@ describe("recomputeLeaderboardUserDays", () => {
       dates: [bucketStart],
     });
 
-    expect(db.leaderboardUserDay.upsert).toHaveBeenCalledTimes(1);
-    const upsertArg = db.leaderboardUserDay.upsert.mock.calls[0][0];
-    expect(upsertArg.update.inputTokens).toBe(BigInt(1000));
-    expect(upsertArg.update.outputTokens).toBe(BigInt(500));
-    expect(upsertArg.update.activeSeconds).toBe(120);
-    expect(upsertArg.update.sessions).toBe(1);
-    expect(upsertArg.update.messages).toBe(10);
-    expect(upsertArg.update.userMessages).toBe(5);
+    expect(db.$executeRaw).toHaveBeenCalledTimes(1);
+    expect(db.leaderboardUserDay.deleteMany).not.toHaveBeenCalled();
+    const stmt = rawUpsert(db);
+    expect(stmt.sql).toContain('INSERT INTO "leaderboard_user_day"');
+    expect(stmt.sql).toContain('ON CONFLICT ("userId", "statDate") DO UPDATE');
+    expect(stmt.values).toEqual(
+      expect.arrayContaining([
+        "user-1",
+        "2026-03-27T16:00:00.000Z",
+        BigInt(1000),
+        BigInt(500),
+        BigInt(200),
+        BigInt(100),
+        BigInt(1800),
+        120,
+        1,
+        10,
+        5,
+      ]),
+    );
   });
 
-  it("deletes leaderboard user days when no data exists for a date", async () => {
+  it("preserves full 64-bit BigInt token precision above Number.MAX_SAFE_INTEGER", async () => {
+    const bucketStart = new Date("2026-03-28T00:00:00.000Z");
+    const bigA = BigInt("9007199254740993"); // MAX_SAFE_INTEGER + 2
+    const bigB = BigInt("2");
+
+    const db = createMockDb({
+      usageBucket: {
+        findMany: vi.fn().mockResolvedValue([
+          {
+            bucketStart,
+            inputTokens: bigA,
+            outputTokens: BigInt(0),
+            reasoningTokens: BigInt(0),
+            cachedTokens: BigInt(0),
+            cacheCreationTokens: BigInt(0),
+            totalTokens: bigA,
+          },
+          {
+            bucketStart,
+            inputTokens: bigB,
+            outputTokens: BigInt(0),
+            reasoningTokens: BigInt(0),
+            cachedTokens: BigInt(0),
+            cacheCreationTokens: BigInt(0),
+            totalTokens: bigB,
+          },
+        ]),
+      },
+    });
+
+    await recomputeLeaderboardUserDays(db, {
+      userId: "user-1",
+      dates: [bucketStart],
+    });
+
+    const stmt = rawUpsert(db);
+    expect(stmt.values).toContain(BigInt("9007199254740995"));
+  });
+
+  it("uses one bulk deleteMany for all zeroed dates and one bulk upsert for active dates", async () => {
     const dateWithData = new Date("2026-03-28T00:00:00.000Z");
-    const dateWithoutData = new Date("2026-03-29T00:00:00.000Z");
+    const dateWithoutData1 = new Date("2026-03-29T00:00:00.000Z");
+    const dateWithoutData2 = new Date("2026-03-30T00:00:00.000Z");
 
     const db = createMockDb({
       usageBucket: {
@@ -305,20 +373,28 @@ describe("recomputeLeaderboardUserDays", () => {
 
     await recomputeLeaderboardUserDays(db, {
       userId: "user-1",
-      dates: [dateWithData, dateWithoutData],
+      dates: [dateWithData, dateWithoutData1, dateWithoutData2],
     });
 
-    // dateWithData has data -> upsert
-    expect(db.leaderboardUserDay.upsert).toHaveBeenCalledTimes(1);
-    // dateWithoutData has no data -> deleteMany
+    expect(db.$executeRaw).toHaveBeenCalledTimes(1);
     expect(db.leaderboardUserDay.deleteMany).toHaveBeenCalledTimes(1);
-    const deleteArg = db.leaderboardUserDay.deleteMany.mock.calls[0][0];
-    expect(deleteArg.where.userId).toBe("user-1");
+    expect(db.leaderboardUserDay.deleteMany).toHaveBeenCalledWith({
+      where: {
+        userId: "user-1",
+        statDate: {
+          in: [
+            new Date("2026-03-28T16:00:00.000Z"),
+            new Date("2026-03-29T16:00:00.000Z"),
+          ],
+        },
+      },
+    });
   });
 
-  it("reads only affected days when their dates are far apart", async () => {
+  it("reads only affected days when their dates are far apart and deduplicates duplicate Shanghai dates", async () => {
     const older = new Date("2024-01-01T16:00:00.000Z");
     const newer = new Date("2026-09-22T16:00:00.000Z");
+    const newerSameDay = new Date("2026-09-22T20:00:00.000Z");
     const db = createMockDb({
       usageBucket: {
         findMany: vi.fn().mockResolvedValue([
@@ -347,7 +423,7 @@ describe("recomputeLeaderboardUserDays", () => {
 
     await recomputeLeaderboardUserDays(db, {
       userId: "user-1",
-      dates: [newer, older],
+      dates: [newer, newerSameDay, older],
     });
 
     const ranges = [
@@ -366,14 +442,18 @@ describe("recomputeLeaderboardUserDays", () => {
       source: eligibleFilter,
       OR: ranges.map((range) => ({ firstMessageAt: range })),
     });
-    expect(
-      db.leaderboardUserDay.upsert.mock.calls.map(
-        ([{ where }]) => where.userId_statDate.statDate,
-      ),
-    ).toEqual([older, newer]);
+    expect(db.$executeRaw).toHaveBeenCalledTimes(1);
+    const stmt = rawUpsert(db);
+    // Both days land in a single bulk VALUES clause with no duplicate statDate.
+    expect(stmt.values.filter((v) => v === newer.toISOString())).toHaveLength(
+      1,
+    );
+    expect(stmt.values.filter((v) => v === older.toISOString())).toHaveLength(
+      1,
+    );
   });
 
-  it("handles multi-date scenario with data across several days", async () => {
+  it("handles multi-date scenario with one bulk upsert and one bulk deleteMany", async () => {
     const day1 = new Date("2026-03-27T16:00:00.000Z");
     const day2 = new Date("2026-03-28T16:00:00.000Z");
     const day3 = new Date("2026-03-29T16:00:00.000Z");
@@ -424,8 +504,8 @@ describe("recomputeLeaderboardUserDays", () => {
       dates: [day1, day2, day3],
     });
 
-    // day1 and day2 have data -> upsert; day3 has no data -> deleteMany
-    expect(db.leaderboardUserDay.upsert).toHaveBeenCalledTimes(2);
+    // day1 and day2 land in one bulk SQL upsert; day3 in one bulk deleteMany.
+    expect(db.$executeRaw).toHaveBeenCalledTimes(1);
     expect(db.leaderboardUserDay.deleteMany).toHaveBeenCalledTimes(1);
     expect(db.usageBucket.findMany).toHaveBeenCalledWith(
       expect.objectContaining({

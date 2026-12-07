@@ -2,7 +2,7 @@
 
 import Image from "next/image";
 import { useTranslations } from "next-intl";
-import { useRef, useState } from "react";
+import { useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Link } from "@/i18n/navigation";
@@ -45,8 +45,8 @@ export function SettingsPageHeader({
     viewer.email;
   const identityForInitial =
     viewer.name?.trim() || viewer.username || viewer.email;
-  const imageFailedRef = useRef(false);
-  const [, forceUpdate] = useState(0);
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const imageFailed = Boolean(viewer.image && failedSrc === viewer.image);
   const profileUsername = viewer.username?.trim();
   const homeHref = profileUsername
     ? `/u/${encodeURIComponent(profileUsername)}`
@@ -56,7 +56,7 @@ export function SettingsPageHeader({
     <header className="mb-3 px-4 pb-6 pt-1 sm:mb-4 sm:px-5 sm:pb-8 md:px-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div className="flex min-w-0 items-center gap-3">
-          {viewer.image && !imageFailedRef.current ? (
+          {viewer.image && !imageFailed ? (
             <Image
               src={viewer.image}
               alt=""
@@ -64,8 +64,7 @@ export function SettingsPageHeader({
               height={40}
               className="size-10 shrink-0 rounded-full object-cover"
               onError={() => {
-                imageFailedRef.current = true;
-                forceUpdate((n) => n + 1);
+                setFailedSrc(viewer.image);
               }}
               unoptimized
             />
@@ -75,19 +74,19 @@ export function SettingsPageHeader({
             </span>
           )}
           <div className="min-w-0">
-            <div className="truncate font-semibold text-foreground">
+            <h1 className="truncate text-base font-semibold text-foreground">
               {title}
-            </div>
+            </h1>
             <p className="text-sm text-muted-foreground">
               {t("headerSubtitle")}
             </p>
           </div>
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-2">
-          <Button type="button" variant="outline" size="sm" asChild>
+          <Button variant="outline" size="sm" asChild>
             <Link href={homeHref}>{t("goHome")}</Link>
           </Button>
-          <Button type="button" variant="outline" size="sm" asChild>
+          <Button variant="outline" size="sm" asChild>
             <Link href="/usage">{t("goDashboard")}</Link>
           </Button>
         </div>

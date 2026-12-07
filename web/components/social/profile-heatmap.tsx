@@ -1,10 +1,11 @@
 "use client";
 
+import { useTranslations } from "next-intl";
 import { useEffect, useRef } from "react";
 import { createFormatterCache } from "@/lib/bounded-map";
 import {
-  getHeatmapLevelLabel,
   getHeatmapLevelThresholds,
+  type HeatmapLevel,
 } from "@/lib/social/heatmap-levels";
 import type { ProfileHeatmapDay } from "@/lib/social/queries";
 import { formatDuration, formatTokenCount } from "@/lib/usage/format";
@@ -107,16 +108,13 @@ function getLevelClassName(level: ProfileHeatmapDay["level"]) {
   }
 }
 
-function getTooltipLabel(day: ProfileHeatmapDay) {
-  return `${day.date} · ${formatDuration(day.activeSeconds)} · ${day.sessions} sessions · ${formatTokenCount(day.totalTokens)} tokens`;
-}
-
 export function ProfileHeatmap({
   locale,
   days,
   lessLabel,
   moreLabel,
 }: ProfileHeatmapProps) {
+  const t = useTranslations("social.profile");
   const scrollerRef = useRef<HTMLDivElement>(null);
   const weeks = buildWeeks(days);
   const monthLabels = buildMonthLabels(weeks, locale);
@@ -129,6 +127,23 @@ export function ProfileHeatmap({
     styles.cell,
     "rounded-[3px] ring-1 ring-border/35 transition-colors",
   );
+
+  const getTooltipLabel = (day: ProfileHeatmapDay) =>
+    t("heatmapTooltip", {
+      date: day.date,
+      duration: formatDuration(day.activeSeconds),
+      sessions: day.sessions,
+      tokens: formatTokenCount(day.totalTokens, locale),
+    });
+
+  const getLegendLevelLabel = (level: HeatmapLevel) =>
+    level === 0
+      ? t("heatmapLegendBelow", {
+          tokens: formatTokenCount(thresholds[0], locale),
+        })
+      : t("heatmapLegendAtLeast", {
+          tokens: formatTokenCount(thresholds[level - 1], locale),
+        });
 
   useEffect(() => {
     const element = scrollerRef.current;
@@ -232,7 +247,7 @@ export function ProfileHeatmap({
           {([0, 1, 2, 3, 4] as const).map((level) => (
             <span
               key={level}
-              title={getHeatmapLevelLabel(level, thresholds)}
+              title={getLegendLevelLabel(level)}
               className={cn(
                 cellClassName,
                 styles.legendSwatch,

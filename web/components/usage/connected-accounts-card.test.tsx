@@ -13,6 +13,7 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("next-intl", () => ({
+  useLocale: () => "en",
   useTranslations: () => (key: string) =>
     ({
       empty: "No sign-in providers are connected yet.",
@@ -183,8 +184,8 @@ describe("ConnectedAccountsCard", () => {
       expect.objectContaining({
         body: JSON.stringify({
           provider: "github",
-          callbackURL: "/settings/authentication",
-          errorCallbackURL: "/settings/authentication",
+          callbackURL: "/en/settings/authentication",
+          errorCallbackURL: "/en/settings/authentication",
         }),
         method: "POST",
       }),
@@ -218,8 +219,8 @@ describe("ConnectedAccountsCard", () => {
       expect.objectContaining({
         body: JSON.stringify({
           provider: "gitlab",
-          callbackURL: "/settings/authentication",
-          errorCallbackURL: "/settings/authentication",
+          callbackURL: "/en/settings/authentication",
+          errorCallbackURL: "/en/settings/authentication",
         }),
         method: "POST",
       }),
@@ -279,5 +280,31 @@ describe("ConnectedAccountsCard", () => {
     });
 
     expect(container.textContent).toContain("Provider unavailable");
+  });
+
+  it("resets busy state and shows an error when link-social returns no redirect URL", async () => {
+    fetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({}),
+    } as Response);
+
+    await act(async () => {
+      root.render(
+        <ConnectedAccountsCard
+          accounts={[account("credential")]}
+          availableProviders={[githubProvider]}
+        />,
+      );
+    });
+
+    await act(async () => {
+      findButton("Connect")?.click();
+    });
+
+    const connectButton = findButton("Connect");
+    expect(connectButton?.disabled).toBe(false);
+    expect(container.textContent).toContain(
+      "Unable to connect this provider right now.",
+    );
   });
 });

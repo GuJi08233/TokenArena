@@ -436,18 +436,66 @@ export const achievementDefinitionMap = new Map<
   AchievementDefinition
 >(achievementDefinitions.map((definition) => [definition.code, definition]));
 
-const repeatableAchievementCodes = new Set<AchievementCode>([
-  "streak_3",
-  "streak_7",
-  "streak_14",
-  "streak_30",
-  "leaderboard_day_top50",
-  "leaderboard_week_top50",
-  "leaderboard_month_top50",
-  "leaderboard_all_time_top100",
-  "leaderboard_all_time_top10",
-  "leaderboard_all_time_first",
-]);
+export type AchievementRepeatRule =
+  | { mode: "once" }
+  | { mode: "threshold_step" }
+  | { mode: "external" };
+
+/**
+ * How often each achievement can be awarded.
+ *
+ * Social, streak, craft (`reasoning_*`, `cache_*`, `project_focus_*`), and
+ * all-time rank achievements all fall under the default `once`. As `recross`
+ * awards, repeating `POST` + `DELETE /api/usage/ingest`, toggling profile
+ * visibility, or unfollowing and following again re-issued them on demand to
+ * farm Arena points indefinitely.
+ */
+export function getAchievementRepeatRule(
+  code: AchievementCode,
+): AchievementRepeatRule {
+  switch (code) {
+    case "leaderboard_day_top50":
+    case "leaderboard_week_top50":
+    case "leaderboard_month_top50":
+      return { mode: "external" };
+    case "active_days_7":
+    case "active_days_30":
+    case "active_days_100":
+    case "active_days_365":
+    case "tokens_100k":
+    case "tokens_1m":
+    case "tokens_10m":
+    case "tokens_1b":
+    case "tokens_10b":
+    case "tokens_100b":
+    case "sessions_200":
+    case "sessions_1k":
+    case "sessions_5k":
+    case "sessions_20k":
+    case "sessions_100k":
+    case "spend_usd_100":
+    case "spend_usd_1k":
+    case "spend_usd_5k":
+    case "spend_usd_20k":
+    case "spend_usd_100k":
+    case "active_hours_10":
+    case "active_hours_100":
+    case "active_hours_200":
+    case "active_hours_500":
+    case "active_hours_2000":
+      return { mode: "threshold_step" };
+    default:
+      return { mode: "once" };
+  }
+}
+
+export const repeatableAchievementCodes = new Set<AchievementCode>(
+  achievementDefinitions
+    .filter(
+      (definition) => getAchievementRepeatRule(definition.code).mode !== "once",
+    )
+    .map((definition) => definition.code),
+);
 
 export function getAchievementCountBadgeValue(
   code: AchievementCode,

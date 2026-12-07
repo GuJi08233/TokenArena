@@ -226,12 +226,7 @@ export function formatLeaderboardWindowLabel(input: {
   locale: string;
   timezone?: string;
 }) {
-  if (
-    input.period === "all_time" ||
-    !input.windowStart ||
-    !input.windowEnd ||
-    input.timezone === null
-  ) {
+  if (input.period === "all_time" || !input.windowStart || !input.windowEnd) {
     return null;
   }
 

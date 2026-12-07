@@ -6,7 +6,14 @@ export const EMAIL_MAX_LENGTH = 254;
 /** The register and account forms enforce the same limit. */
 export const NAME_MAX_LENGTH = 50;
 
+/** Bound raw untrimmed input so whitespace padding cannot bypass size limits. */
+export const NAME_RAW_MAX_LENGTH = 200;
+
 const GUARDED_PATHS = new Set(["/sign-up/email", "/update-user"]);
+
+export function normalizeUserName(value: string): string {
+  return value.trim().slice(0, NAME_MAX_LENGTH);
+}
 
 function reject(message: string): never {
   throw APIError.from("BAD_REQUEST", {
@@ -45,7 +52,15 @@ export function assertUserInputWithinBounds(
   }
 
   if (input.name !== undefined) {
-    const name = typeof input.name === "string" ? input.name.trim() : "";
+    if (typeof input.name !== "string") {
+      reject("Name is required.");
+    }
+
+    if (input.name.length > NAME_RAW_MAX_LENGTH) {
+      reject("Name is too long.");
+    }
+
+    const name = input.name.trim();
 
     if (!name) {
       reject("Name is required.");
@@ -54,6 +69,8 @@ export function assertUserInputWithinBounds(
     if (name.length > NAME_MAX_LENGTH) {
       reject("Name is too long.");
     }
+
+    input.name = name;
   }
 
   if (input.image !== undefined && input.image !== null) {

@@ -106,8 +106,14 @@ export async function generateUniqueUsername(
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     const suffix = attempt === 0 ? "" : `.${createSuffix()}`;
     const maxBaseLength = USERNAME_MAX_LENGTH - suffix.length;
-    const candidateBase = base.slice(0, Math.max(maxBaseLength, 0)).trim();
+    const candidateBase = trimSeparators(
+      base.slice(0, Math.max(maxBaseLength, 0)).trim(),
+    );
     const candidate = `${candidateBase || fallbackBase}${suffix}`;
+    if (!isValidUsername(candidate)) {
+      continue;
+    }
+
     const existingUser = await findUserByUsername(candidate);
 
     if (!existingUser) {
@@ -137,6 +143,17 @@ export async function resolveCreatedUsername({
       }),
       usernameNeedsSetup: true,
       usernameAutoAdjusted: false,
+    };
+  }
+
+  if (!isValidUsername(normalizedProvidedUsername)) {
+    return {
+      username: await generateUniqueUsername(normalizedProvidedUsername, {
+        findUserByUsername,
+        createRandomSuffix,
+      }),
+      usernameNeedsSetup: false,
+      usernameAutoAdjusted: true,
     };
   }
 

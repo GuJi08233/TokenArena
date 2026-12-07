@@ -68,9 +68,10 @@ describe("usage format helpers", () => {
     expect(result).toBe("$0.005");
   });
 
-  it("formatUsdAmount formats tiny values with maximum precision", () => {
+  it("formatUsdAmount formats tiny values with maximum precision and normalizes -0", () => {
     const result = formatUsdAmount(0.001);
     expect(result).toBe("$0.001");
+    expect(formatUsdAmount(-0)).toBe("$0.00");
   });
 
   it("formatTokenCount handles negative values", () => {

@@ -267,9 +267,34 @@ describe("public profile optional achievements", () => {
       getPublicProfilePageData({ username: "example" }),
     ).rejects.toBe(error);
 
-    expect(mocks.getArenaSummaryForProfile).not.toHaveBeenCalled();
-    expect(mocks.getProfileAchievementWall).not.toHaveBeenCalled();
     expect(console.error).not.toHaveBeenCalled();
+  });
+
+  it("loads arena summary, achievement wall, and linked accounts concurrently with usage snapshot", async () => {
+    let releaseUsage!: () => void;
+    mocks.sessionAggregate.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          releaseUsage = () =>
+            resolve({
+              _sum: { activeSeconds: 600 },
+              _count: { _all: 3 },
+            });
+        }),
+    );
+
+    const pending = getPublicProfilePageData({ username: "example" });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Independent profile reads start before usage aggregation finishes.
+    expect(mocks.getArenaSummaryForProfile).toHaveBeenCalledWith("user-1");
+    expect(mocks.getProfileAchievementWall).toHaveBeenCalledWith("user-1", 5);
+    expect(mocks.accountFindMany).toHaveBeenCalledOnce();
+
+    releaseUsage();
+    const profile = await pending;
+    expectUsagePreserved(profile);
   });
 
   it.each([

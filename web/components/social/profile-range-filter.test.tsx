@@ -1,8 +1,16 @@
+// @vitest-environment jsdom
+
 import type { ReactNode } from "react";
+import { act } from "react";
+import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ProfileRangeFilter } from "./profile-range-filter";
+
+const mocks = vi.hoisted(() => ({
+  replace: vi.fn(),
+}));
 
 vi.mock("next-intl", () => ({
   useTranslations: (namespace: string) => (key: string) =>
@@ -22,12 +30,22 @@ vi.mock("@/i18n/navigation", () => ({
       {children}
     </a>
   ),
-  useRouter: () => ({ replace: vi.fn() }),
+  useRouter: () => ({ replace: mocks.replace }),
 }));
 
 const basePath = "/u/alice";
 
 describe("ProfileRangeFilter", () => {
+  beforeEach(() => {
+    mocks.replace.mockReset();
+  });
+
+  afterEach(() => {
+    delete (
+      globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
+    ).IS_REACT_ACT_ENVIRONMENT;
+  });
+
   it("links every preset back to the profile path", () => {
     const markup = renderToStaticMarkup(
       <ProfileRangeFilter
@@ -105,5 +123,56 @@ describe("ProfileRangeFilter", () => {
     );
 
     expect(markup).toContain('href="/u/a%20b?preset=30d"');
+  });
+
+  it("rejects inverted custom date ranges where from is after to", () => {
+    (
+      globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
+    ).IS_REACT_ACT_ENVIRONMENT = true;
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    try {
+      act(() => {
+        root.render(
+          <ProfileRangeFilter
+            basePath={basePath}
+            preset="custom"
+            from="2026-03-10T00:00:00.000Z"
+            to="2026-03-05T00:00:00.000Z"
+            timezone="UTC"
+          />,
+        );
+      });
+
+      const customButton = Array.from(
+        container.querySelectorAll("button"),
+      ).find((button) => button.textContent?.includes("usage.filters.custom"));
+      expect(customButton).toBeTruthy();
+
+      act(() => {
+        customButton?.click();
+      });
+
+      const applyButton = Array.from(document.querySelectorAll("button")).find(
+        (button) => button.textContent === "usage.filters.apply",
+      );
+      expect(applyButton).toBeTruthy();
+
+      act(() => {
+        applyButton?.click();
+      });
+
+      expect(mocks.replace).not.toHaveBeenCalled();
+      expect(document.body.textContent).toContain(
+        "usage.filters.invalidDateRange",
+      );
+    } finally {
+      act(() => {
+        root.unmount();
+      });
+      container.remove();
+    }
   });
 });

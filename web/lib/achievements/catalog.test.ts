@@ -3,6 +3,8 @@ import {
   achievementDefinitionMap,
   achievementDefinitions,
   getAchievementCountBadgeValue,
+  getAchievementRepeatRule,
+  repeatableAchievementCodes,
 } from "./catalog";
 
 describe("achievementDefinitions", () => {
@@ -37,24 +39,47 @@ describe("achievementDefinitionMap", () => {
 });
 
 describe("getAchievementCountBadgeValue", () => {
-  it("returns 0 for a non-repeatable achievement", () => {
-    // "first_sync" is not in repeatableAchievementCodes
-    expect(getAchievementCountBadgeValue("first_sync", 5)).toBe(0);
-    expect(getAchievementCountBadgeValue("sessions_1", 3)).toBe(0);
+  it("returns 0 for once-only achievements including streaks and all-time ranks", () => {
+    for (const code of [
+      "first_sync",
+      "sessions_1",
+      "streak_3",
+      "streak_7",
+      "streak_14",
+      "streak_30",
+      "leaderboard_all_time_top100",
+      "leaderboard_all_time_top10",
+      "leaderboard_all_time_first",
+    ] as const) {
+      expect(getAchievementRepeatRule(code).mode).toBe("once");
+      expect(getAchievementCountBadgeValue(code, 5)).toBe(0);
+    }
   });
 
-  it("returns 0 for a repeatable achievement with awardCount=1", () => {
-    // "streak_3" is repeatable but awardCount is 1
-    expect(getAchievementCountBadgeValue("streak_3", 1)).toBe(0);
+  it("returns 0 for a repeatable achievement with awardCount <= 1", () => {
+    expect(getAchievementCountBadgeValue("tokens_100k", 1)).toBe(0);
     expect(getAchievementCountBadgeValue("leaderboard_day_top50", 1)).toBe(0);
+    expect(getAchievementCountBadgeValue("spend_usd_100", 0)).toBe(0);
   });
 
-  it("returns awardCount for a repeatable achievement with awardCount>1", () => {
-    expect(getAchievementCountBadgeValue("streak_3", 5)).toBe(5);
-    expect(
-      getAchievementCountBadgeValue("leaderboard_all_time_first", 10),
-    ).toBe(10);
-    expect(getAchievementCountBadgeValue("streak_7", 3)).toBe(3);
+  it("returns awardCount for all external and threshold_step achievements when awardCount > 1", () => {
+    expect(repeatableAchievementCodes.size).toBe(28);
+    expect(getAchievementCountBadgeValue("leaderboard_day_top50", 4)).toBe(4);
+    expect(getAchievementCountBadgeValue("leaderboard_week_top50", 3)).toBe(3);
+    expect(getAchievementCountBadgeValue("leaderboard_month_top50", 2)).toBe(2);
+    expect(getAchievementCountBadgeValue("tokens_100k", 5)).toBe(5);
+    expect(getAchievementCountBadgeValue("sessions_200", 7)).toBe(7);
+    expect(getAchievementCountBadgeValue("spend_usd_100", 9)).toBe(9);
+    expect(getAchievementCountBadgeValue("active_hours_10", 6)).toBe(6);
+    expect(getAchievementCountBadgeValue("active_days_7", 8)).toBe(8);
+
+    for (const def of achievementDefinitions) {
+      const repeatable = getAchievementRepeatRule(def.code).mode !== "once";
+      expect(repeatableAchievementCodes.has(def.code)).toBe(repeatable);
+      expect(getAchievementCountBadgeValue(def.code, 3)).toBe(
+        repeatable ? 3 : 0,
+      );
+    }
   });
 });
 

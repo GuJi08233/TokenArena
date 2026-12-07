@@ -107,10 +107,22 @@ export default function CountUp({
 
   useEffect(() => {
     if (isInView && startWhen) {
+      const target = direction === "down" ? from : to;
+      const prefersReducedMotion =
+        typeof window !== "undefined" &&
+        window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+
       onStartStable();
 
+      if (prefersReducedMotion) {
+        motionValue.jump(target);
+        setDisplay(formatValueStable(target));
+        onEndStable();
+        return;
+      }
+
       const timeoutId = setTimeout(() => {
-        motionValue.set(direction === "down" ? from : to);
+        motionValue.set(target);
       }, delay * 1000);
 
       const durationTimeoutId = setTimeout(

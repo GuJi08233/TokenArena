@@ -8,6 +8,8 @@ const mocks = vi.hoisted(() => ({
   },
   tx: {
     $executeRaw: vi.fn(),
+    $queryRaw: vi.fn(),
+    leaderboardUserDay: { groupBy: vi.fn() },
     leaderboardPeriodResult: {
       findUnique: vi.fn(),
       upsert: vi.fn(),
@@ -118,7 +120,7 @@ describe("finalizePendingLeaderboardPeriods", () => {
             : [{ windowStart }],
         ),
     );
-    mocks.prisma.leaderboardUserDay.groupBy.mockResolvedValue([
+    mocks.tx.leaderboardUserDay.groupBy.mockResolvedValue([
       {
         userId: "user-1",
         _sum: {
@@ -133,6 +135,10 @@ describe("finalizePendingLeaderboardPeriods", () => {
         },
       },
     ]);
+    mocks.tx.$queryRaw.mockImplementation(
+      async (query: { values: unknown[] }) =>
+        query.values.map((userId) => ({ userId })),
+    );
     mocks.prisma.$transaction.mockImplementation(async (callback) =>
       callback(mocks.tx),
     );
@@ -146,7 +152,7 @@ describe("finalizePendingLeaderboardPeriods", () => {
     ]);
   });
 
-  it("issues a finished day under its window lock and the winners' locks", async () => {
+  it("issues a finished day under its window lock, ranks inside tx, re-checks privacy FOR SHARE, and updates computedAt", async () => {
     await finalizePendingLeaderboardPeriods(now);
 
     expect(mocks.prisma.$transaction).toHaveBeenCalledOnce();
@@ -154,34 +160,104 @@ describe("finalizePendingLeaderboardPeriods", () => {
       expect.any(Function),
       { timeout: 5_000 },
     );
+    expect(mocks.prisma.leaderboardUserDay.groupBy).not.toHaveBeenCalled();
+    expect(mocks.tx.leaderboardUserDay.groupBy).toHaveBeenCalledOnce();
+
     const [windowLock, userLock, counts, summary] = rawStatements();
-    expect(windowLock?.values).toEqual([2, "day:2026-04-04T16:00:00.000Z"]);
-    expect(userLock?.values).toEqual([1, "user-1"]);
-    // The issued check runs inside the window lock, and the winners' counts
-    // are only written once their locks are held.
+    expect(windowLock?.values).toEqual(["day:2026-04-04T16:00:00.000Z", 2]);
+    expect(userLock?.values).toEqual(["user-1", 1]);
+    // The issued check and ranking run inside the window lock, and the winners'
+    // counts are only written once their locks are held.
     const order = (mock: { mock: { invocationCallOrder: number[] } }) =>
       mock.mock.invocationCallOrder[0];
     expect(order(mocks.tx.$executeRaw)).toBeLessThan(
       order(mocks.tx.leaderboardPeriodResult.findUnique),
     );
+    expect(order(mocks.tx.leaderboardPeriodResult.findUnique)).toBeLessThan(
+      order(mocks.tx.leaderboardUserDay.groupBy),
+    );
+    expect(order(mocks.tx.leaderboardUserDay.groupBy)).toBeLessThan(
+      order(mocks.tx.$queryRaw),
+    );
     expect(mocks.tx.$executeRaw.mock.invocationCallOrder[1]).toBeLessThan(
       order(mocks.tx.leaderboardPeriodResult.upsert),
     );
+
+    const [privacyCheck] = mocks.tx.$queryRaw.mock.calls[0] as [
+      { sql: string; values: unknown[] },
+    ];
+    expect(privacyCheck.sql).toContain("FOR SHARE");
+    expect(privacyCheck.sql).toContain('"publicProfileEnabled" = true');
 
     expect(counts?.sql).toContain('"awardCount" + EXCLUDED."awardCount"');
     expect(counts?.values).toEqual(
       expect.arrayContaining(["user-1", "leaderboard_day_top50", 1]),
     );
-    // 95 + 10 crosses the 100-point threshold of level 2.
+    // 95 + 10 crosses the 100-point threshold of level 2, and computedAt is updated in lockstep.
     expect(summary?.sql).toContain('UPDATE "user_arena_summary"');
-    expect(summary?.values).toEqual(expect.arrayContaining(["user-1", 105, 2]));
+    expect(summary?.sql).toContain('"computedAt" =');
+    expect(summary?.values).toEqual(
+      expect.arrayContaining(["user-1", 105, 2, now.toISOString()]),
+    );
     expect(mocks.tx.leaderboardPeriodResult.update).toHaveBeenCalledWith({
       where: { id: `result-${latestDayStart.getTime()}` },
       data: { badgesIssuedAt: now },
     });
   });
 
-  it("stops when another pass issued the window first", async () => {
+  it("drops users who turned private before FOR SHARE check and closes rank gaps", async () => {
+    mocks.tx.leaderboardUserDay.groupBy.mockResolvedValue([
+      {
+        userId: "now-private",
+        _sum: {
+          inputTokens: BigInt(500),
+          outputTokens: BigInt(0),
+          reasoningTokens: BigInt(0),
+          cachedTokens: BigInt(0),
+          cacheCreationTokens: BigInt(0),
+          totalTokens: BigInt(500),
+          activeSeconds: 60,
+          sessions: 1,
+        },
+      },
+      {
+        userId: "still-public",
+        _sum: {
+          inputTokens: BigInt(100),
+          outputTokens: BigInt(0),
+          reasoningTokens: BigInt(0),
+          cachedTokens: BigInt(0),
+          cacheCreationTokens: BigInt(0),
+          totalTokens: BigInt(100),
+          activeSeconds: 60,
+          sessions: 1,
+        },
+      },
+    ]);
+    mocks.tx.$queryRaw.mockResolvedValue([{ userId: "still-public" }]);
+    mocks.tx.userArenaSummary.findMany.mockResolvedValue([]);
+
+    await finalizePendingLeaderboardPeriods(now);
+
+    expect(mocks.tx.leaderboardPeriodEntry.createMany).toHaveBeenCalledWith({
+      data: [
+        expect.objectContaining({
+          userId: "still-public",
+          rank: 1,
+        }),
+      ],
+    });
+    expect(mocks.tx.achievementAward.createMany).toHaveBeenCalledWith({
+      data: [
+        expect.objectContaining({
+          userId: "still-public",
+          progressValue: 1,
+        }),
+      ],
+    });
+  });
+
+  it("stops when another pass issued the window first without running ranking aggregation", async () => {
     mocks.tx.leaderboardPeriodResult.findUnique.mockResolvedValue({
       badgesIssuedAt: now,
     });
@@ -189,6 +265,8 @@ describe("finalizePendingLeaderboardPeriods", () => {
     await finalizePendingLeaderboardPeriods(now);
 
     expect(rawStatements()).toHaveLength(1);
+    expect(mocks.tx.leaderboardUserDay.groupBy).not.toHaveBeenCalled();
+    expect(mocks.tx.$queryRaw).not.toHaveBeenCalled();
     expect(mocks.tx.leaderboardPeriodResult.upsert).not.toHaveBeenCalled();
     expect(mocks.tx.achievementAward.createMany).not.toHaveBeenCalled();
     expect(mocks.tx.leaderboardPeriodResult.update).not.toHaveBeenCalled();

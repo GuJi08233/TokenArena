@@ -4,6 +4,7 @@ import {
   getPreviousRange,
   getZonedWeekdayHour,
   groupByHourOrDay,
+  InvalidDateRangeError,
   listRangeBuckets,
   MAX_CUSTOM_RANGE_DAYS,
   resolveDashboardRange,
@@ -126,21 +127,34 @@ describe("getZonedWeekdayHour", () => {
 });
 
 describe("getPreviousRange", () => {
-  it("shifts the range backward by the same duration", () => {
+  it("shifts the range backward to an exact non-overlapping inclusive window", () => {
     const range = resolveDashboardRange({
       preset: "7d",
       timezone: "UTC",
       now: new Date("2026-03-26T12:00:00.000Z"),
     });
     const previous = getPreviousRange(range);
+    const spanMs = range.to.getTime() - range.from.getTime() + 1;
 
-    expect(previous.from.getTime()).toBe(
-      range.from.getTime() - (range.to.getTime() - range.from.getTime()),
-    );
-    expect(previous.to.getTime()).toBe(range.from.getTime());
+    expect(previous.from.getTime()).toBe(range.from.getTime() - spanMs);
+    expect(previous.to.getTime()).toBe(range.from.getTime() - 1);
+    expect(previous.to.getTime() - previous.from.getTime() + 1).toBe(spanMs);
     expect(previous.preset).toBe(range.preset);
     expect(previous.timezone).toBe(range.timezone);
     expect(previous.granularity).toBe(range.granularity);
+  });
+
+  it("shifts date-only custom ranges cleanly without overlapping midnight or dropping the first millisecond", () => {
+    const range = resolveDashboardRange({
+      preset: "custom",
+      from: "2026-03-26",
+      to: "2026-03-27",
+      timezone: "UTC",
+    });
+    const previous = getPreviousRange(range);
+
+    expect(previous.from.toISOString()).toBe("2026-03-24T00:00:00.000Z");
+    expect(previous.to.toISOString()).toBe("2026-03-25T23:59:59.999Z");
   });
 });
 
@@ -464,5 +478,47 @@ describe("resolveDashboardRange with wall-clock custom edges", () => {
 
     expect(wallClock.from.getTime()).toBe(dateOnly.from.getTime());
     expect(wallClock.to.getTime()).toBe(dateOnly.to.getTime());
+  });
+
+  it("parses datetime-local values with optional fractional milliseconds in the account timezone", () => {
+    const result = resolveDashboardRange({
+      preset: "custom",
+      from: "2026-03-26T10:00:30.250",
+      to: "2026-03-26T18:00:30.500",
+      timezone: "Asia/Shanghai",
+    });
+
+    expect(result.from.toISOString()).toBe("2026-03-26T02:00:30.250Z");
+    expect(result.to.toISOString()).toBe("2026-03-26T10:00:30.499Z");
+  });
+
+  it("rejects inverted custom ranges including timezone-resolved mixed bounds", () => {
+    expect(() =>
+      resolveDashboardRange({
+        preset: "custom",
+        from: "2026-03-28",
+        to: "2026-03-26",
+        timezone: "UTC",
+      }),
+    ).toThrow(InvalidDateRangeError);
+
+    expect(() =>
+      resolveDashboardRange({
+        preset: "custom",
+        from: "2026-03-26T10:00",
+        to: "2026-03-26T10:00",
+        timezone: "UTC",
+      }),
+    ).toThrow(InvalidDateRangeError);
+
+    // 2026-03-26 in Asia/Shanghai starts at 2026-03-25T16:00:00.000Z > 2026-03-25T10:00:00.000Z.
+    expect(() =>
+      resolveDashboardRange({
+        preset: "custom",
+        from: "2026-03-26",
+        to: "2026-03-25T10:00:00.000Z",
+        timezone: "Asia/Shanghai",
+      }),
+    ).toThrow(InvalidDateRangeError);
   });
 });

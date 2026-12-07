@@ -1,8 +1,9 @@
 "use client";
 
 import { useTranslations } from "next-intl";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -20,6 +21,7 @@ type KeyDialogProps = {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   initialName?: string;
+  error?: string | null;
   pending?: boolean;
   onSubmit: (name: string) => Promise<void> | void;
 };
@@ -29,22 +31,21 @@ export function KeyDialog({
   open,
   onOpenChange,
   initialName,
+  error,
   pending = false,
   onSubmit,
 }: KeyDialogProps) {
   const t = useTranslations("usage.keys.dialog");
   const [name, setName] = useState(initialName ?? "");
 
+  useEffect(() => {
+    if (open) {
+      setName(initialName ?? "");
+    }
+  }, [open, initialName]);
+
   return (
-    <Dialog
-      open={open}
-      onOpenChange={(nextOpen) => {
-        if (nextOpen) {
-          setName(initialName ?? "");
-        }
-        onOpenChange(nextOpen);
-      }}
-    >
+    <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="border border-border/70 bg-card shadow-2xl">
         <DialogHeader>
           <DialogTitle>
@@ -56,6 +57,12 @@ export function KeyDialog({
               : t("renameDescription")}
           </DialogDescription>
         </DialogHeader>
+
+        {error ? (
+          <Alert variant="destructive" className="border-destructive/20">
+            <AlertDescription>{error}</AlertDescription>
+          </Alert>
+        ) : null}
 
         <form
           className="space-y-4"

@@ -30,21 +30,36 @@ export function LeaderboardPublicProfileButton({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ publicProfileEnabled: true }),
       });
-      const payload = await response.json();
+      const payload = (await response.json().catch(() => null)) as {
+        error?: unknown;
+        timezone?: string;
+        projectMode?: "hashed" | "raw";
+        publicProfileEnabled?: boolean;
+        bio?: string | null;
+      } | null;
 
       if (!response.ok) {
         throw new Error(
-          typeof payload.error === "string"
+          typeof payload?.error === "string"
             ? payload.error
             : tSettings("saveFailed"),
         );
+      }
+
+      if (
+        !payload ||
+        typeof payload.timezone !== "string" ||
+        typeof payload.projectMode !== "string" ||
+        typeof payload.publicProfileEnabled !== "boolean"
+      ) {
+        throw new Error(tSettings("saveFailed"));
       }
 
       emitPreferenceSavedNotice({
         timezone: payload.timezone,
         projectMode: payload.projectMode,
         publicProfileEnabled: payload.publicProfileEnabled,
-        bio: payload.bio,
+        bio: payload.bio ?? null,
       });
       refresh();
     } catch (requestError) {

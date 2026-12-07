@@ -308,6 +308,7 @@ export function TokenTrendCard({
                     key={view.value}
                     type="button"
                     size="xs"
+                    aria-pressed={metricView === view.value}
                     variant={metricView === view.value ? "secondary" : "ghost"}
                     onClick={() => setMetricView(view.value)}
                   >

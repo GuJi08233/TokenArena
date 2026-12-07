@@ -3,6 +3,7 @@ import type {
   AchievementAwardSource,
   Prisma,
 } from "../../generated/prisma/client";
+import { getAchievementRepeatRule } from "./catalog";
 import type { AchievementCode, AchievementStatus } from "./types";
 
 /**
@@ -11,11 +12,6 @@ import type { AchievementCode, AchievementStatus } from "./types";
  * 32-bit `integer` bounds while leaving room far beyond Lv.10.
  */
 export const MAX_THRESHOLD_STEP_AWARDS = 10_000;
-
-type RepeatRule =
-  | { mode: "once" }
-  | { mode: "threshold_step" }
-  | { mode: "external" };
 
 type StoredAchievementState = {
   lastQualified?: boolean;
@@ -40,52 +36,6 @@ export type PlannedAchievementAward = {
   thresholdValue: number;
   context: Prisma.InputJsonValue;
 };
-
-/**
- * How often each achievement can be awarded.
- *
- * Social, streak, craft (`reasoning_*`, `cache_*`, `project_focus_*`), and
- * all-time rank achievements all fall under the default `once`. As `recross`
- * awards, repeating `POST` + `DELETE /api/usage/ingest`, toggling profile
- * visibility, or unfollowing and following again re-issued them on demand to
- * farm Arena points indefinitely.
- */
-function getRepeatRule(code: AchievementCode): RepeatRule {
-  switch (code) {
-    case "leaderboard_day_top50":
-    case "leaderboard_week_top50":
-    case "leaderboard_month_top50":
-      return { mode: "external" };
-    case "active_days_7":
-    case "active_days_30":
-    case "active_days_100":
-    case "active_days_365":
-    case "tokens_100k":
-    case "tokens_1m":
-    case "tokens_10m":
-    case "tokens_1b":
-    case "tokens_10b":
-    case "tokens_100b":
-    case "sessions_200":
-    case "sessions_1k":
-    case "sessions_5k":
-    case "sessions_20k":
-    case "sessions_100k":
-    case "spend_usd_100":
-    case "spend_usd_1k":
-    case "spend_usd_5k":
-    case "spend_usd_20k":
-    case "spend_usd_100k":
-    case "active_hours_10":
-    case "active_hours_100":
-    case "active_hours_200":
-    case "active_hours_500":
-    case "active_hours_2000":
-      return { mode: "threshold_step" };
-    default:
-      return { mode: "once" };
-  }
-}
 
 function createAward(input: {
   userId: string;
@@ -140,7 +90,7 @@ export function buildAchievementAwardPlan(input: {
   const awards: PlannedAchievementAward[] = [];
 
   for (const status of input.statuses) {
-    const rule = getRepeatRule(status.code);
+    const rule = getAchievementRepeatRule(status.code);
 
     if (rule.mode === "external") {
       continue;

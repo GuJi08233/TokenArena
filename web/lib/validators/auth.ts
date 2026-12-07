@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  isReservedUsername,
   USERNAME_MAX_LENGTH,
   USERNAME_MIN_LENGTH,
   USERNAME_PATTERN,
@@ -31,7 +32,13 @@ export const usernameSchema = z
   .regex(
     USERNAME_PATTERN,
     "Username may only contain letters, numbers, underscores, and periods.",
-  );
+  )
+  .refine(
+    (value) =>
+      !value.startsWith(".") && !value.endsWith(".") && !value.includes(".."),
+    "Username cannot start or end with a period or contain consecutive periods.",
+  )
+  .refine((value) => !isReservedUsername(value), "This username is reserved.");
 
 export const loginSchema = z.object({
   email: emailSchema,

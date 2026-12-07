@@ -82,4 +82,28 @@ describe("parseJsonBody", () => {
       expect(result.response.status).toBe(413);
     }
   });
+
+  it("answers 415 when Content-Type is explicitly non-JSON", async () => {
+    for (const contentType of [
+      "text/plain",
+      "application/x-www-form-urlencoded",
+      "multipart/form-data; boundary=abc",
+    ]) {
+      const request = new Request("https://example.com/api", {
+        method: "POST",
+        headers: { "content-type": contentType },
+        body: JSON.stringify({ name: "ok" }),
+      });
+
+      const result = await parseJsonBody(request, schema);
+
+      expect(result.success).toBe(false);
+      if (!result.success) {
+        expect(result.response.status).toBe(415);
+        await expect(result.response.json()).resolves.toEqual({
+          error: "UNSUPPORTED_MEDIA_TYPE",
+        });
+      }
+    }
+  });
 });

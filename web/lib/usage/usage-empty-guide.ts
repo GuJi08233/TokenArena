@@ -31,24 +31,49 @@ export function getApiUrl(origin?: string): string {
 export const USAGE_EMPTY_INSTALL_COMMAND =
   "npm install -g @yishiguji/tokenarena@latest";
 
+const SAFE_UNQUOTED_SHELL_VALUE = /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/;
+
+/**
+ * Quote a value for POSIX shells whenever it contains any character outside
+ * the strictly safe unquoted URL subset.
+ */
+export function shellQuote(value: string): string {
+  if (SAFE_UNQUOTED_SHELL_VALUE.test(value)) {
+    return value;
+  }
+
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
 /**
  * Generate init command with API URL.
  * Usage: getInitCommand("https://token.yishiguji.com")
  */
 export function getInitCommand(apiUrl: string): string {
-  return `tokenarena init --api-url ${apiUrl}`;
+  return `tokenarena init --api-url ${shellQuote(apiUrl)}`;
 }
 
 /**
  * Generate detailed setup guide with comments.
  * Shows environment variable option and direct command.
  */
-export function getDetailedInitGuide(apiUrl: string): string {
-  return `# 方式一：直接指定服务器地址（推荐）
-tokenarena init --api-url ${apiUrl}
+export function getDetailedInitGuide(apiUrl: string, locale = "en"): string {
+  const quotedApiUrl = shellQuote(apiUrl);
+
+  if (locale === "zh") {
+    return `# 方式一：直接指定服务器地址（推荐）
+tokenarena init --api-url ${quotedApiUrl}
 
 # 方式二：先设置环境变量，再初始化
-export TOKEN_ARENA_API_URL=${apiUrl}
+export TOKEN_ARENA_API_URL=${quotedApiUrl}
+tokenarena init`;
+  }
+
+  return `# Option 1: Pass the server URL directly (recommended)
+tokenarena init --api-url ${quotedApiUrl}
+
+# Option 2: Set the environment variable first, then initialize
+export TOKEN_ARENA_API_URL=${quotedApiUrl}
 tokenarena init`;
 }
 

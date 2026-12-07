@@ -71,6 +71,7 @@ vi.mock("next-intl", () => ({
         emptyModels: "No model usage in this range.",
         emptyCost: "No priced usage in this range.",
         emptyTime: "No session duration data in this range.",
+        tokens: `${values?.value ?? ""} Tokens`,
       };
 
       return messages[key] ?? key;

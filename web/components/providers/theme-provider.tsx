@@ -7,13 +7,16 @@ import {
   useCallback,
   useLayoutEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import { persistClientTheme } from "@/lib/preferences-client";
 import {
+  isThemeMode,
   resolveThemeAppearance,
   type ThemeAppearance,
   type ThemeMode,
+  themeStorageKey,
 } from "@/lib/theme";
 
 type ThemeContextValue = {
@@ -28,6 +31,15 @@ function getSystemPrefersDark() {
   return window.matchMedia("(prefers-color-scheme: dark)").matches;
 }
 
+function readStoredThemeMode(): ThemeMode | null {
+  try {
+    const stored = window.localStorage.getItem(themeStorageKey);
+    return stored && isThemeMode(stored) ? stored : null;
+  } catch {
+    return null;
+  }
+}
+
 function applyTheme(themeMode: ThemeMode) {
   const resolvedTheme = resolveThemeAppearance(
     themeMode,
@@ -37,8 +49,6 @@ function applyTheme(themeMode: ThemeMode) {
   document.documentElement.classList.toggle("dark", resolvedTheme === "dark");
   document.documentElement.dataset.themeMode = themeMode;
   document.documentElement.style.colorScheme = resolvedTheme;
-
-  void persistClientTheme(themeMode);
 
   return resolvedTheme;
 }
@@ -57,13 +67,25 @@ export function ThemeProvider({
   const [resolvedTheme, setResolvedTheme] = useState<ThemeAppearance>(() =>
     resolveThemeAppearance(initialThemeMode, false),
   );
+  const syncedStoredRef = useRef(false);
 
-  // Layout effect: re-applies the class before paint after React resets the
-  // <html> attributes set by ThemeScript (dev Strict Mode remount).
+  // Layout effect: aligns with ThemeScript's localStorage -> cookie precedence
+  // before paint and avoids rewriting storage/cookies on initial mount.
   useLayoutEffect(() => {
-    setResolvedTheme(applyTheme(themeMode));
+    let activeThemeMode = themeMode;
 
-    if (themeMode !== "system") {
+    if (!syncedStoredRef.current) {
+      syncedStoredRef.current = true;
+      const storedThemeMode = readStoredThemeMode();
+      if (storedThemeMode && storedThemeMode !== themeMode) {
+        activeThemeMode = storedThemeMode;
+        setThemeModeState(storedThemeMode);
+      }
+    }
+
+    setResolvedTheme(applyTheme(activeThemeMode));
+
+    if (activeThemeMode !== "system") {
       return;
     }
 
@@ -80,7 +102,9 @@ export function ThemeProvider({
   }, [themeMode]);
 
   const setThemeMode = useCallback((nextThemeMode: ThemeMode) => {
+    syncedStoredRef.current = true;
     setThemeModeState(nextThemeMode);
+    void persistClientTheme(nextThemeMode);
   }, []);
 
   const value = useMemo(

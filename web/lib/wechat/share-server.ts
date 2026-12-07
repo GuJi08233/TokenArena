@@ -7,16 +7,18 @@ import {
 
 const ACCESS_TOKEN_TTL_BUFFER_MS = 5 * 60 * 1000;
 const DEFAULT_SHARE_TIMEOUT_MS = 30000;
+const WECHAT_FETCH_TIMEOUT_MS = 8_000;
+const WECHAT_INVALID_TOKEN_ERRCODES = new Set([40001, 42001]);
 
 const wechatAccessTokenResponseSchema = z.object({
-  access_token: z.string(),
-  expires_in: z.number().positive(),
+  access_token: z.string().optional(),
+  expires_in: z.number().positive().optional(),
   errcode: z.number().optional(),
   errmsg: z.string().optional(),
 });
 
 const wechatTicketResponseSchema = z.object({
-  ticket: z.string(),
+  ticket: z.string().optional(),
   errcode: z.number().optional(),
   errmsg: z.string().optional(),
 });
@@ -155,16 +157,20 @@ export async function getWechatAccessToken(fetchImpl: FetchLike = fetch) {
 
 async function requestWechatAccessToken(fetchImpl: FetchLike) {
   const { appid, secret } = getWechatEnv();
-  const searchParams = new URLSearchParams({
-    grant_type: "client_credential",
-    appid,
-    secret,
-  });
   const response = await fetchImpl(
-    `https://api.weixin.qq.com/cgi-bin/token?${searchParams.toString()}`,
+    "https://api.weixin.qq.com/cgi-bin/stable_token",
     {
-      method: "GET",
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        grant_type: "client_credential",
+        appid,
+        secret,
+      }),
       cache: "no-store",
+      signal: AbortSignal.timeout(WECHAT_FETCH_TIMEOUT_MS),
     },
   );
 
@@ -174,7 +180,13 @@ async function requestWechatAccessToken(fetchImpl: FetchLike) {
 
   const parsed = wechatAccessTokenResponseSchema.parse(await response.json());
 
-  if (!parsed.access_token) {
+  if (parsed.errcode && parsed.errcode !== 0) {
+    throw new Error(
+      `WECHAT_ACCESS_TOKEN_ERR_${parsed.errcode}: ${parsed.errmsg ?? "unknown"}`,
+    );
+  }
+
+  if (!parsed.access_token || !parsed.expires_in) {
     throw new Error(parsed.errmsg || "WECHAT_ACCESS_TOKEN_FAILED");
   }
 
@@ -184,7 +196,10 @@ async function requestWechatAccessToken(fetchImpl: FetchLike) {
   } satisfies WechatAccessTokenResult;
 }
 
-async function createWechatPcOpenSdkTicket(fetchImpl: FetchLike = fetch) {
+async function createWechatPcOpenSdkTicket(
+  fetchImpl: FetchLike = fetch,
+  attempt = 0,
+): Promise<string> {
   const accessToken = await getWechatAccessToken(fetchImpl);
   const response = await fetchImpl(
     `https://api.weixin.qq.com/cgi-bin/pcopensdk/ticket?access_token=${encodeURIComponent(accessToken)}`,
@@ -195,6 +210,7 @@ async function createWechatPcOpenSdkTicket(fetchImpl: FetchLike = fetch) {
       },
       body: JSON.stringify({ ticket_type: "pcopensdk" }),
       cache: "no-store",
+      signal: AbortSignal.timeout(WECHAT_FETCH_TIMEOUT_MS),
     },
   );
 
@@ -203,6 +219,21 @@ async function createWechatPcOpenSdkTicket(fetchImpl: FetchLike = fetch) {
   }
 
   const parsed = wechatTicketResponseSchema.parse(await response.json());
+
+  if (
+    parsed.errcode !== undefined &&
+    WECHAT_INVALID_TOKEN_ERRCODES.has(parsed.errcode) &&
+    attempt === 0
+  ) {
+    resetWechatAccessTokenCache();
+    return createWechatPcOpenSdkTicket(fetchImpl, attempt + 1);
+  }
+
+  if (parsed.errcode && parsed.errcode !== 0) {
+    throw new Error(
+      `WECHAT_TICKET_ERR_${parsed.errcode}: ${parsed.errmsg ?? "unknown"}`,
+    );
+  }
 
   if (!parsed.ticket) {
     throw new Error(parsed.errmsg || "WECHAT_TICKET_FAILED");

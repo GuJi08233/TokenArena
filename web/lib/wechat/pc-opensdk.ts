@@ -66,24 +66,44 @@ async function waitForWechatOpenSdk(timeoutMs = 5000) {
   }
 
   await new Promise<void>((resolve, reject) => {
-    const timeoutId = window.setTimeout(() => {
-      reject(new Error("timeout"));
-    }, timeoutMs);
-
     const sdk = window.wxopensdk;
 
     if (!sdk) {
-      window.clearTimeout(timeoutId);
       reject(new Error("unsupported"));
       return;
     }
 
+    let settled = false;
     const previousOnReady = sdk.onReady;
-    sdk.onReady = () => {
-      previousOnReady?.();
+
+    const cleanup = () => {
       window.clearTimeout(timeoutId);
+      if (sdk.onReady === handleReady) {
+        sdk.onReady = previousOnReady ?? null;
+      }
+    };
+
+    const handleReady = () => {
+      if (settled) {
+        previousOnReady?.();
+        return;
+      }
+      settled = true;
+      cleanup();
+      previousOnReady?.();
       resolve();
     };
+
+    const timeoutId = window.setTimeout(() => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      reject(new Error("timeout"));
+    }, timeoutMs);
+
+    sdk.onReady = handleReady;
   });
 
   if (!window.wxopensdk) {

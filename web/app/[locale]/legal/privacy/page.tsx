@@ -19,13 +19,13 @@ export async function generateMetadata({
   if (isZh(locale)) {
     return {
       title: "隐私协议 | Token Arena",
-      description: "Token Arena 隐私协议（详细版）。",
+      description: "Token Arena 隐私协议。",
     };
   }
 
   return {
     title: "Privacy Policy | Token Arena",
-    description: "Token Arena Privacy Policy (Detailed Draft).",
+    description: "Token Arena Privacy Policy.",
   };
 }
 

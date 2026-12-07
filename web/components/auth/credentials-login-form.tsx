@@ -144,7 +144,7 @@ export function CredentialsLoginForm({
   };
 
   return (
-    <form className="space-y-4" onSubmit={handleSubmit}>
+    <form className="space-y-4" noValidate onSubmit={handleSubmit}>
       {showInvalidSessionMessage ? (
         <Alert variant="destructive">
           <AlertDescription>{t("login.invalidSession")}</AlertDescription>
@@ -166,9 +166,16 @@ export function CredentialsLoginForm({
           value={email}
           onChange={(event) => setEmail(event.target.value)}
           aria-invalid={Boolean(status.emailError)}
+          aria-describedby={status.emailError ? "login-email-error" : undefined}
         />
         {status.emailError ? (
-          <p className="text-sm text-destructive">{status.emailError}</p>
+          <p
+            id="login-email-error"
+            role="alert"
+            className="text-sm text-destructive"
+          >
+            {status.emailError}
+          </p>
         ) : null}
       </div>
 
@@ -181,9 +188,18 @@ export function CredentialsLoginForm({
           value={password}
           onChange={(event) => setPassword(event.target.value)}
           aria-invalid={Boolean(status.passwordError)}
+          aria-describedby={
+            status.passwordError ? "login-password-error" : undefined
+          }
         />
         {status.passwordError ? (
-          <p className="text-sm text-destructive">{status.passwordError}</p>
+          <p
+            id="login-password-error"
+            role="alert"
+            className="text-sm text-destructive"
+          >
+            {status.passwordError}
+          </p>
         ) : null}
       </div>
 

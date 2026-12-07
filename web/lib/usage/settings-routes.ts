@@ -24,7 +24,9 @@ const PATH_TO_SECTION: Record<string, SettingsSectionId> = {
 export function parseSettingsSectionParam(
   segment: string,
 ): SettingsSectionId | null {
-  return PATH_TO_SECTION[segment] ?? null;
+  return Object.hasOwn(PATH_TO_SECTION, segment)
+    ? PATH_TO_SECTION[segment]
+    : null;
 }
 
 /** CLI keys section path (no locale prefix; use with next-intl `Link`). */

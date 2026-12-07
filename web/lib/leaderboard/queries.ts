@@ -1,5 +1,6 @@
 import "server-only";
 
+import { ADVISORY_LOCK_NAMESPACE, lockAdvisoryKeys } from "@/lib/advisory-lock";
 import { getPricingCatalog } from "@/lib/pricing/catalog";
 import {
   estimateCostUsd,
@@ -517,6 +518,28 @@ function isSnapshotFresh(input: {
   );
 }
 
+async function rankCostAggregatesWithDayStats(
+  aggregates: Iterable<LeaderboardUserUsageAggregate>,
+  window: LeaderboardWindow,
+  limit: number,
+) {
+  const ranked = rankSummaries(aggregates, new Map(), "estimated_cost", limit);
+  if (ranked.length === 0) {
+    return ranked;
+  }
+
+  const statsMap = await getLeaderboardDayStatsMap(
+    ranked.map((entry) => entry.userId),
+    window,
+  );
+
+  return ranked.map((entry) => ({
+    ...entry,
+    activeSeconds: statsMap.get(entry.userId)?.activeSeconds ?? 0,
+    sessions: statsMap.get(entry.userId)?.sessions ?? 0,
+  }));
+}
+
 /**
  * Top `limit` entries for a board, computed from scratch.
  *
@@ -565,20 +588,13 @@ async function computeGlobalSummaries(input: {
     ]);
 
     const aggregates = buildUserUsageAggregates(groupedRows, catalog);
-    const statsMap = await getLeaderboardDayStatsMap(
-      Array.from(aggregates.keys()),
+    const summaries = await rankCostAggregatesWithDayStats(
+      aggregates.values(),
       window,
+      input.limit,
     );
 
-    return {
-      window,
-      summaries: rankSummaries(
-        aggregates.values(),
-        statsMap,
-        "estimated_cost",
-        input.limit,
-      ),
-    };
+    return { window, summaries };
   }
 
   const rows = await prisma.leaderboardUserDay.groupBy({
@@ -639,6 +655,18 @@ async function computeGlobalSummaries(input: {
     [],
   );
 
+  // Populate estimatedCostUsd during snapshot rebuild so cached visits do not
+  // fall back to a live UsageBucket.groupBy query on every page load.
+  if (summaries.length > 0) {
+    const estimatedCostMap = await getEstimatedCostMapForUsers(
+      summaries.map((summary) => summary.userId),
+      window,
+    );
+    for (const summary of summaries) {
+      summary.estimatedCostUsd = estimatedCostMap.get(summary.userId) ?? 0;
+    }
+  }
+
   return { window, summaries };
 }
 
@@ -670,6 +698,36 @@ function snapshotEntryToSummary(row: {
   };
 }
 
+async function readPublicSnapshotSummaries(
+  db: Pick<Prisma.TransactionClient, "leaderboardSnapshotEntry">,
+  snapshotId: string,
+  limit = LEADERBOARD_PAGE_LIMIT,
+) {
+  const rows = await db.leaderboardSnapshotEntry.findMany({
+    where: {
+      snapshotId,
+      user: {
+        usagePreference: {
+          is: {
+            publicProfileEnabled: true,
+          },
+        },
+      },
+    },
+    orderBy: {
+      rank: "asc",
+    },
+    take: limit,
+  });
+
+  // Re-index contiguously from 1 in case private profiles in the top 50 were
+  // skipped by the SQL filter and replaced by lower-ranked snapshot entries.
+  return rows.map((row, index) => ({
+    ...snapshotEntryToSummary(row),
+    rank: index + 1,
+  }));
+}
+
 /**
  * Drop users who made their profile private after the summaries were read, and
  * close the gaps they leave in the ranks.
@@ -679,7 +737,7 @@ function snapshotEntryToSummary(row: {
  * until it expires. Locking the preference rows makes `updateUsagePreference`
  * either commit first, so its change is seen here, or wait until this snapshot
  * is written and then age it. The lock has to come before the transaction
- * touches the snapshot, because the preference update deletes snapshots while
+ * touches the snapshot, because the preference update ages snapshots while
  * holding its row lock; taking them in the other order would deadlock.
  */
 async function keepPublicSummaries(
@@ -694,6 +752,7 @@ async function keepPublicSummaries(
     SELECT "userId" FROM "UsagePreference"
     WHERE "userId" IN (${Prisma.join(summaries.map((summary) => summary.userId))})
       AND "publicProfileEnabled" = true
+    ORDER BY "userId" ASC
     FOR SHARE
   `);
   const visible = new Set(rows.map((row) => row.userId));
@@ -726,6 +785,45 @@ async function rebuildGlobalSnapshot(
   const snapshotMetric = toSnapshotMetric(metric);
 
   const { snapshot, summaries } = await prisma.$transaction(async (tx) => {
+    // Serialize cross-instance rebuilds for the same (period, metric) to
+    // prevent P2002 unique violations and out-of-order stale overwrites.
+    await lockAdvisoryKeys(tx, ADVISORY_LOCK_NAMESPACE.leaderboardFinalize, [
+      `snapshot:${period}:${snapshotMetric}`,
+    ]);
+
+    const current = await tx.leaderboardSnapshot.findUnique({
+      where: {
+        period_metric: {
+          period,
+          metric: snapshotMetric,
+        },
+      },
+    });
+    if (
+      current &&
+      sameLeaderboardWindow(
+        { start: current.windowStart, end: current.windowEnd },
+        window,
+      ) &&
+      (current.generatedAt.getTime() >= now.getTime() ||
+        isSnapshotFresh({
+          generatedAt: current.generatedAt,
+          snapshotWindow: {
+            start: current.windowStart,
+            end: current.windowEnd,
+          },
+          requestedWindow: window,
+          now,
+        }))
+    ) {
+      const existingSummaries = await readPublicSnapshotSummaries(
+        tx,
+        current.id,
+        LEADERBOARD_PAGE_LIMIT,
+      );
+      return { snapshot: current, summaries: existingSummaries };
+    }
+
     // react-doctor-disable-next-line react-doctor/async-parallel -- the preference rows must be locked before the snapshot is touched
     const summaries = await keepPublicSummaries(tx, computed);
     // react-doctor-disable-next-line react-doctor/server-sequential-independent-await -- see keepPublicSummaries for the lock order
@@ -818,20 +916,16 @@ async function ensureGlobalSnapshot(
       now,
     })
   ) {
-    const rows = await prisma.leaderboardSnapshotEntry.findMany({
-      where: {
-        snapshotId: existing.id,
-      },
-      orderBy: {
-        rank: "asc",
-      },
-      take: LEADERBOARD_PAGE_LIMIT,
-    });
+    const summaries = await readPublicSnapshotSummaries(
+      prisma,
+      existing.id,
+      LEADERBOARD_PAGE_LIMIT,
+    );
 
     return {
       snapshot: existing,
       window: requestedWindow,
-      summaries: rows.map(snapshotEntryToSummary),
+      summaries,
     };
   }
 
@@ -926,20 +1020,16 @@ async function getFollowingCostRankedSummaries(input: {
   ]);
 
   const aggregates = buildUserUsageAggregates(groupedRows, catalog);
-  const statsMap = await getLeaderboardDayStatsMap(
-    Array.from(aggregates.keys()),
+  const summaries = await rankCostAggregatesWithDayStats(
+    aggregates.values(),
     window,
+    LEADERBOARD_PAGE_LIMIT,
   );
 
   return {
     generatedAt: input.now,
     window,
-    summaries: rankSummaries(
-      aggregates.values(),
-      statsMap,
-      "estimated_cost",
-      LEADERBOARD_PAGE_LIMIT,
-    ),
+    summaries,
   };
 }
 

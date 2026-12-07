@@ -53,8 +53,12 @@ async function captureStatements() {
         return Promise.resolve(1);
       },
     ),
-    device: { upsert: vi.fn().mockResolvedValue({}) },
-    usageApiKey: { update: vi.fn().mockResolvedValue({}) },
+    device: {
+      findUnique: vi.fn().mockResolvedValue(null),
+      count: vi.fn().mockResolvedValue(0),
+      upsert: vi.fn().mockResolvedValue({}),
+    },
+    usageApiKey: { updateMany: vi.fn().mockResolvedValue({ count: 1 }) },
   };
   mocks.prisma.$transaction.mockImplementation(async (callback) =>
     callback(tx),

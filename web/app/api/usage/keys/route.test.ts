@@ -30,13 +30,17 @@ import {
   MAX_ACTIVE_USAGE_API_KEYS,
   UsageApiKeyLimitError,
 } from "@/lib/usage/api-keys";
-import { PATCH } from "./[id]/route";
-import { POST } from "./route";
+import { DELETE, PATCH } from "./[id]/route";
+import { GET, POST } from "./route";
 
-function jsonRequest(method: string, body: string) {
+function jsonRequest(
+  method: string,
+  body: string,
+  headers: Record<string, string> = {},
+) {
   return new Request("https://example.com/api/usage/keys", {
     method,
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", ...headers },
     body,
   });
 }
@@ -46,6 +50,64 @@ describe("usage key routes", () => {
     vi.clearAllMocks();
     resetRateLimiters();
     mocks.getOptionalSession.mockResolvedValue({ user: { id: "user-1" } });
+  });
+
+  it("sets Cache-Control: no-store on GET responses", async () => {
+    mocks.listUsageApiKeys.mockResolvedValueOnce([{ id: "key-1" }]);
+
+    const response = await GET();
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+  });
+
+  it("blocks cross-site CSRF requests on POST, PATCH, and DELETE with 403", async () => {
+    const csrfHeaders = {
+      "sec-fetch-site": "cross-site",
+      origin: "https://evil.example",
+    };
+
+    const postRes = await POST(
+      jsonRequest("POST", JSON.stringify({ name: "CLI" }), csrfHeaders),
+    );
+    expect(postRes.status).toBe(403);
+
+    const patchRes = await PATCH(
+      jsonRequest("PATCH", JSON.stringify({ name: "CLI" }), csrfHeaders),
+      { params: Promise.resolve({ id: "key-1" }) } as never,
+    );
+    expect(patchRes.status).toBe(403);
+
+    const deleteRes = await DELETE(
+      new Request("https://example.com/api/usage/keys/key-1", {
+        method: "DELETE",
+        headers: csrfHeaders,
+      }),
+      { params: Promise.resolve({ id: "key-1" }) } as never,
+    );
+    expect(deleteRes.status).toBe(403);
+    expect(mocks.deleteUsageApiKey).not.toHaveBeenCalled();
+  });
+
+  it("blocks non-JSON Content-Type on POST and PATCH with 415", async () => {
+    const postRes = await POST(
+      new Request("https://example.com/api/usage/keys", {
+        method: "POST",
+        headers: { "content-type": "text/plain" },
+        body: JSON.stringify({ name: "CLI" }),
+      }),
+    );
+    expect(postRes.status).toBe(415);
+
+    const patchRes = await PATCH(
+      new Request("https://example.com/api/usage/keys/key-1", {
+        method: "PATCH",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: "name=CLI",
+      }),
+      { params: Promise.resolve({ id: "key-1" }) } as never,
+    );
+    expect(patchRes.status).toBe(415);
   });
 
   it("answers 400 instead of 500 for a malformed or invalid key body", async () => {
@@ -58,7 +120,7 @@ describe("usage key routes", () => {
     expect(mocks.createUsageApiKey).not.toHaveBeenCalled();
   });
 
-  it("creates a key from a valid body", async () => {
+  it("creates a key from a valid body with Cache-Control: no-store", async () => {
     mocks.createUsageApiKey.mockResolvedValue({
       apiKey: { id: "key-1" },
       rawKey: "ta_raw",
@@ -69,6 +131,7 @@ describe("usage key routes", () => {
     );
 
     expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
     expect(mocks.createUsageApiKey).toHaveBeenCalledWith("user-1", "CLI");
   });
 

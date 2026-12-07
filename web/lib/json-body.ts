@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import type { z } from "zod";
+import { assertJsonContentType } from "@/lib/csrf";
 
 /** Ceiling for the JSON bodies of the settings, key and follow routes. */
 export const JSON_BODY_MAX_BYTES = 64 * 1024;
@@ -85,8 +86,9 @@ type ParsedJsonBody<Schema extends z.ZodType> =
   | { success: false; response: NextResponse };
 
 /**
- * Read and validate a JSON body: 413 when it is too large, 400 with the
- * issues when it does not match `schema`.
+ * Read and validate a JSON body: 415 for explicitly non-JSON `Content-Type`,
+ * 413 when it is too large, and 400 with the issues when it does not match
+ * `schema`.
  *
  * `schema.parse(await request.json())` threw on malformed JSON and on every
  * schema violation alike, so each bad request surfaced as a 500.
@@ -96,6 +98,14 @@ export async function parseJsonBody<Schema extends z.ZodType>(
   schema: Schema,
   maxBytes = JSON_BODY_MAX_BYTES,
 ): Promise<ParsedJsonBody<Schema>> {
+  const contentTypeError = assertJsonContentType(request);
+  if (contentTypeError) {
+    return {
+      success: false,
+      response: contentTypeError,
+    };
+  }
+
   const body = await readJsonBody(request, maxBytes);
 
   if (body.tooLarge) {

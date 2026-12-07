@@ -2,6 +2,7 @@ import { Users } from "lucide-react";
 import type { Metadata } from "next";
 import Image from "next/image";
 import { notFound } from "next/navigation";
+import Script from "next/script";
 import { getTranslations } from "next-intl/server";
 import { ProfileAchievementWall } from "@/components/social/profile-achievement-wall";
 import { ProfileArenaLevelBar } from "@/components/social/profile-arena-level";
@@ -68,14 +69,11 @@ export async function generateMetadata({
     getPublicProfileMetadata({ username }),
   ]);
   const description =
-    profileMetadata?.bio?.trim() ||
-    (locale === "zh"
-      ? "查看 ta 的 AI 使用数据与活跃记录"
-      : "See their AI usage stats and activity on Token Arena.");
+    profileMetadata?.bio?.trim() || t("metaDescriptionFallback");
   const pageUrl = buildAbsoluteUrl(
     `/${locale}/u/${encodeURIComponent(username)}`,
   );
-  const imageUrl = buildAbsoluteUrl("/logo_green.svg");
+  const imageUrl = buildAbsoluteUrl("/share-cover.png");
 
   return {
     title: `@${username} | Token Arena`,
@@ -230,12 +228,7 @@ export default async function PublicProfilePage({
               </div>
 
               {profile.isSelf ? (
-                <Button
-                  asChild
-                  className="w-full"
-                  type="button"
-                  variant="outline"
-                >
+                <Button asChild className="w-full" variant="outline">
                   <Link href="/settings/account">{t("editProfile")}</Link>
                 </Button>
               ) : null}
@@ -243,13 +236,20 @@ export default async function PublicProfilePage({
               {profile.isSelf &&
               profile.publicProfileEnabled &&
               wechatShareEnabled ? (
-                <ProfileWechatShareButton
-                  shareUrl={
-                    buildAbsoluteUrl(
-                      `/${locale}/u/${encodeURIComponent(profile.username)}`,
-                    ) ?? `/${locale}/u/${encodeURIComponent(profile.username)}`
-                  }
-                />
+                <>
+                  <Script
+                    src="https://res.wx.qq.com/connect/zh_CN/htmledition/js/wxopensdk.js"
+                    strategy="afterInteractive"
+                  />
+                  <ProfileWechatShareButton
+                    shareUrl={
+                      buildAbsoluteUrl(
+                        `/${locale}/u/${encodeURIComponent(profile.username)}`,
+                      ) ??
+                      `/${locale}/u/${encodeURIComponent(profile.username)}`
+                    }
+                  />
+                </>
               ) : !profile.isSelf ? (
                 <ProfileFollowAction
                   locale={locale}
@@ -329,8 +329,10 @@ export default async function PublicProfilePage({
                 <p className="text-sm text-muted-foreground">
                   {t("privateBannerDescription")}
                 </p>
-                <Button asChild type="button" variant="outline" size="sm">
-                  <Link href="/usage">{t("goToDashboard")}</Link>
+                <Button asChild variant="outline" size="sm">
+                  <Link href="/settings/preferences">
+                    {t("openPreferences")}
+                  </Link>
                 </Button>
               </CardContent>
             </Card>

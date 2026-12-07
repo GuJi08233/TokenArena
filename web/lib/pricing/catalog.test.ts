@@ -13,9 +13,11 @@ import {
   mergePricingCatalogSnapshots,
   normalizeModelLookupKey,
   normalizePricingCost,
+  PRICING_CATALOG_FAILURE_COOLDOWN_MS,
   PRICING_CATALOG_REVALIDATE_SECONDS,
   PRIMARY_PRICING_CATALOG_URL,
   PRIMARY_PRICING_MANIFEST_URL,
+  resetPricingCatalogFailureCooldown,
   stripDateSnapshotSuffix,
 } from "./catalog";
 
@@ -411,6 +413,54 @@ describe("pricing catalog snapshot", () => {
     expect(stripDateSnapshotSuffix("gpt-4.1-2025")).toBeNull();
     expect(stripDateSnapshotSuffix("deepseek-1017")).toBeNull();
   });
+
+  it("deduplicates normalized lookup keys preferring priced models and sorts MM-YYYY chronologically", () => {
+    const snapshot = createPricingCatalogSnapshot({
+      minimax: {
+        id: "minimax",
+        models: {
+          "MiniMax-M2.5": {
+            id: "MiniMax-M2.5",
+            cost: { input: 0.3, output: 1.2 },
+          },
+          "minimax-m2.5": {
+            id: "minimax-m2.5",
+            cost: null,
+          },
+        },
+      },
+      google: {
+        id: "google",
+        models: {
+          "deep-research-preview-12-2025": {
+            id: "deep-research-preview-12-2025",
+            cost: { input: 1, output: 2 },
+          },
+          "deep-research-preview-04-2026": {
+            id: "deep-research-preview-04-2026",
+            cost: { input: 1.5, output: 3 },
+          },
+        },
+      },
+    });
+
+    const minimaxModels = snapshot.find(([id]) => id === "minimax")?.[2] ?? [];
+    expect(minimaxModels).toHaveLength(1);
+    expect(minimaxModels[0]).toEqual([
+      "minimax-m2.5",
+      "MiniMax-M2.5",
+      null,
+      { input: 0.3, output: 1.2 },
+    ]);
+
+    const catalog = hydratePricingCatalogSnapshot(snapshot);
+    expect(
+      catalog.get("minimax")?.modelsByLower.get("minimax-m2.5")?.cost,
+    ).toEqual({ input: 0.3, output: 1.2 });
+    expect(
+      catalog.get("google")?.modelsByLower.get("deep-research-preview")?.id,
+    ).toBe("deep-research-preview-04-2026");
+  });
 });
 
 describe("pricing catalog provider filter", () => {
@@ -536,6 +586,8 @@ describe("mergePricingCatalogSnapshots", () => {
 
 describe("fetchPricingCatalogSnapshot", () => {
   afterEach(() => {
+    resetPricingCatalogFailureCooldown();
+    vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -835,5 +887,42 @@ describe("fetchPricingCatalogSnapshot", () => {
       "Failed to load the pricing catalog",
       expect.objectContaining({ error: expect.any(Error) }),
     );
+  });
+
+  it("short-circuits getPricingCatalog during the 60s failure cooldown and recovers afterward", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-07T00:00:00.000Z"));
+
+    const fetchMock = vi.fn().mockRejectedValue(new Error("offline"));
+    vi.stubGlobal("fetch", fetchMock);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    await expect(getPricingCatalog()).resolves.toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // Within cooldown: zero upstream fetches.
+    vi.advanceTimersByTime(PRICING_CATALOG_FAILURE_COOLDOWN_MS - 1_000);
+    await expect(getPricingCatalog()).resolves.toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // After cooldown expires: retries upstream and recovers.
+    vi.advanceTimersByTime(1_001);
+    const recoveryFetch = stubFetch((url) => {
+      if (url === PRIMARY_PRICING_CATALOG_URL) {
+        return Response.json({
+          openai: {
+            id: "openai",
+            models: { "gpt-5.4": { cost: { input: 2.5, output: 15 } } },
+          },
+        });
+      }
+      return new Response("unavailable", { status: 503 });
+    });
+
+    const recovered = await getPricingCatalog();
+    expect(recoveryFetch).toHaveBeenCalledTimes(2);
+    expect(
+      recovered?.get("openai")?.modelsByLower.get("gpt-5.4")?.cost,
+    ).toEqual({ input: 2.5, output: 15 });
   });
 });

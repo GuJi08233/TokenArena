@@ -1,11 +1,26 @@
 import { createHash, randomBytes } from "node:crypto";
+import { ADVISORY_LOCK_NAMESPACE, lockAdvisoryKeys } from "@/lib/advisory-lock";
 import { prisma } from "@/lib/prisma";
+import { getTransactionTimeoutMs } from "@/lib/transaction-timeout";
 import type { UsageApiKeyStatus } from "./types";
 
 /** Maximum active API keys allowed per account. */
 export const MAX_ACTIVE_USAGE_API_KEYS = 20;
 
 const BEARER_AUTH_HEADER_PATTERN = /^Bearer\s+(\S+)$/i;
+
+const USAGE_API_KEY_PUBLIC_SELECT = {
+  id: true,
+  userId: true,
+  name: true,
+  prefix: true,
+  status: true,
+  lastUsedAt: true,
+  createdAt: true,
+  updatedAt: true,
+} as const;
+
+type UsageApiKeyCountClient = Pick<typeof prisma, "usageApiKey">;
 
 export class UsageApiKeyLimitError extends Error {
   readonly limit: number;
@@ -48,8 +63,11 @@ export function generateUsageApiKey() {
   };
 }
 
-async function assertBelowActiveKeyLimit(userId: string) {
-  const activeCount = await prisma.usageApiKey.count({
+async function assertBelowActiveKeyLimit(
+  db: UsageApiKeyCountClient,
+  userId: string,
+) {
+  const activeCount = await db.usageApiKey.count({
     where: {
       userId,
       status: "active",
@@ -62,17 +80,24 @@ async function assertBelowActiveKeyLimit(userId: string) {
 }
 
 export async function createUsageApiKey(userId: string, name: string) {
-  await assertBelowActiveKeyLimit(userId);
-
   const nextKey = generateUsageApiKey();
-  const apiKey = await prisma.usageApiKey.create({
-    data: {
-      userId,
-      name: name.trim(),
-      prefix: nextKey.prefix,
-      keyHash: nextKey.keyHash,
+  const apiKey = await prisma.$transaction(
+    async (tx) => {
+      await lockAdvisoryKeys(tx, ADVISORY_LOCK_NAMESPACE.usageApiKey, [userId]);
+      await assertBelowActiveKeyLimit(tx, userId);
+
+      return tx.usageApiKey.create({
+        data: {
+          userId,
+          name: name.trim(),
+          prefix: nextKey.prefix,
+          keyHash: nextKey.keyHash,
+        },
+        select: USAGE_API_KEY_PUBLIC_SELECT,
+      });
     },
-  });
+    { timeout: getTransactionTimeoutMs() },
+  );
 
   return {
     rawKey: nextKey.raw,
@@ -84,6 +109,7 @@ export async function listUsageApiKeys(userId: string) {
   return prisma.usageApiKey.findMany({
     where: { userId },
     orderBy: { createdAt: "desc" },
+    select: USAGE_API_KEY_PUBLIC_SELECT,
   });
 }
 
@@ -95,41 +121,50 @@ export async function updateUsageApiKey(
     status?: UsageApiKeyStatus;
   },
 ) {
-  const existing = await prisma.usageApiKey.findFirst({
-    where: { id, userId },
-  });
+  return prisma.$transaction(
+    async (tx) => {
+      await lockAdvisoryKeys(tx, ADVISORY_LOCK_NAMESPACE.usageApiKey, [userId]);
 
-  if (!existing) {
-    return null;
-  }
+      const existing = await tx.usageApiKey.findFirst({
+        where: { id, userId },
+        select: { id: true, status: true },
+      });
 
-  if (input.status === "active" && existing.status !== "active") {
-    await assertBelowActiveKeyLimit(userId);
-  }
+      if (!existing) {
+        return null;
+      }
 
-  return prisma.usageApiKey.update({
-    where: { id },
-    data: {
-      name: input.name?.trim(),
-      status: input.status,
+      if (input.status === "active" && existing.status !== "active") {
+        await assertBelowActiveKeyLimit(tx, userId);
+      }
+
+      const updated = await tx.usageApiKey.updateMany({
+        where: { id, userId },
+        data: {
+          name: input.name?.trim(),
+          status: input.status,
+        },
+      });
+
+      if (updated.count === 0) {
+        return null;
+      }
+
+      return tx.usageApiKey.findFirst({
+        where: { id, userId },
+        select: USAGE_API_KEY_PUBLIC_SELECT,
+      });
     },
-  });
+    { timeout: getTransactionTimeoutMs() },
+  );
 }
 
 export async function deleteUsageApiKey(userId: string, id: string) {
-  const existing = await prisma.usageApiKey.findFirst({
+  const deleted = await prisma.usageApiKey.deleteMany({
     where: { id, userId },
   });
 
-  if (!existing) {
-    return false;
-  }
-
-  await prisma.usageApiKey.delete({
-    where: { id },
-  });
-
-  return true;
+  return deleted.count > 0;
 }
 
 export async function findUsageApiKeyByRaw(rawKey: string) {
@@ -143,7 +178,7 @@ export async function findUsageApiKeyByRaw(rawKey: string) {
     },
   });
 
-  if (!apiKey || apiKey.status === "disabled") {
+  if (!apiKey || apiKey.status !== "active") {
     return null;
   }
 

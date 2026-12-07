@@ -85,7 +85,7 @@ export function ThemeSwitcher({
         </PopoverTrigger>
         <PopoverContent
           align="end"
-          side="top"
+          side={footerIcon ? "top" : "bottom"}
           sideOffset={8}
           className="w-auto min-w-[10rem] p-1"
         >

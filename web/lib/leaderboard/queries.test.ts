@@ -15,7 +15,8 @@ const mocks = vi.hoisted(() => ({
   },
 }));
 
-vi.mock("@/lib/pricing/catalog", () => ({
+vi.mock("@/lib/pricing/catalog", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/pricing/catalog")>()),
   getPricingCatalog: mocks.getPricingCatalog,
 }));
 vi.mock("@/lib/prisma", () => ({ prisma: mocks.prisma }));
@@ -310,9 +311,13 @@ describe("cost leaderboard viewer rank", () => {
       })),
     );
     const lockedReads: unknown[] = [];
+    const advisoryLocks: unknown[] = [];
     mocks.prisma.$transaction.mockImplementation(
       async (fn: (tx: unknown) => unknown) =>
         fn({
+          $executeRaw: async (query: { sql: string; values: unknown[] }) => {
+            advisoryLocks.push(query);
+          },
           // The write transaction rereads visibility under a row lock.
           $queryRaw: async (query: { sql: string; values: unknown[] }) => {
             lockedReads.push(query.sql);
@@ -320,8 +325,12 @@ describe("cost leaderboard viewer rank", () => {
               publicUsers.has(userId as string) ? [{ userId }] : [],
             );
           },
-          leaderboardSnapshot: { upsert: async () => snapshot },
+          leaderboardSnapshot: {
+            findUnique: async () => null,
+            upsert: async () => snapshot,
+          },
           leaderboardSnapshotEntry: {
+            findMany: async () => entries,
             deleteMany: async () => {
               entries = [];
             },
@@ -346,6 +355,11 @@ describe("cost leaderboard viewer rank", () => {
       now: new Date(now.getTime() + 60_000),
     });
 
+    expect(advisoryLocks).toHaveLength(1);
+    expect((advisoryLocks[0] as { values: unknown[] }).values).toEqual([
+      "snapshot:all_time:total_tokens",
+      2,
+    ]);
     expect(lockedReads).toHaveLength(1);
     expect(lockedReads[0]).toContain("FOR SHARE");
     // The private user is not written back, and the ranks close up.
@@ -378,9 +392,14 @@ describe("cost leaderboard viewer rank", () => {
     mocks.prisma.$transaction.mockImplementation(
       async (fn: (tx: unknown) => unknown) =>
         fn({
+          $executeRaw: async () => undefined,
           $queryRaw: async () => [{ userId: "leader" }],
-          leaderboardSnapshot: { upsert: async () => snapshot },
+          leaderboardSnapshot: {
+            findUnique: async () => null,
+            upsert: async () => snapshot,
+          },
           leaderboardSnapshotEntry: {
+            findMany: async () => [],
             deleteMany: async () => undefined,
             createMany: async () => undefined,
           },
@@ -408,6 +427,248 @@ describe("cost leaderboard viewer rank", () => {
         "leader",
       ]);
     }
+  });
+
+  it("skips overwriting a snapshot if another instance committed a fresher one while waiting for the advisory lock", async () => {
+    const newerSnapshot = {
+      id: "newer-snapshot",
+      generatedAt: new Date(now.getTime() + 1_000),
+      windowStart: null,
+      windowEnd: null,
+    };
+    const upsertSpy = vi.fn();
+    mocks.prisma.leaderboardSnapshot.findUnique.mockResolvedValue(null);
+    mocks.prisma.leaderboardUserDay.groupBy.mockResolvedValue([
+      { userId: "stale-leader", _sum: snapshotEntry("stale-leader", 1) },
+    ]);
+    mocks.prisma.$transaction.mockImplementation(
+      async (fn: (tx: unknown) => unknown) =>
+        fn({
+          $executeRaw: async () => undefined,
+          $queryRaw: async () => [{ userId: "stale-leader" }],
+          leaderboardSnapshot: {
+            findUnique: async () => newerSnapshot,
+            upsert: upsertSpy,
+          },
+          leaderboardSnapshotEntry: {
+            findMany: async () => [snapshotEntry("fresh-leader", 1)],
+            deleteMany: vi.fn(),
+            createMany: vi.fn(),
+          },
+        }),
+    );
+
+    const page = await getLeaderboardPageData({
+      period: "all_time",
+      metric: "total_tokens",
+      now,
+    });
+
+    expect(upsertSpy).not.toHaveBeenCalled();
+    expect(page.global.entries.map((e) => e.userId)).toEqual(["fresh-leader"]);
+  });
+
+  it("populates estimatedCostUsd during total_tokens snapshot rebuild so cached visits skip live cost queries", async () => {
+    const snapshot = {
+      id: "rebuilt-tokens-cost",
+      generatedAt: now,
+      windowStart: null,
+      windowEnd: null,
+    };
+    let storedEntries: Array<Record<string, unknown>> = [];
+    mocks.prisma.leaderboardSnapshot.findUnique
+      .mockResolvedValueOnce(null)
+      .mockResolvedValue(snapshot);
+    mocks.prisma.leaderboardUserDay.groupBy.mockResolvedValue([
+      { userId: "leader", _sum: snapshotEntry("leader", 1) },
+    ]);
+    mocks.getPricingCatalog.mockResolvedValue(
+      new Map([
+        [
+          "openai",
+          {
+            id: "openai",
+            name: "OpenAI",
+            modelsByLower: new Map([
+              [
+                "gpt-5",
+                {
+                  id: "gpt-5",
+                  name: "GPT-5",
+                  cost: { input: 10, output: 20 },
+                },
+              ],
+            ]),
+          },
+        ],
+      ]),
+    );
+    mocks.prisma.usageBucket.groupBy.mockResolvedValue([
+      {
+        userId: "leader",
+        model: "gpt-5",
+        _sum: {
+          inputTokens: BigInt(1_000_000),
+          outputTokens: BigInt(0),
+          reasoningTokens: BigInt(0),
+          cachedTokens: BigInt(0),
+          cacheCreationTokens: BigInt(0),
+          totalTokens: BigInt(1_000_000),
+        },
+      },
+    ]);
+    mocks.prisma.$transaction.mockImplementation(
+      async (fn: (tx: unknown) => unknown) =>
+        fn({
+          $executeRaw: async () => undefined,
+          $queryRaw: async () => [{ userId: "leader" }],
+          leaderboardSnapshot: {
+            findUnique: async () => null,
+            upsert: async () => snapshot,
+          },
+          leaderboardSnapshotEntry: {
+            deleteMany: async () => undefined,
+            createMany: async ({
+              data,
+            }: {
+              data: Array<Record<string, unknown>>;
+            }) => {
+              storedEntries = data;
+            },
+          },
+        }),
+    );
+    mocks.prisma.leaderboardSnapshotEntry.findMany.mockImplementation(
+      async () => storedEntries,
+    );
+
+    const first = await getLeaderboardPageData({
+      period: "all_time",
+      metric: "total_tokens",
+      now,
+    });
+    expect(first.global.entries[0]?.estimatedCostUsd).toBe(10);
+    expect(storedEntries[0]?.estimatedCostUsd).toBe(10);
+    expect(mocks.prisma.usageBucket.groupBy).toHaveBeenCalledTimes(1);
+
+    // Subsequent cached read serves stored estimatedCostUsd without calling usageBucket.groupBy!
+    mocks.prisma.usageBucket.groupBy.mockClear();
+    const second = await getLeaderboardPageData({
+      period: "all_time",
+      metric: "total_tokens",
+      now: new Date(now.getTime() + 30_000),
+    });
+    expect(second.global.entries[0]?.estimatedCostUsd).toBe(10);
+    expect(mocks.prisma.usageBucket.groupBy).not.toHaveBeenCalled();
+  });
+
+  it("ranks and slices cost aggregates BEFORE calling getLeaderboardDayStatsMap", async () => {
+    const snapshot = {
+      id: "rebuilt-cost-many",
+      generatedAt: now,
+      windowStart: null,
+      windowEnd: null,
+    };
+    mocks.prisma.leaderboardSnapshot.findUnique.mockResolvedValue(null);
+    mocks.getPricingCatalog.mockResolvedValue(
+      new Map([
+        [
+          "openai",
+          {
+            id: "openai",
+            name: "OpenAI",
+            modelsByLower: new Map([
+              [
+                "gpt-5",
+                {
+                  id: "gpt-5",
+                  name: "GPT-5",
+                  cost: { input: 1, output: 1 },
+                },
+              ],
+            ]),
+          },
+        ],
+      ]),
+    );
+    // 130 users -> top 100 slice only should be passed to leaderboardUserDay.groupBy
+    const manyBucketRows = Array.from({ length: 130 }, (_, index) => ({
+      userId: `user-${String(index).padStart(3, "0")}`,
+      model: "gpt-5",
+      _sum: {
+        inputTokens: BigInt((index + 1) * 1_000_000),
+        outputTokens: BigInt(0),
+        reasoningTokens: BigInt(0),
+        cachedTokens: BigInt(0),
+        cacheCreationTokens: BigInt(0),
+        totalTokens: BigInt((index + 1) * 1_000_000),
+      },
+    }));
+    mocks.prisma.usageBucket.groupBy.mockResolvedValue(manyBucketRows);
+    mocks.prisma.$transaction.mockImplementation(
+      async (fn: (tx: unknown) => unknown) =>
+        fn({
+          $executeRaw: async () => undefined,
+          $queryRaw: async ({ values }: { values: unknown[] }) =>
+            values.map((userId) => ({ userId })),
+          leaderboardSnapshot: {
+            findUnique: async () => null,
+            upsert: async () => snapshot,
+          },
+          leaderboardSnapshotEntry: {
+            deleteMany: async () => undefined,
+            createMany: async () => undefined,
+          },
+        }),
+    );
+
+    await getLeaderboardPageData({
+      period: "all_time",
+      metric: "estimated_cost",
+      now,
+    });
+
+    expect(mocks.prisma.leaderboardUserDay.groupBy).toHaveBeenCalledOnce();
+    const statsQuery = mocks.prisma.leaderboardUserDay.groupBy.mock.calls[0][0];
+    expect(statsQuery.where.userId.in).toHaveLength(100);
+    // Highest spender is user-129, lowest 30 (user-000..029) were sliced off before SQL lookup.
+    expect(statsQuery.where.userId.in[0]).toBe("user-129");
+    expect(statsQuery.where.userId.in).not.toContain("user-000");
+  });
+
+  it("filters publicProfileEnabled in ensureGlobalSnapshot and renumbers skipped ranks contiguously", async () => {
+    mocks.prisma.leaderboardSnapshotEntry.findMany.mockResolvedValue([
+      snapshotEntry("first", 1),
+      snapshotEntry("third", 3),
+      snapshotEntry("fifty-first", 51),
+    ]);
+
+    const page = await getLeaderboardPageData({
+      period: "all_time",
+      metric: "estimated_cost",
+      now,
+    });
+
+    expect(mocks.prisma.leaderboardSnapshotEntry.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          snapshotId: "snapshot-1",
+          user: {
+            usagePreference: {
+              is: {
+                publicProfileEnabled: true,
+              },
+            },
+          },
+        },
+        take: 50,
+      }),
+    );
+    expect(page.global.entries.map((e) => [e.userId, e.rank])).toEqual([
+      ["first", 1],
+      ["third", 2],
+      ["fifty-first", 3],
+    ]);
   });
 
   it("adds a token viewer outside the cached top 50 using the SQL rank", async () => {
@@ -466,8 +727,12 @@ describe("cost leaderboard viewer rank", () => {
     mocks.prisma.$transaction.mockImplementation(
       async (fn: (tx: unknown) => unknown) =>
         fn({
+          $executeRaw: async () => undefined,
           $queryRaw: async () => [],
-          leaderboardSnapshot: { upsert: async () => snapshot },
+          leaderboardSnapshot: {
+            findUnique: async () => null,
+            upsert: async () => snapshot,
+          },
           leaderboardSnapshotEntry: {
             deleteMany: async () => undefined,
             createMany: async () => undefined,

@@ -22,7 +22,7 @@ vi.mock("next-intl/middleware", () => ({
   default: () => i18nRouting,
 }));
 
-import { proxy } from "./proxy";
+import { config, proxy } from "./proxy";
 
 function buildRequest(
   url: string,
@@ -50,6 +50,9 @@ describe("proxy protected routes", () => {
     "/zh/settings/cli-keys",
     "/en/following",
     "/zh/followers",
+    "/en/achievements",
+    "/zh/achievements",
+    "/en/achievements/detail",
   ])("redirects an unauthenticated request to %s", (path) => {
     const response = proxy(buildRequest(`http://localhost:3000${path}`));
 
@@ -125,6 +128,8 @@ describe("proxy public routes", () => {
     "/zh/people",
     "/en",
     "/zh/u/someone",
+    "/en/u/foo.bar",
+    "/u/alice.a1b2c3",
   ])("passes %s through to i18n routing", (path) => {
     const response = proxy(buildRequest(`http://localhost:3000${path}`));
 
@@ -133,7 +138,6 @@ describe("proxy public routes", () => {
   });
 
   it("does not treat a nested protected prefix as public", () => {
-    // `/usage/setup` must be protected too; the check is a prefix match.
     const response = proxy(
       buildRequest("http://localhost:3000/en/usage/setup"),
     );
@@ -141,22 +145,40 @@ describe("proxy public routes", () => {
     expect(response.status).toBe(307);
   });
 
-  it("does not protect a path that merely resembles a protected one", () => {
-    // The check is a raw prefix match, so `/settings` protects `/settings/x`
-    // but `/setting` is a different path and must pass through.
-    const response = proxy(buildRequest("http://localhost:3000/en/setting"));
+  it("uses path-segment boundaries so sibling prefixes are not falsely protected", () => {
+    for (const path of ["/en/setting", "/en/usages", "/en/achievements-info"]) {
+      const response = proxy(buildRequest(`http://localhost:3000${path}`));
+      expect(isI18nFallthrough(response)).toBe(true);
+    }
+  });
+});
 
-    expect(isI18nFallthrough(response)).toBe(true);
+describe("proxy matcher", () => {
+  const matcherPattern = new RegExp(`^${config.matcher[0]}$`);
+
+  it.each([
+    "/en/u/foo.bar",
+    "/u/alice.a1b2c3",
+    "/en/usage/foo.bar",
+    "/en/achievements",
+    "/zh/leaderboard",
+  ])("matches page path %s", (path) => {
+    expect(matcherPattern.test(path)).toBe(true);
   });
 
-  it("knows the prefix match is deliberate, not path-segment aware", () => {
-    // Documented consequence of `startsWith`: `/usages` is protected even
-    // though it is not a route. Over-protecting is the safe direction — an
-    // unknown path redirects to login and then 404s — so this is pinned rather
-    // than changed.
-    const response = proxy(buildRequest("http://localhost:3000/en/usages"));
-
-    expect(response.status).toBe(307);
+  it.each([
+    "/api",
+    "/api/badges/alice",
+    "/_next/static/chunk.js",
+    "/_vercel/insights/script.js",
+    "/favicon.ico",
+    "/logo_green.svg",
+    "/en/u/alice/activity.svg",
+    "/robots.txt",
+    "/manifest.webmanifest",
+    "/fonts/inter.woff2",
+  ])("skips API or static asset path %s", (path) => {
+    expect(matcherPattern.test(path)).toBe(false);
   });
 });
 
@@ -198,6 +220,11 @@ describe("proxy locale detection for redirects", () => {
 describe("proxy security headers", () => {
   it.each([
     ["an i18n fallthrough", "http://localhost:3000/en/leaderboard", undefined],
+    [
+      "a dotted username profile",
+      "http://localhost:3000/en/u/foo.bar",
+      undefined,
+    ],
     ["a login redirect", "http://localhost:3000/en/usage", undefined],
     [
       "an authenticated bounce",
@@ -214,6 +241,9 @@ describe("proxy security headers", () => {
     expect(response.headers.get("x-content-type-options")).toBe("nosniff");
     expect(response.headers.get("referrer-policy")).toBe(
       "strict-origin-when-cross-origin",
+    );
+    expect(response.headers.get("permissions-policy")).toBe(
+      "camera=(), microphone=(), geolocation=()",
     );
   });
 });

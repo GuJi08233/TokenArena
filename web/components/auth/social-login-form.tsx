@@ -65,11 +65,17 @@ export function SocialLoginForm({
     setFormError(null);
 
     try {
-      await authClient.signIn.social({
+      const result = await authClient.signIn.social({
         provider: provider.id,
         callbackURL,
         newUserCallbackURL,
       });
+
+      if (result?.error) {
+        setFormError(
+          getAuthErrorMessage(result.error, t("login.errors.default")),
+        );
+      }
     } catch (error) {
       setFormError(getAuthErrorMessage(error, t("login.errors.default")));
     } finally {
