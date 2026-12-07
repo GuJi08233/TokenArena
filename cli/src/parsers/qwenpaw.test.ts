@@ -185,4 +185,161 @@ describe("QwenPawParser", () => {
     const parser = new QwenPawParser({ workspacePath: workspaceBase });
     expect(parser.isInstalled()).toBe(true);
   });
+
+  it("handles out-of-order and invalid session message timestamps without inverting firstMessageAt", async () => {
+    const workspaceBase = makeTempDir("tokenarena-qwenpaw-unsorted-");
+    const workspacePath = join(workspaceBase, "default");
+    mkdirSync(workspacePath);
+    mkdirSync(join(workspacePath, "sessions"));
+
+    writeFileSync(
+      join(workspacePath, "chats.json"),
+      JSON.stringify({
+        chats: [
+          {
+            channel: "console",
+            created_at: "2026-04-29T06:00:00.000Z",
+            id: "chat-1",
+            name: "unsorted",
+            session_id: "sess-unsorted",
+            user_id: "default",
+            status: "idle",
+            updated_at: "2026-04-29T06:10:00.000Z",
+          },
+        ],
+        version: 1,
+      }),
+      "utf-8",
+    );
+
+    writeFileSync(
+      join(workspacePath, "sessions", "default_sess-unsorted.json"),
+      JSON.stringify({
+        agent: {
+          memory: {
+            content: [
+              [
+                {
+                  id: "msg_later",
+                  name: "assistant",
+                  role: "assistant",
+                  content: [{ type: "text", text: "later" }],
+                  timestamp: "2026-04-29T06:10:00.000Z",
+                },
+                null,
+              ],
+              [
+                {
+                  id: "msg_bad_ts",
+                  name: "user",
+                  role: "user",
+                  content: [{ type: "text", text: "invalid" }],
+                  timestamp: "not-a-valid-date",
+                },
+                null,
+              ],
+              [
+                {
+                  id: "msg_earlier",
+                  name: "user",
+                  role: "user",
+                  content: [{ type: "text", text: "earlier" }],
+                  timestamp: "2026-04-29T06:05:00.000Z",
+                },
+                null,
+              ],
+            ],
+          },
+        },
+      }),
+      "utf-8",
+    );
+
+    const parser = new QwenPawParser({ workspacePath: workspaceBase });
+    const result = await parser.parse();
+
+    expect(result.sessions).toHaveLength(1);
+    expect(result.sessions[0]).toMatchObject({
+      source: "qwenpaw",
+      project: "default",
+      sessionHash: "sess-unsorted",
+      firstMessageAt: "2026-04-29T06:05:00.000Z",
+      lastMessageAt: "2026-04-29T06:10:00.000Z",
+      durationSeconds: 300,
+      activeSeconds: 300,
+      messageCount: 2,
+      userMessageCount: 1,
+    });
+  });
+
+  it("skips sessions with empty or whitespace session_id values", async () => {
+    const workspaceBase = makeTempDir("tokenarena-qwenpaw-empty-sid-");
+    const workspacePath = join(workspaceBase, "default");
+    mkdirSync(workspacePath);
+    mkdirSync(join(workspacePath, "sessions"));
+
+    writeFileSync(
+      join(workspacePath, "chats.json"),
+      JSON.stringify({
+        chats: [
+          {
+            channel: "console",
+            created_at: "2026-04-29T06:00:00.000Z",
+            id: "chat-empty",
+            name: "empty",
+            session_id: "",
+            user_id: "default",
+            status: "idle",
+            updated_at: "2026-04-29T06:05:00.000Z",
+          },
+          {
+            channel: "console",
+            created_at: "2026-04-29T06:00:00.000Z",
+            id: "chat-spaces",
+            name: "spaces",
+            session_id: "   ",
+            user_id: "default",
+            status: "idle",
+            updated_at: "2026-04-29T06:05:00.000Z",
+          },
+        ],
+        version: 1,
+      }),
+      "utf-8",
+    );
+
+    const sessionPayload = JSON.stringify({
+      agent: {
+        memory: {
+          content: [
+            [
+              {
+                id: "msg_1",
+                name: "user",
+                role: "user",
+                content: [{ type: "text", text: "hi" }],
+                timestamp: "2026-04-29T06:00:00.000Z",
+              },
+              null,
+            ],
+          ],
+        },
+      },
+    });
+    writeFileSync(
+      join(workspacePath, "sessions", "console_.json"),
+      sessionPayload,
+      "utf-8",
+    );
+    writeFileSync(
+      join(workspacePath, "sessions", "console_   .json"),
+      sessionPayload,
+      "utf-8",
+    );
+
+    const parser = new QwenPawParser({ workspacePath: workspaceBase });
+    const result = await parser.parse();
+
+    expect(result.sessions).toEqual([]);
+  });
 });

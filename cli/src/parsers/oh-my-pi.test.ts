@@ -100,4 +100,111 @@ describe("OhMyPiParser", () => {
       primaryModel: "gpt-5.4",
     });
   });
+
+  it("subtracts reasoning from output, extracts cacheWrite, and scopes dedup keys safely", async () => {
+    const sessionsDir = makeTempDir("tokenarena-oh-my-pi-accounting-");
+    const sessionFileDir = join(sessionsDir, "workspace-tokenarena");
+    mkdirSync(sessionFileDir, { recursive: true });
+
+    const sharedRow = {
+      type: "message",
+      id: "msg-1",
+      timestamp: "2026-03-26T10:00:04.000Z",
+      message: {
+        role: "assistant",
+        model: "claude-sonnet-4",
+        usage: {
+          input: 100,
+          output: 50,
+          thinkingTokens: 20,
+          cacheRead: 30,
+          cacheWrite: 40,
+        },
+      },
+    };
+
+    writeFileSync(
+      join(sessionFileDir, "sess-1.jsonl"),
+      [
+        JSON.stringify({
+          type: "session",
+          id: "sess-1",
+          cwd: "/Users/dev/tokenarena",
+        }),
+        JSON.stringify(sharedRow),
+      ].join("\n"),
+      "utf-8",
+    );
+
+    // Forked copy + cache_write-only entry
+    writeFileSync(
+      join(sessionFileDir, "sess-1-fork.jsonl"),
+      [
+        JSON.stringify({
+          type: "session",
+          id: "sess-1-fork",
+          cwd: "/Users/dev/tokenarena",
+        }),
+        JSON.stringify(sharedRow),
+        JSON.stringify({
+          type: "message",
+          id: "msg-2",
+          timestamp: "2026-03-26T10:01:00.000Z",
+          message: {
+            role: "assistant",
+            model: "claude-sonnet-4",
+            usage: {
+              cache_write: 25,
+            },
+          },
+        }),
+      ].join("\n"),
+      "utf-8",
+    );
+
+    // Distinct session reusing bare id "msg-1" at a different timestamp
+    writeFileSync(
+      join(sessionFileDir, "sess-2.jsonl"),
+      [
+        JSON.stringify({
+          type: "session",
+          id: "sess-2",
+          cwd: "/Users/dev/tokenarena",
+        }),
+        JSON.stringify({
+          type: "message",
+          id: "msg-1",
+          timestamp: "2026-03-26T10:05:00.000Z",
+          message: {
+            role: "assistant",
+            model: "claude-sonnet-4",
+            usage: {
+              inputTokens: 10,
+              outputTokens: 15,
+              reasoningOutputTokens: 5,
+              cacheReadTokens: 8,
+              cacheWriteTokens: 12,
+            },
+          },
+        }),
+      ].join("\n"),
+      "utf-8",
+    );
+
+    const parser = new OhMyPiParser(sessionsDir);
+    const result = await parser.parse();
+
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]).toMatchObject({
+      source: "oh-my-pi",
+      model: "claude-sonnet-4",
+      project: "tokenarena",
+      inputTokens: 110,
+      outputTokens: 40,
+      reasoningTokens: 25,
+      cachedTokens: 38,
+      cacheCreationTokens: 77,
+      totalTokens: 290,
+    });
+  });
 });

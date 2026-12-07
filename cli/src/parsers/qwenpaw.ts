@@ -86,7 +86,9 @@ function createToolDefinition(usagePath: string): ToolDefinition {
 
 function toSafeNumber(value: unknown): number {
   const numberValue = Number(value);
-  return Number.isFinite(numberValue) && numberValue > 0 ? numberValue : 0;
+  return Number.isFinite(numberValue) && numberValue > 0
+    ? Math.trunc(numberValue)
+    : 0;
 }
 
 function parseUsageDate(value: string): Date | null {
@@ -210,7 +212,12 @@ export class QwenPawParser implements IParser {
         const sessionFiles = this.getSessionFiles(sessionsPath);
 
         for (const chat of chatsFile.chats) {
-          const sessionFileContent = sessionFiles.get(chat.session_id);
+          const sessionId =
+            typeof chat.session_id === "string" ? chat.session_id.trim() : "";
+          if (!sessionId) {
+            continue;
+          }
+          const sessionFileContent = sessionFiles.get(sessionId);
           if (!sessionFileContent) {
             continue;
           }
@@ -222,11 +229,15 @@ export class QwenPawParser implements IParser {
             const sessionMessages = this.extractMessages(sessionData);
 
             for (const msg of sessionMessages) {
+              const timestamp = new Date(msg.timestamp);
+              if (Number.isNaN(timestamp.getTime())) {
+                continue;
+              }
               events.push({
-                sessionId: chat.session_id,
+                sessionId,
                 source: TOOL_ID,
                 project: workspaceDir,
-                timestamp: new Date(msg.timestamp),
+                timestamp,
                 role: msg.role as "user" | "assistant",
               });
             }
@@ -261,8 +272,11 @@ export class QwenPawParser implements IParser {
           // Extract session_id from filename: format is "{channel}_{session_id}.json"
           const sessionId = fileName
             .replace(/^[^_]+_/, "")
-            .replace(".json", "");
-          files.set(sessionId, content);
+            .replace(/\.json$/, "")
+            .trim();
+          if (sessionId) {
+            files.set(sessionId, content);
+          }
         }
       }
     } catch {
@@ -299,6 +313,7 @@ export class QwenPawParser implements IParser {
     const sessionMap = new Map<
       string,
       {
+        sessionId: string;
         source: string;
         project: string;
         firstMessageAt: Date;
@@ -310,10 +325,13 @@ export class QwenPawParser implements IParser {
     >();
 
     for (const event of events) {
-      const key = `${event.sessionId}|${event.source}|${event.project}`;
+      const sessionId = event.sessionId.trim();
+      if (!sessionId || Number.isNaN(event.timestamp.getTime())) continue;
+      const key = JSON.stringify([sessionId, event.source, event.project]);
 
       if (!sessionMap.has(key)) {
         sessionMap.set(key, {
+          sessionId,
           source: event.source,
           project: event.project,
           firstMessageAt: event.timestamp,
@@ -327,10 +345,12 @@ export class QwenPawParser implements IParser {
       const session = sessionMap.get(key);
       if (!session) continue;
 
-      session.lastMessageAt =
-        event.timestamp > session.lastMessageAt
-          ? event.timestamp
-          : session.lastMessageAt;
+      if (event.timestamp < session.firstMessageAt) {
+        session.firstMessageAt = event.timestamp;
+      }
+      if (event.timestamp > session.lastMessageAt) {
+        session.lastMessageAt = event.timestamp;
+      }
       session.messageCount++;
 
       if (event.role === "user") {
@@ -338,14 +358,17 @@ export class QwenPawParser implements IParser {
       }
     }
 
-    return Array.from(sessionMap.entries()).map(([sessionKey, sessionData]) => {
-      const [sessionHash] = sessionKey.split("|");
+    return Array.from(sessionMap.values()).map((sessionData) => {
+      const sessionHash = sessionData.sessionId;
       const firstMessageAt = sessionData.firstMessageAt.toISOString();
       const lastMessageAt = sessionData.lastMessageAt.toISOString();
-      const durationSeconds = Math.floor(
-        (sessionData.lastMessageAt.getTime() -
-          sessionData.firstMessageAt.getTime()) /
-          1000,
+      const durationSeconds = Math.max(
+        0,
+        Math.floor(
+          (sessionData.lastMessageAt.getTime() -
+            sessionData.firstMessageAt.getTime()) /
+            1000,
+        ),
       );
 
       // For now, we don't have token data from sessions, so set to 0

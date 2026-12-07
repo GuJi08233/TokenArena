@@ -143,6 +143,78 @@ describe("credit helpers", () => {
       project: "c",
     });
   });
+
+  it("carries fractional credit deltas into whole safe integers so aggregation does not drop them", () => {
+    const entries = creditSnapshotsToEntries([
+      {
+        timestamp: new Date("2026-07-24T10:00:00.000Z"),
+        totalUsed: 10.6,
+        project: "a",
+        sessionId: "s1",
+        model: "efficient",
+        runId: "r1",
+      },
+      // IEEE-754 drift: 12.6 - 10.6 = 1.9999999999999982 -> whole 2
+      {
+        timestamp: new Date("2026-07-24T10:05:00.000Z"),
+        totalUsed: 12.6,
+        project: "a",
+        sessionId: "s1",
+        model: "efficient",
+        runId: "r2",
+      },
+      // Fractional step: +0.6 (carried)
+      {
+        timestamp: new Date("2026-07-24T10:10:00.000Z"),
+        totalUsed: 13.2,
+        project: "a",
+        sessionId: "s1",
+        model: "efficient",
+        runId: "r3",
+      },
+      // Fractional step: +0.6 -> accumulated 1.2 -> emits 1, carries 0.2
+      {
+        timestamp: new Date("2026-07-24T10:15:00.000Z"),
+        totalUsed: 13.8,
+        project: "a",
+        sessionId: "s1",
+        model: "efficient",
+        runId: "r4",
+      },
+      // Quota reset clears pending carry (0.2)
+      {
+        timestamp: new Date("2026-07-24T10:20:00.000Z"),
+        totalUsed: 1.0,
+        project: "a",
+        sessionId: "s1",
+        model: "efficient",
+        runId: "r5",
+      },
+      // +0.85 after reset should not reach 1 using stale carry
+      {
+        timestamp: new Date("2026-07-24T10:25:00.000Z"),
+        totalUsed: 1.85,
+        project: "a",
+        sessionId: "s1",
+        model: "efficient",
+        runId: "r6",
+      },
+      // +0.15 -> accumulated 1.0 -> emits 1
+      {
+        timestamp: new Date("2026-07-24T10:30:00.000Z"),
+        totalUsed: 2.0,
+        project: "a",
+        sessionId: "s1",
+        model: "efficient",
+        runId: "r7",
+      },
+    ]);
+
+    expect(entries.map((e) => e.inputTokens)).toEqual([2, 1, 1]);
+    for (const entry of entries) {
+      expect(Number.isSafeInteger(entry.inputTokens)).toBe(true);
+    }
+  });
 });
 
 describe("QoderCliParser", () => {

@@ -133,6 +133,18 @@ describe("ClineParser", () => {
     expect(bucket.outputTokens).toBe(50);
     expect(bucket.cachedTokens).toBe(5);
     expect(bucket.totalTokens).toBe(100 + 50 + 10 + 5);
+
+    expect(result.sessions).toHaveLength(1);
+    expect(result.sessions[0]).toMatchObject({
+      source: "cline",
+      project: "my-project",
+      primaryModel: "claude-3",
+      inputTokens: 100,
+      outputTokens: 50,
+      cachedTokens: 5,
+      cacheCreationTokens: 10,
+      totalTokens: 165,
+    });
   });
 
   // 3. Handles malformed message text
@@ -317,6 +329,14 @@ describe("ClineParser", () => {
     expect(result.sessions[0].project).toBe("app");
     expect(result.sessions[0].messageCount).toBeGreaterThanOrEqual(2);
     expect(result.sessions[0].userMessageCount).toBeGreaterThanOrEqual(2);
+    expect(result.sessions[0]).toMatchObject({
+      primaryModel: "claude-3",
+      inputTokens: 50,
+      outputTokens: 30,
+      cachedTokens: 0,
+      cacheCreationTokens: 0,
+      totalTokens: 80,
+    });
   });
 
   it("falls back to modelId when text has no model field", async () => {
@@ -395,5 +415,138 @@ describe("ClineParser", () => {
 
     expect(result.buckets).toHaveLength(1);
     expect(result.buckets[0].project).toBe("unknown");
+  });
+
+  it("subtracts cacheReads from OpenAI-style tokensIn while preserving Anthropic disjoint inputs", async () => {
+    setupExtDir();
+
+    const taskId = "cache-semantics";
+    const ts = new Date("2025-05-10T12:00:00.000Z").getTime();
+
+    addFile(
+      join(extDir, "state", "taskHistory.json"),
+      JSON.stringify([
+        {
+          id: taskId,
+          cwdOnTaskInitialization: "/workspace/demo",
+          modelId: "gpt-4o",
+        },
+      ]),
+    );
+
+    addFile(
+      join(extDir, "tasks", taskId, "ui_messages.json"),
+      JSON.stringify([
+        // OpenAI-style: prompt_tokens (30,000) includes cacheReads (20,000)
+        {
+          type: "say",
+          say: "api_req_started",
+          ts,
+          text: JSON.stringify({
+            tokensIn: 30_000,
+            tokensOut: 500,
+            cacheWrites: 0,
+            cacheReads: 20_000,
+            model: "gpt-4o",
+          }),
+        },
+        // Anthropic cache hit without writes where uncached input < cacheReads
+        {
+          type: "say",
+          say: "api_req_started",
+          ts: ts + 1000,
+          text: JSON.stringify({
+            tokensIn: 40,
+            tokensOut: 200,
+            cacheWrites: 0,
+            cacheReads: 15_000,
+            model: "claude-sonnet-4",
+          }),
+        },
+        // Explicit Anthropic protocol with larger uncached input and zero cacheWrites
+        {
+          type: "say",
+          say: "api_req_started",
+          ts: ts + 2000,
+          text: JSON.stringify({
+            apiProtocol: "anthropic",
+            tokensIn: 1_200,
+            tokensOut: 100,
+            cacheWrites: 0,
+            cacheReads: 400,
+            model: "claude-sonnet-4",
+          }),
+        },
+      ]),
+    );
+
+    const parser = await getParser();
+    const result = await parser.parse();
+
+    const openaiBucket = result.buckets.find((b) => b.model === "gpt-4o");
+    expect(openaiBucket).toMatchObject({
+      inputTokens: 10_000,
+      outputTokens: 500,
+      cachedTokens: 20_000,
+      cacheCreationTokens: 0,
+      totalTokens: 30_500,
+    });
+
+    const claudeBucket = result.buckets.find(
+      (b) => b.model === "claude-sonnet-4",
+    );
+    expect(claudeBucket).toMatchObject({
+      inputTokens: 1_240,
+      outputTokens: 300,
+      cachedTokens: 15_400,
+      cacheCreationTokens: 0,
+      totalTokens: 16_940,
+    });
+
+    expect(result.sessions).toHaveLength(1);
+    expect(result.sessions[0]).toMatchObject({
+      primaryModel: "gpt-4o",
+      inputTokens: 11_240,
+      outputTokens: 800,
+      cachedTokens: 35_400,
+      cacheCreationTokens: 0,
+      totalTokens: 47_440,
+    });
+  });
+});
+
+describe("uncachedClineInputTokens", () => {
+  it("distinguishes Anthropic raw input from OpenAI prompt_tokens", async () => {
+    const { uncachedClineInputTokens } = await import("./cline");
+
+    expect(
+      uncachedClineInputTokens({
+        tokensIn: 30_000,
+        cacheWrites: 0,
+        cacheReads: 20_000,
+      }),
+    ).toBe(10_000);
+    expect(
+      uncachedClineInputTokens({
+        tokensIn: 100,
+        cacheWrites: 5_000,
+        cacheReads: 20,
+      }),
+    ).toBe(100);
+    expect(
+      uncachedClineInputTokens({
+        tokensIn: 12,
+        cacheWrites: 0,
+        cacheReads: 20_000,
+      }),
+    ).toBe(12);
+    expect(
+      uncachedClineInputTokens({
+        tokensIn: 1_000,
+        cacheWrites: 0,
+        cacheReads: 400,
+        apiProtocol: "anthropic",
+      }),
+    ).toBe(1_000);
   });
 });

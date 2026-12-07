@@ -162,7 +162,9 @@ function usageIdentity(row: PiEvent, kind: string, usage: PiUsage) {
     .digest("hex");
   return {
     semantic,
-    request: row.id ? JSON.stringify([kind, row.id, row.timestamp]) : semantic,
+    request: row.id
+      ? JSON.stringify([kind, row.id, row.timestamp ?? message?.timestamp])
+      : semantic,
     hasId: Boolean(row.id),
   };
 }

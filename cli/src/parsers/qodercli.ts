@@ -72,7 +72,7 @@ function createToolDefinition(projectsDir: string): ToolDefinition {
 
 function toSafeNumber(value: unknown): number {
   const numberValue = Number(value);
-  return Number.isFinite(numberValue) ? numberValue : 0;
+  return Number.isFinite(numberValue) && numberValue > 0 ? numberValue : 0;
 }
 
 /** Normalize path separators so prefix matching works on Windows and Unix. */
@@ -256,9 +256,11 @@ export function extractCreditSnapshotsFromLog(
 /**
  * Convert consecutive quota snapshots into credit-delta usage entries.
  * Negative deltas (quota reset / package refresh) are ignored.
+ * Fractional credit deltas are accumulated and emitted as whole safe integers
+ * so downstream `hasInvalidTokenCounts` validation does not silently drop them.
  *
  * Mapping (credits → TokenUsageEntry fields):
- *   inputTokens = credit delta
+ *   inputTokens = whole credit delta
  *   output/reasoning/cached = 0
  */
 export function creditSnapshotsToEntries(
@@ -272,24 +274,33 @@ export function creditSnapshotsToEntries(
 
   const entries: TokenUsageEntry[] = [];
   let previousUsed: number | null = null;
+  let pendingFraction = 0;
 
   for (const snap of sorted) {
     if (previousUsed !== null) {
       const creditDelta = snap.totalUsed - previousUsed;
-      // Only count consumption; skip resets (negative jumps).
-      if (creditDelta > 0) {
-        entries.push({
-          sessionId: snap.sessionId,
-          source: TOOL_ID,
-          model: snap.model || CREDIT_MODEL_FALLBACK,
-          project: snap.project,
-          timestamp: snap.timestamp,
-          // CREDIT counts (not tokens) — see file header.
-          inputTokens: creditDelta,
-          outputTokens: 0,
-          reasoningTokens: 0,
-          cachedTokens: 0,
-        });
+      if (creditDelta < 0) {
+        // Quota reset / package refresh — drop negative jump and reset carry.
+        pendingFraction = 0;
+      } else if (creditDelta > 0) {
+        const accumulated = creditDelta + pendingFraction;
+        // Guard against IEEE-754 drift (e.g. 12.6 - 10.6 = 1.9999999999999982).
+        const wholeCredits = Math.floor(accumulated + 1e-9);
+        pendingFraction = Math.max(0, accumulated - wholeCredits);
+        if (wholeCredits > 0 && Number.isSafeInteger(wholeCredits)) {
+          entries.push({
+            sessionId: snap.sessionId,
+            source: TOOL_ID,
+            model: snap.model || CREDIT_MODEL_FALLBACK,
+            project: snap.project,
+            timestamp: snap.timestamp,
+            // CREDIT counts (not tokens) — see file header.
+            inputTokens: wholeCredits,
+            outputTokens: 0,
+            reasoningTokens: 0,
+            cachedTokens: 0,
+          });
+        }
       }
     }
     previousUsed = snap.totalUsed;

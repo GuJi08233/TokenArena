@@ -68,6 +68,38 @@ function readJsonSafe(path: string): unknown {
   }
 }
 
+function toSafeNumber(value: unknown): number {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
+}
+
+/**
+ * The uncached part of one Cline request's input.
+ *
+ * Cline stores the provider's raw input count in `tokensIn`: Anthropic's
+ * `input_tokens` already excludes both `cacheWrites` and `cacheReads`, whereas
+ * OpenAI-style `prompt_tokens` includes `cacheReads` (and never reports
+ * `cacheWrites`). Keep Anthropic inputs as-is (`apiProtocol === "anthropic"`,
+ * `cacheWrites > 0`, or `tokensIn < cacheReads`) and subtract `cacheReads` for
+ * OpenAI-style inputs so cached tokens are not counted twice.
+ */
+export function uncachedClineInputTokens(input: {
+  tokensIn: number;
+  cacheWrites: number;
+  cacheReads: number;
+  apiProtocol?: string;
+}): number {
+  if (input.apiProtocol === "anthropic") {
+    return input.tokensIn;
+  }
+
+  if (input.cacheWrites > 0 || input.tokensIn < input.cacheReads) {
+    return input.tokensIn;
+  }
+
+  return input.tokensIn - input.cacheReads;
+}
+
 function projectFromPath(absPath: unknown): string {
   if (!absPath || typeof absPath !== "string") return "unknown";
   const trimmed = trimTrailingSeparators(absPath, "\\/");
@@ -149,10 +181,23 @@ class ClineParser implements IParser {
               }
               if (!info) continue;
 
-              const inputTokens = Math.max(0, Number(info.tokensIn) || 0);
-              const outputTokens = Math.max(0, Number(info.tokensOut) || 0);
-              const cacheWrites = Math.max(0, Number(info.cacheWrites) || 0);
-              const cacheReads = Math.max(0, Number(info.cacheReads) || 0);
+              const tokensIn = toSafeNumber(info.tokensIn);
+              const outputTokens = toSafeNumber(info.tokensOut);
+              const cacheWrites = toSafeNumber(info.cacheWrites);
+              const cacheReads = toSafeNumber(info.cacheReads);
+              const apiProtocol =
+                typeof info.apiProtocol === "string"
+                  ? info.apiProtocol
+                  : typeof (msg as Record<string, unknown>).apiProtocol ===
+                      "string"
+                    ? ((msg as Record<string, unknown>).apiProtocol as string)
+                    : undefined;
+              const inputTokens = uncachedClineInputTokens({
+                tokensIn,
+                cacheWrites,
+                cacheReads,
+                apiProtocol,
+              });
               if (inputTokens + outputTokens + cacheWrites + cacheReads === 0)
                 continue;
 
@@ -161,6 +206,7 @@ class ClineParser implements IParser {
               if (typeof model !== "string") continue;
 
               entries.push({
+                sessionId: taskId,
                 source: "cline",
                 model,
                 project,
