@@ -98,8 +98,12 @@ TokenArena 分享卡/部分成就中的缓存占比是缓存读取除以全部 t
   见 [grok-build.ts](../cli/src/parsers/grok-build.ts)。
 - **OpenCode**：原生 input、output、reasoning、cache.read、cache.write 分别计量。
   JSON 与 SQLite 均补齐缓存写入、纯缓存/纯推理记录，以及有用量但模型缺失的
-  `unknown` 回退；只把 assistant 的 usage 计入 token。多根存储副本依据原生
-  session/message ID 去重，缺少身份时保守保留，不按相同 token 数值去重。
+  `unknown` 回退；只把 assistant 的 usage 计入 token。SQLite 优先读取
+  `session_message` / `session_v2`（OpenCode v2 schema），使用消息 JSON 的
+  `time.created`、`model.id`、`tokens`，并从 session 读取目录和父会话；新旧表共存时
+  不合并旧 `message` / `session`，避免迁移复制数据被重复计数。仅在 v2 表不存在时
+  使用旧查询；旧库仍保留 `message` / `session` 与仅 `message` 的回退。多根存储副本
+  依据原生 session/message ID 去重，缺少身份时保守保留，不按相同 token 数值去重。
   见 [opencode.ts](../cli/src/parsers/opencode.ts)。
 - **Pi**：补齐 `cacheWrite`，除 assistant 外还读取明确携带 usage 的
   toolResult、compaction 和 branch_summary；采用明确报告的 responseModel。

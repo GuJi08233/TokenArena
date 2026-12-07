@@ -5,6 +5,13 @@ import { useTempDirs } from "../testing/temp-dir";
 
 import { OpenCodeParser } from "./opencode";
 
+let sqliteModule: typeof import("node:sqlite") | null = null;
+try {
+  sqliteModule = await import("node:sqlite");
+} catch {
+  sqliteModule = null;
+}
+
 describe("OpenCodeParser", () => {
   it.each([
     true,
@@ -18,6 +25,7 @@ describe("OpenCodeParser", () => {
     const parser = new OpenCodeParser(
       () => roots,
       async (_path, query) => {
+        if (query.includes("sqlite_master")) return [];
         expect(query).toContain("id as messageId");
         return [
           {
@@ -49,48 +57,51 @@ describe("OpenCodeParser", () => {
 
     const parser = new OpenCodeParser(
       () => [root],
-      async () => [
-        {
-          messageId: "m-root-user",
-          sessionID: "ses-root",
-          parentSessionID: null,
-          role: "user",
-          created: 1768471200000,
-          modelID: null,
-          rootPath: "/work/TokenArena",
-          tokens: null,
-        },
-        {
-          messageId: "m-root-asst",
-          sessionID: "ses-root",
-          parentSessionID: null,
-          role: "assistant",
-          created: 1768471210000,
-          modelID: "claude-sonnet-4",
-          rootPath: "/work/TokenArena",
-          tokens: JSON.stringify({ input: 100, output: 50 }),
-        },
-        {
-          messageId: "m-child-user",
-          sessionID: "ses-child",
-          parentSessionID: "ses-root",
-          role: "user",
-          created: 1768471220000,
-          modelID: null,
-          rootPath: "/work/TokenArena",
-          tokens: null,
-        },
-        {
-          messageId: "m-child-asst",
-          sessionID: "ses-child",
-          parentSessionID: "ses-root",
-          role: "assistant",
-          created: 1768471240000,
-          modelID: "gpt-5.4",
-          rootPath: "/work/TokenArena",
-          tokens: JSON.stringify({ input: 40, output: 20 }),
-        },
-      ],
+      async (_path, query) => {
+        if (query.includes("sqlite_master")) return [];
+        return [
+          {
+            messageId: "m-root-user",
+            sessionID: "ses-root",
+            parentSessionID: null,
+            role: "user",
+            created: 1768471200000,
+            modelID: null,
+            rootPath: "/work/TokenArena",
+            tokens: null,
+          },
+          {
+            messageId: "m-root-asst",
+            sessionID: "ses-root",
+            parentSessionID: null,
+            role: "assistant",
+            created: 1768471210000,
+            modelID: "claude-sonnet-4",
+            rootPath: "/work/TokenArena",
+            tokens: JSON.stringify({ input: 100, output: 50 }),
+          },
+          {
+            messageId: "m-child-user",
+            sessionID: "ses-child",
+            parentSessionID: "ses-root",
+            role: "user",
+            created: 1768471220000,
+            modelID: null,
+            rootPath: "/work/TokenArena",
+            tokens: null,
+          },
+          {
+            messageId: "m-child-asst",
+            sessionID: "ses-child",
+            parentSessionID: "ses-root",
+            role: "assistant",
+            created: 1768471240000,
+            modelID: "gpt-5.4",
+            rootPath: "/work/TokenArena",
+            tokens: JSON.stringify({ input: 40, output: 20 }),
+          },
+        ];
+      },
     );
 
     const result = await parser.parse();
@@ -110,6 +121,7 @@ describe("OpenCodeParser", () => {
       () => [root],
       async (_path, query) => {
         queries.push(query);
+        if (query.includes("sqlite_master")) return [];
         if (query.includes("LEFT JOIN session")) {
           throw new Error("no such table: session");
         }
@@ -131,7 +143,145 @@ describe("OpenCodeParser", () => {
     expect(legacyResult.incomplete).toBeUndefined();
     expect(legacyResult.sessions).toHaveLength(1);
     expect(legacyResult.sessions[0]?.totalTokens).toBe(15);
+    expect(queries).toHaveLength(3);
+  });
+
+  it.skipIf(!sqliteModule)(
+    "parses the v2 SQLite schema and prefers it when legacy tables coexist",
+    async () => {
+      const root = makeTempDir("tokenarena-opencode-v2-");
+      const dbPath = join(root, "opencode.db");
+      if (!sqliteModule) throw new Error("node:sqlite is unavailable");
+      const database = new sqliteModule.DatabaseSync(dbPath);
+      database.exec(`
+      CREATE TABLE session_v2 (
+        id TEXT PRIMARY KEY,
+        parent_id TEXT,
+        directory TEXT NOT NULL
+      );
+      CREATE TABLE session_message (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        type TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        time_created INTEGER NOT NULL,
+        time_updated INTEGER NOT NULL,
+        data TEXT NOT NULL
+      );
+      CREATE TABLE session (
+        id TEXT PRIMARY KEY,
+        parent_id TEXT
+      );
+      CREATE TABLE message (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        data TEXT NOT NULL
+      );
+      INSERT INTO session_v2 (id, parent_id, directory) VALUES
+        ('ses-v2', NULL, '/work/OpenCodeV2'),
+        ('ses-child', 'ses-v2', '/work/OpenCodeV2');
+      INSERT INTO session_message (
+        id, session_id, type, seq, time_created, time_updated, data
+      ) VALUES
+        ('msg-user', 'ses-v2', 'user', 0, 1768471200000, 1768471200000,
+          '{"time":{"created":1768471200000},"text":"hello"}'),
+        ('msg-assistant', 'ses-v2', 'assistant', 1, 1768471210000, 1768471210000,
+          '{"time":{"created":1768471210000},"model":{"id":"gpt-5.4","providerID":"openai"},"tokens":{"input":100,"output":50,"reasoning":20,"cache":{"read":30,"write":10}}}'),
+        ('msg-child-user', 'ses-child', 'user', 0, 1768471220000, 1768471220000,
+          '{"time":{"created":1768471220000},"text":"delegated task"}'),
+        ('msg-child-assistant', 'ses-child', 'assistant', 1, 1768471240000, 1768471240000,
+          '{"time":{"created":1768471240000},"model":{"id":"gpt-5.4-mini","providerID":"openai"},"tokens":{"input":4,"output":3}}');
+      INSERT INTO session (id, parent_id) VALUES ('ses-v2', NULL);
+      INSERT INTO message (id, session_id, data) VALUES
+        ('msg-assistant', 'ses-v2',
+          '{"role":"assistant","time":{"created":1768471210000},"modelID":"legacy-copy","tokens":{"input":100,"output":50}}');
+    `);
+      database.close();
+
+      const result = await new OpenCodeParser(() => [root]).parse();
+
+      expect(result.buckets).toHaveLength(2);
+      expect(
+        result.buckets.reduce((sum, bucket) => sum + bucket.totalTokens, 0),
+      ).toBe(217);
+      expect(result.buckets).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            model: "gpt-5.4",
+            project: "OpenCodeV2",
+            inputTokens: 100,
+            outputTokens: 50,
+            reasoningTokens: 20,
+            cachedTokens: 30,
+            cacheCreationTokens: 10,
+            totalTokens: 210,
+          }),
+          expect.objectContaining({
+            model: "gpt-5.4-mini",
+            project: "OpenCodeV2",
+            inputTokens: 4,
+            outputTokens: 3,
+            totalTokens: 7,
+          }),
+        ]),
+      );
+      expect(result.sessions).toHaveLength(1);
+      expect(result.sessions[0]).toMatchObject({
+        inputTokens: 104,
+        outputTokens: 53,
+        reasoningTokens: 20,
+        cachedTokens: 30,
+        cacheCreationTokens: 10,
+        totalTokens: 217,
+        messageCount: 3,
+        userMessageCount: 1,
+      });
+    },
+  );
+
+  it("marks an incomplete v2 schema instead of falling back to legacy rows", async () => {
+    const root = makeTempDir("tokenarena-opencode-partial-v2-");
+    writeFileSync(join(root, "opencode.db"), "");
+    const queries: string[] = [];
+    const result = await new OpenCodeParser(
+      () => [root],
+      async (_path, query) => {
+        queries.push(query);
+        if (query.includes("sqlite_master")) {
+          return [{ tableName: "session_message" }];
+        }
+        return [];
+      },
+    ).parse();
+
+    expect(result).toEqual({ buckets: [], sessions: [], incomplete: true });
+    expect(queries).toHaveLength(1);
+  });
+
+  it("does not fall back to stale legacy tables when the v2 query fails", async () => {
+    const root = makeTempDir("tokenarena-opencode-v2-failure-");
+    writeFileSync(join(root, "opencode.db"), "");
+    const queries: string[] = [];
+    const result = await new OpenCodeParser(
+      () => [root],
+      async (_path, query) => {
+        queries.push(query);
+        if (query.includes("sqlite_master")) {
+          return [
+            { tableName: "session_message" },
+            { tableName: "session_v2" },
+          ];
+        }
+        if (query.includes("FROM session_message")) {
+          throw new Error("database is locked");
+        }
+        return [];
+      },
+    ).parse();
+
+    expect(result).toEqual({ buckets: [], sessions: [], incomplete: true });
     expect(queries).toHaveLength(2);
+    expect(queries[1]).toContain("FROM session_message");
   });
 
   it("deduplicates native JSON message identities across different roots", async () => {

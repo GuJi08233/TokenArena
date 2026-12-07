@@ -57,6 +57,12 @@ interface SqliteRow {
   rootPath: string | null;
 }
 
+interface SqliteTableRow {
+  tableName: string;
+}
+
+type SqliteQueryRow = SqliteRow | SqliteTableRow;
+
 // OpenCode 的 input、output、reasoning 和缓存读写均为独立计数。
 function hasTokens(tokens: NonNullable<OpenCodeMessage["tokens"]>): boolean {
   return [
@@ -105,6 +111,25 @@ const SQLITE_MESSAGE_WITH_SESSION_QUERY = `SELECT
   json_extract(m.data, '$.path.root') as rootPath
   FROM message m
   LEFT JOIN session s ON s.id = m.session_id`;
+
+const SQLITE_TABLES_QUERY = `SELECT name as tableName
+  FROM sqlite_master
+  WHERE type = 'table'
+    AND name IN ('session_message', 'session_v2')`;
+
+const SQLITE_SESSION_MESSAGE_QUERY = `SELECT
+  m.id as messageId,
+  m.session_id as sessionID,
+  s.parent_id as parentSessionID,
+  m.type as role,
+  COALESCE(json_extract(m.data, '$.time.created'), m.time_created) as created,
+  json_extract(m.data, '$.model.id') as modelID,
+  json_extract(m.data, '$.tokens') as tokens,
+  s.directory as rootPath
+  FROM session_message m
+  LEFT JOIN session_v2 s ON s.id = m.session_id
+  WHERE m.type IN ('user', 'assistant')
+  ORDER BY m.session_id, m.seq`;
 
 const SQLITE_LEGACY_MESSAGE_QUERY = `SELECT
   id as messageId,
@@ -170,7 +195,7 @@ export class OpenCodeParser implements IParser {
     private readonly queryRows?: (
       dbPath: string,
       query: string,
-    ) => Promise<SqliteRow[]>,
+    ) => Promise<SqliteQueryRow[]>,
   ) {}
 
   async parse(): Promise<ParseResult> {
@@ -257,17 +282,34 @@ export class OpenCodeParser implements IParser {
     const run = (query: string) =>
       this.queryRows
         ? this.queryRows(dbPath, query)
-        : readSqliteRowsReadonly<SqliteRow>(dbPath, query);
+        : readSqliteRowsReadonly<SqliteQueryRow>(dbPath, query);
+
+    const tableRows = await run(SQLITE_TABLES_QUERY);
+    const tables = new Set(
+      tableRows.flatMap((row) => ("tableName" in row ? [row.tableName] : [])),
+    );
+    const hasV2Messages = tables.has("session_message");
+    const hasV2Sessions = tables.has("session_v2");
+
+    if (hasV2Messages !== hasV2Sessions) {
+      throw new Error(
+        "incomplete OpenCode v2 schema: session_message and session_v2 must both exist",
+      );
+    }
+
+    if (hasV2Messages) {
+      return (await run(SQLITE_SESSION_MESSAGE_QUERY)) as SqliteRow[];
+    }
 
     try {
-      return await run(SQLITE_MESSAGE_WITH_SESSION_QUERY);
+      return (await run(SQLITE_MESSAGE_WITH_SESSION_QUERY)) as SqliteRow[];
     } catch (error) {
       const message = (error as Error).message ?? "";
       if (
         message.includes("no such table") ||
         message.includes("no such column")
       ) {
-        return run(SQLITE_LEGACY_MESSAGE_QUERY);
+        return (await run(SQLITE_LEGACY_MESSAGE_QUERY)) as SqliteRow[];
       }
       throw error;
     }
