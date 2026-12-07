@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.37.0](https://github.com/GuJi08233/TokenArena/compare/v0.36.2...v0.37.0) (2026-12-07)
+
+
+### Features
+
+* **web:** add multi-model AI pricing consensus and local price table ([2eea20c](https://github.com/GuJi08233/TokenArena/commit/2eea20c92cd03c13494eb83a4bd3e9031a6f054e))
+
 ## [0.36.2](https://github.com/GuJi08233/TokenArena/compare/v0.36.1...v0.36.2) (2026-12-07)
 
 
