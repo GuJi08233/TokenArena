@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.36.1](https://github.com/GuJi08233/TokenArena/compare/v0.36.0...v0.36.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* **web:** align SystemOne moderation payload and response parsing ([99732d4](https://github.com/GuJi08233/TokenArena/commit/99732d4fa86dda00451904806744b1442b3379ae))
+
 ## [0.36.0](https://github.com/GuJi08233/TokenArena/compare/v0.35.3...v0.36.0) (2026-12-07)
 
 
