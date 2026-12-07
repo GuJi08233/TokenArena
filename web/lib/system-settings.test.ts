@@ -1,0 +1,107 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const mocks = vi.hoisted(() => ({
+  tx: {
+    systemSetting: {
+      upsert: vi.fn(),
+      deleteMany: vi.fn(),
+    },
+  },
+  prisma: {
+    systemSetting: {
+      findMany: vi.fn(),
+    },
+    $transaction: vi.fn(),
+  },
+}));
+
+vi.mock("./prisma", () => ({ prisma: mocks.prisma }));
+
+import { encryptSecretValue, isEncryptedSecretValue } from "./crypto-secrets";
+import {
+  getAdminSettingsView,
+  getRuntimeSettings,
+  invalidateSystemSettingsCache,
+  saveSystemSettings,
+} from "./system-settings";
+
+describe("system-settings", () => {
+  const originalSecret = process.env.BETTER_AUTH_SECRET;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    invalidateSystemSettingsCache();
+    process.env.BETTER_AUTH_SECRET = "test-secret-key-0123456789abcdef";
+    mocks.prisma.systemSetting.findMany.mockResolvedValue([]);
+    mocks.prisma.$transaction.mockImplementation(
+      async (fn: (tx: typeof mocks.tx) => Promise<void>) => fn(mocks.tx),
+    );
+  });
+
+  it("falls back to env vars when DB settings are empty", async () => {
+    const runtime = await getRuntimeSettings({
+      AUTH_MODE: "production",
+      GITHUB_CLIENT_ID: "gh-env-id",
+      GITHUB_CLIENT_SECRET: "gh-env-secret",
+    });
+
+    expect(runtime.authMode).toBe("production");
+    expect(runtime.oauth.github.clientId).toBe("gh-env-id");
+    expect(runtime.oauth.github.clientSecret).toBe("gh-env-secret");
+    expect(runtime.moderation.enabled).toBe(false);
+    expect(runtime.moderation.mode).toBe("shadow");
+  });
+
+  it("prefers decrypted DB settings over env vars and masks secrets in admin view", async () => {
+    const encrypted = encryptSecretValue("gh-db-secret");
+    mocks.prisma.systemSetting.findMany.mockResolvedValue([
+      { key: "oauth.github.clientId", value: "gh-db-id", isSecret: false },
+      { key: "oauth.github.clientSecret", value: encrypted, isSecret: true },
+      { key: "moderation.enabled", value: "true", isSecret: false },
+      { key: "moderation.mode", value: "enforce", isSecret: false },
+    ]);
+
+    const runtime = await getRuntimeSettings({
+      GITHUB_CLIENT_ID: "gh-env-id",
+      GITHUB_CLIENT_SECRET: "gh-env-secret",
+    });
+
+    expect(runtime.oauth.github.clientId).toBe("gh-db-id");
+    expect(runtime.oauth.github.clientSecret).toBe("gh-db-secret");
+    expect(runtime.moderation.enabled).toBe(true);
+    expect(runtime.moderation.mode).toBe("enforce");
+
+    const view = await getAdminSettingsView({
+      GITHUB_CLIENT_ID: "gh-env-id",
+      GITHUB_CLIENT_SECRET: "gh-env-secret",
+    });
+
+    expect(view["oauth.github.clientSecret"]).toEqual({
+      key: "oauth.github.clientSecret",
+      isSecret: true,
+      configured: true,
+      source: "db",
+    });
+    expect(JSON.stringify(view)).not.toContain("gh-db-secret");
+  });
+
+  it("encrypts secret keys on save and deletes cleared keys", async () => {
+    await saveSystemSettings(
+      {
+        "moderation.apiKey": "sk-secret-123",
+        "integrations.gaSecret": "",
+      },
+      "admin-1",
+    );
+
+    expect(mocks.tx.systemSetting.upsert).toHaveBeenCalledTimes(1);
+    const upsertArg = mocks.tx.systemSetting.upsert.mock.calls[0]?.[0];
+    expect(upsertArg.create.isSecret).toBe(true);
+    expect(isEncryptedSecretValue(upsertArg.create.value)).toBe(true);
+    expect(upsertArg.create.value).not.toContain("sk-secret-123");
+    expect(mocks.tx.systemSetting.deleteMany).toHaveBeenCalledWith({
+      where: { key: "integrations.gaSecret" },
+    });
+    process.env.BETTER_AUTH_SECRET = originalSecret;
+  });
+});

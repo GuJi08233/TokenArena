@@ -1,0 +1,374 @@
+import { type AuthMode, resolveAuthMode } from "./auth-config";
+import { decryptSecretValue, encryptSecretValue } from "./crypto-secrets";
+import { prisma } from "./prisma";
+
+export const SYSTEM_SETTING_KEYS = [
+  "auth.mode",
+  "oauth.discord.clientId",
+  "oauth.discord.clientSecret",
+  "oauth.github.clientId",
+  "oauth.github.clientSecret",
+  "oauth.google.clientId",
+  "oauth.google.clientSecret",
+  "oauth.gitlab.baseUrl",
+  "oauth.gitlab.clientId",
+  "oauth.gitlab.clientSecret",
+  "oauth.linuxdo.clientId",
+  "oauth.linuxdo.clientSecret",
+  "oauth.watcha.clientId",
+  "oauth.watcha.clientSecret",
+  "integrations.gaSecret",
+  "integrations.clarityId",
+  "integrations.wechatOpenAppId",
+  "integrations.wechatOpenAppSecret",
+  "moderation.enabled",
+  "moderation.mode",
+  "moderation.apiBaseUrl",
+  "moderation.apiKey",
+  "moderation.models",
+  "moderation.quarantineThreshold",
+  "moderation.minVotes",
+] as const;
+
+export type SystemSettingKey = (typeof SYSTEM_SETTING_KEYS)[number];
+
+export const SECRET_SETTING_KEYS = new Set<SystemSettingKey>([
+  "oauth.discord.clientSecret",
+  "oauth.github.clientSecret",
+  "oauth.google.clientSecret",
+  "oauth.gitlab.clientSecret",
+  "oauth.linuxdo.clientSecret",
+  "oauth.watcha.clientSecret",
+  "integrations.wechatOpenAppSecret",
+  "moderation.apiKey",
+]);
+
+const ENV_FALLBACK_MAP: Partial<Record<SystemSettingKey, string>> = {
+  "auth.mode": "AUTH_MODE",
+  "oauth.discord.clientId": "DISCORD_CLIENT_ID",
+  "oauth.discord.clientSecret": "DISCORD_CLIENT_SECRET",
+  "oauth.github.clientId": "GITHUB_CLIENT_ID",
+  "oauth.github.clientSecret": "GITHUB_CLIENT_SECRET",
+  "oauth.google.clientId": "GOOGLE_CLIENT_ID",
+  "oauth.google.clientSecret": "GOOGLE_CLIENT_SECRET",
+  "oauth.gitlab.baseUrl": "GITLAB_BASE_URL",
+  "oauth.gitlab.clientId": "GITLAB_CLIENT_ID",
+  "oauth.gitlab.clientSecret": "GITLAB_CLIENT_SECRET",
+  "oauth.linuxdo.clientId": "LINUXDO_CLIENT_ID",
+  "oauth.linuxdo.clientSecret": "LINUXDO_CLIENT_SECRET",
+  "oauth.watcha.clientId": "WATCHA_CLIENT_ID",
+  "oauth.watcha.clientSecret": "WATCHA_CLIENT_SECRET",
+  "integrations.gaSecret": "GA_SECRET",
+  "integrations.clarityId": "CLARITY_ID",
+  "integrations.wechatOpenAppId": "WECHAT_OPEN_APP_ID",
+  "integrations.wechatOpenAppSecret": "WECHAT_OPEN_APP_SECRET",
+};
+
+export type ModerationMode = "shadow" | "enforce";
+
+export type RuntimeSettings = {
+  authMode: AuthMode;
+  oauth: {
+    discord: { clientId: string; clientSecret: string };
+    github: { clientId: string; clientSecret: string };
+    google: { clientId: string; clientSecret: string };
+    gitlab: { baseUrl: string; clientId: string; clientSecret: string };
+    linuxdo: { clientId: string; clientSecret: string };
+    watcha: { clientId: string; clientSecret: string };
+  };
+  integrations: {
+    gaSecret: string;
+    clarityId: string;
+    wechatOpenAppId: string;
+    wechatOpenAppSecret: string;
+  };
+  moderation: {
+    enabled: boolean;
+    mode: ModerationMode;
+    apiBaseUrl: string;
+    apiKey: string;
+    models: string[];
+    quarantineThreshold: number;
+    minVotes: number;
+  };
+};
+
+export type AdminSettingValueView =
+  | {
+      key: SystemSettingKey;
+      isSecret: false;
+      value: string;
+      source: "db" | "env" | "default";
+    }
+  | {
+      key: SystemSettingKey;
+      isSecret: true;
+      configured: boolean;
+      source: "db" | "env" | "none";
+    };
+
+const SETTINGS_CACHE_TTL_MS = 5_000;
+const DEFAULT_MODERATION_MODELS = [
+  "drex-max-v1.2",
+  "subq-snap-1.3",
+  "jev-1.14.0",
+];
+const DEFAULT_MODERATION_THRESHOLD = 0.8;
+const DEFAULT_MODERATION_MIN_VOTES = 2;
+
+let cachedDbRows: {
+  rows: Map<string, { value: string; isSecret: boolean }>;
+  expiresAt: number;
+} | null = null;
+
+export function invalidateSystemSettingsCache() {
+  cachedDbRows = null;
+}
+
+async function loadDbSettingsMap(): Promise<
+  Map<string, { value: string; isSecret: boolean }>
+> {
+  const now = Date.now();
+  if (cachedDbRows && cachedDbRows.expiresAt > now) {
+    return cachedDbRows.rows;
+  }
+
+  try {
+    if (!prisma?.systemSetting?.findMany) {
+      return new Map();
+    }
+    const records = await prisma.systemSetting.findMany({
+      select: { key: true, value: true, isSecret: true },
+    });
+    const map = new Map(
+      records.map((r) => [r.key, { value: r.value, isSecret: r.isSecret }]),
+    );
+    cachedDbRows = { rows: map, expiresAt: now + SETTINGS_CACHE_TTL_MS };
+    return map;
+  } catch {
+    return new Map();
+  }
+}
+
+function readResolvedSetting(
+  key: SystemSettingKey,
+  dbRows: Map<string, { value: string; isSecret: boolean }>,
+  env: Record<string, string | undefined> = process.env,
+): { value: string; source: "db" | "env" | "none" } {
+  const dbEntry = dbRows.get(key);
+  if (dbEntry && dbEntry.value !== "") {
+    const resolved = dbEntry.isSecret
+      ? (decryptSecretValue(dbEntry.value) ?? "")
+      : dbEntry.value;
+    if (resolved) {
+      return { value: resolved.trim(), source: "db" };
+    }
+  }
+
+  const envName = ENV_FALLBACK_MAP[key];
+  if (envName) {
+    const envVal = env[envName]?.trim();
+    if (envVal) {
+      return { value: envVal, source: "env" };
+    }
+  }
+
+  return { value: "", source: "none" };
+}
+
+function parseModerationModels(raw: string): string[] {
+  const parsed = raw
+    .split(",")
+    .map((m) => m.trim())
+    .filter(Boolean);
+  return parsed.length > 0 ? parsed : [...DEFAULT_MODERATION_MODELS];
+}
+
+function parseClampedFloat(
+  raw: string,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) {
+    return fallback;
+  }
+  return Math.min(max, Math.max(min, n));
+}
+
+function parseClampedInt(
+  raw: string,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  const n = Math.trunc(Number(raw));
+  if (!Number.isFinite(n)) {
+    return fallback;
+  }
+  return Math.min(max, Math.max(min, n));
+}
+
+export async function getRuntimeSettings(
+  env: Record<string, string | undefined> = process.env,
+): Promise<RuntimeSettings> {
+  const dbRows = await loadDbSettingsMap();
+  const get = (key: SystemSettingKey) =>
+    readResolvedSetting(key, dbRows, env).value;
+
+  let authMode: AuthMode = "self-hosted";
+  try {
+    authMode = resolveAuthMode(get("auth.mode") || undefined);
+  } catch {
+    authMode = "self-hosted";
+  }
+
+  const rawModerationMode = get("moderation.mode");
+  const moderationMode: ModerationMode =
+    rawModerationMode === "enforce" ? "enforce" : "shadow";
+
+  const models = parseModerationModels(get("moderation.models"));
+
+  return {
+    authMode,
+    oauth: {
+      discord: {
+        clientId: get("oauth.discord.clientId"),
+        clientSecret: get("oauth.discord.clientSecret"),
+      },
+      github: {
+        clientId: get("oauth.github.clientId"),
+        clientSecret: get("oauth.github.clientSecret"),
+      },
+      google: {
+        clientId: get("oauth.google.clientId"),
+        clientSecret: get("oauth.google.clientSecret"),
+      },
+      gitlab: {
+        baseUrl: get("oauth.gitlab.baseUrl"),
+        clientId: get("oauth.gitlab.clientId"),
+        clientSecret: get("oauth.gitlab.clientSecret"),
+      },
+      linuxdo: {
+        clientId: get("oauth.linuxdo.clientId"),
+        clientSecret: get("oauth.linuxdo.clientSecret"),
+      },
+      watcha: {
+        clientId: get("oauth.watcha.clientId"),
+        clientSecret: get("oauth.watcha.clientSecret"),
+      },
+    },
+    integrations: {
+      gaSecret: get("integrations.gaSecret"),
+      clarityId: get("integrations.clarityId"),
+      wechatOpenAppId: get("integrations.wechatOpenAppId"),
+      wechatOpenAppSecret: get("integrations.wechatOpenAppSecret"),
+    },
+    moderation: {
+      enabled: get("moderation.enabled") === "true",
+      mode: moderationMode,
+      apiBaseUrl: get("moderation.apiBaseUrl"),
+      apiKey: get("moderation.apiKey"),
+      models,
+      quarantineThreshold: parseClampedFloat(
+        get("moderation.quarantineThreshold"),
+        DEFAULT_MODERATION_THRESHOLD,
+        0.5,
+        0.99,
+      ),
+      minVotes: parseClampedInt(
+        get("moderation.minVotes"),
+        DEFAULT_MODERATION_MIN_VOTES,
+        1,
+        Math.max(1, models.length),
+      ),
+    },
+  };
+}
+
+export async function getAdminSettingsView(
+  env: Record<string, string | undefined> = process.env,
+): Promise<Record<SystemSettingKey, AdminSettingValueView>> {
+  const dbRows = await loadDbSettingsMap();
+  const runtime = await getRuntimeSettings(env);
+  const result = {} as Record<SystemSettingKey, AdminSettingValueView>;
+
+  const defaults: Partial<Record<SystemSettingKey, string>> = {
+    "auth.mode": runtime.authMode,
+    "moderation.enabled": String(runtime.moderation.enabled),
+    "moderation.mode": runtime.moderation.mode,
+    "moderation.models": runtime.moderation.models.join(","),
+    "moderation.quarantineThreshold": String(
+      runtime.moderation.quarantineThreshold,
+    ),
+    "moderation.minVotes": String(runtime.moderation.minVotes),
+  };
+
+  for (const key of SYSTEM_SETTING_KEYS) {
+    const resolved = readResolvedSetting(key, dbRows, env);
+    if (SECRET_SETTING_KEYS.has(key)) {
+      result[key] = {
+        key,
+        isSecret: true,
+        configured: resolved.value.length > 0,
+        source: resolved.source,
+      };
+    } else {
+      result[key] = {
+        key,
+        isSecret: false,
+        value: resolved.value || defaults[key] || "",
+        source: resolved.source === "none" ? "default" : resolved.source,
+      };
+    }
+  }
+
+  return result;
+}
+
+export async function saveSystemSettings(
+  updates: Partial<Record<SystemSettingKey, string | null>>,
+  updatedById: string,
+): Promise<void> {
+  const entries = Object.entries(updates) as Array<
+    [SystemSettingKey, string | null | undefined]
+  >;
+
+  await prisma.$transaction(async (tx) => {
+    for (const [key, rawValue] of entries) {
+      if (rawValue === undefined) {
+        continue;
+      }
+      if (!SYSTEM_SETTING_KEYS.includes(key)) {
+        continue;
+      }
+
+      const trimmed = rawValue === null ? "" : rawValue.trim();
+      if (!trimmed) {
+        await tx.systemSetting.deleteMany({ where: { key } });
+        continue;
+      }
+
+      const isSecret = SECRET_SETTING_KEYS.has(key);
+      const storedValue = isSecret ? encryptSecretValue(trimmed) : trimmed;
+
+      await tx.systemSetting.upsert({
+        where: { key },
+        create: {
+          key,
+          value: storedValue,
+          isSecret,
+          updatedById,
+        },
+        update: {
+          value: storedValue,
+          isSecret,
+          updatedById,
+        },
+      });
+    }
+  });
+
+  invalidateSystemSettingsCache();
+}

@@ -61,6 +61,18 @@ enum FollowTag {
   inspiration
 }
 
+enum UserRole {
+  user
+  admin
+}
+
+enum UsageAnomalyReviewStatus {
+  shadow
+  pending_review
+  quarantined
+  approved
+}
+
 model User {
   id                         String                     @id
   name                       String
@@ -70,6 +82,7 @@ model User {
   email                      String
   emailVerified              Boolean                    @default(false)
   image                      String?
+  role                       UserRole                   @default(user)
   createdAt                  DateTime                   @default(now())
   updatedAt                  DateTime                   @updatedAt
   sessions                   Session[]
@@ -89,6 +102,8 @@ model User {
   followers                  Follow[]                   @relation("FollowFollowing")
   following                  Follow[]                   @relation("FollowFollower")
   avatar                     UserAvatar?
+  anomalyReviews             UsageAnomalyReview[]
+  leaderboardExclusions      LeaderboardExclusion[]
 
   @@unique([email])
   @@map("user")
@@ -105,6 +120,62 @@ model UserAvatar {
   user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@map("user_avatar")
+}
+
+model SystemSetting {
+  key         String   @id
+  value       String
+  isSecret    Boolean  @default(false)
+  updatedById String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@map("system_setting")
+}
+
+model UsageAnomalyReview {
+  id                  String                   @id @default(cuid())
+  userId              String
+  source              String?
+  windowStart         DateTime?
+  windowEnd           DateTime?
+  triggeredReason     String
+  status              UsageAnomalyReviewStatus @default(shadow)
+  consensusVerdict    String
+  maxQuarantineProb   Float
+  votesQuarantine     Int
+  modelCount          Int
+  featuresJson        Json
+  providerResultsJson Json
+  reviewedById        String?
+  reviewedAt          DateTime?
+  reviewNote          String?
+  createdAt           DateTime                 @default(now())
+  updatedAt           DateTime                 @updatedAt
+  user                User                     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([status, createdAt(sort: Desc)])
+  @@index([userId, createdAt(sort: Desc)])
+  @@map("usage_anomaly_review")
+}
+
+model LeaderboardExclusion {
+  id          String    @id @default(cuid())
+  userId      String
+  source      String?
+  windowStart DateTime?
+  windowEnd   DateTime?
+  reason      String
+  reviewId    String?
+  createdById String?
+  active      Boolean   @default(true)
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, active])
+  @@index([active])
+  @@map("leaderboard_exclusion")
 }
 
 model Session {

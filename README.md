@@ -1,6 +1,6 @@
 [![tokenarena](assets/banner.png)](https://token.yishiguji.com)
 
-[![Docker Image](https://img.shields.io/badge/Docker%20Image-tokenarena%3Alatest-blue?logo=docker&logoColor=white)](https://github.com/GuJi08233/TokenArena/pkgs/container/tokenarena) [![pnpm](https://img.shields.io/badge/pnpm-monorepo-blue?logo=pnpm)](https://pnpm.io/) [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg?style=flat-square)](https://github.com/GuJi08233/TokenArena/pulls) [![License](https://img.shields.io/github/license/GuJi08233/TokenArena)](LICENSE) [![React Doctor](https://www.react.doctor/share/badge?p=web&s=84&e=0&w=94&f=64)](https://www.react.doctor/share?p=web&s=84&e=0&w=94&f=64)
+[![Docker Image](https://img.shields.io/badge/Docker%20Image-tokenarena%3Alatest-blue?logo=docker&logoColor=white)](https://github.com/GuJi08233/TokenArena/pkgs/container/tokenarena) [![pnpm](https://img.shields.io/badge/pnpm-monorepo-blue?logo=pnpm)](https://pnpm.io/) [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg?style=flat-square)](https://github.com/GuJi08233/TokenArena/pulls) [![License](https://img.shields.io/github/license/GuJi08233/TokenArena)](LICENSE) [![React Doctor](https://www.react.doctor/share/badge?p=web&s=84&e=0&w=106&f=69)](https://www.react.doctor/share?p=web&s=84&e=0&w=106&f=69)
 
 你有没有好奇过：
 
@@ -179,7 +179,9 @@ git add --renormalize .
 | `BETTER_AUTH_IP_ADDRESS_HEADERS` | 可选。逗号分隔的客户端真实 IP 请求头 | `cf-connecting-ip,x-real-ip` |
 | `APP_ORIGIN` | 可选。服务端对外站点 Origin（优先于 `NEXT_PUBLIC_APP_ORIGIN`，默认回退 `BETTER_AUTH_URL`） | `https://your-domain.com` |
 | `NEXT_PUBLIC_APP_ORIGIN` | 可选。构建期对外站点 Origin（仅需客户端构建时使用，默认建议留空/注释） | `https://your-domain.com` |
-| `AUTH_MODE` | 认证模式（`self-hosted` / `production`） | `self-hosted` |
+| `AUTH_MODE` | 认证模式（`self-hosted` / `production`），也可在管理后台动态配置 | `self-hosted` |
+| `ADMIN_EMAILS` | 可选。逗号分隔的管理员邮箱列表（默认无管理员，也可在数据库将 `user.role` 设为 `admin`） | `admin@example.com` |
+| `ADMIN_USERNAMES` | 可选。逗号分隔的管理员用户名列表（与 `ADMIN_EMAILS`、数据库 `user.role` 任一匹配即可访问 `/admin`） | `guji` |
 | `DATABASE_URL` | PostgreSQL 连接字符串 | `postgresql://postgres:postgres@db:5432/token_arena` |
 | `DB_POOL_MAX` | 可选。单实例 PostgreSQL 连接池上限（整数 `1-100`，默认 `10`） | `10` |
 | `TRANSACTION_TIMEOUT` | 可选。数据库交互式事务超时（毫秒），作用于上传、成就同步和榜单结算；默认 `5000` | `15000` |

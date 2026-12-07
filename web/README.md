@@ -21,6 +21,8 @@ AUTH_MODE=self-hosted
 
 ## 可选环境变量
 
+- `ADMIN_EMAILS` / `ADMIN_USERNAMES`：可选，逗号分隔的管理员邮箱或用户名（默认无管理员，也可在数据库设置 `user.role = 'admin'` 后进入 `/admin` 管理面板热更新 OAuth、站点集成与排行榜风控配置）。
+
 ```bash
 # 数据库连接池与事务超时
 DB_POOL_MAX=10
