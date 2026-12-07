@@ -14,6 +14,13 @@ import {
   groupByHourOrDay,
   listRangeBuckets,
 } from "./date-range";
+import { formatDateInput } from "./format";
+import {
+  computeDailyCappedActiveSeconds,
+  computeMergedActiveSeconds,
+  dedupeCrossDeviceSessions,
+  MAX_DAILY_ACTIVE_SECONDS,
+} from "./session-metrics";
 import {
   getUsageSourceFilter,
   getUsageSourceLabel,
@@ -269,9 +276,11 @@ async function loadSessions(
       id: string;
       deviceId: string;
       source: string;
+      sessionHash?: string;
       projectKey: string;
       projectLabel: string;
       firstMessageAt: Date;
+      lastMessageAt?: Date;
       durationSeconds: number;
       activeSeconds: number;
       totalTokens: bigint;
@@ -306,9 +315,11 @@ async function loadSessions(
           id: true,
           deviceId: true,
           source: true,
+          sessionHash: true,
           projectKey: true,
           projectLabel: true,
           firstMessageAt: true,
+          lastMessageAt: true,
           durationSeconds: true,
           activeSeconds: true,
           totalTokens: true,
@@ -462,6 +473,7 @@ function emptyTotals(): UsageMetricTotals {
 function summarizeTotals(input: {
   buckets: UsageBucketRecord[];
   sessions: UsageSessionRecord[];
+  timezone?: string;
 }): UsageMetricTotals {
   const totals = emptyTotals();
 
@@ -474,10 +486,16 @@ function summarizeTotals(input: {
     totals.cacheCreationTokens += bucket.cacheCreationTokens ?? 0;
   }
 
-  totals.sessions = input.sessions.length;
+  const dedupedSessions = dedupeCrossDeviceSessions(input.sessions);
+  totals.sessions = dedupedSessions.length;
 
-  for (const session of input.sessions) {
-    totals.activeSeconds += session.activeSeconds;
+  const tz = input.timezone ?? "UTC";
+  totals.activeSeconds = computeDailyCappedActiveSeconds(
+    dedupedSessions,
+    (ts) => formatDateInput(ts, tz),
+  ).totalSeconds;
+
+  for (const session of dedupedSessions) {
     totals.totalSeconds += session.durationSeconds;
     totals.messages += session.messageCount;
     totals.userMessages += session.userMessageCount;
@@ -568,6 +586,7 @@ export async function getOverviewMetrics(input: {
     currentSessions,
     previousBuckets,
     previousSessions,
+    timezone: input.range.timezone,
   });
 }
 
@@ -576,15 +595,18 @@ function buildOverviewMetrics(input: {
   currentSessions: UsageSessionRecord[];
   previousBuckets: UsageBucketRecord[];
   previousSessions: UsageSessionRecord[];
+  timezone?: string;
 }) {
   return toOverview(
     summarizeTotals({
       buckets: input.currentBuckets,
       sessions: input.currentSessions,
+      timezone: input.timezone,
     }),
     summarizeTotals({
       buckets: input.previousBuckets,
       sessions: input.previousSessions,
+      timezone: input.timezone,
     }),
   );
 }
@@ -876,7 +898,10 @@ function buildActivityTrend(
     ]),
   );
 
-  for (const session of sessions) {
+  const dedupedSessions = dedupeCrossDeviceSessions(sessions);
+  const sessionsByPoint = new Map<string, UsageSessionRecord[]>();
+
+  for (const session of dedupedSessions) {
     const key = groupByHourOrDay(input.range, session.firstMessageAt);
     const point = seeded.get(key);
 
@@ -884,11 +909,28 @@ function buildActivityTrend(
       continue;
     }
 
-    point.activeSeconds += session.activeSeconds;
     point.totalSeconds += session.durationSeconds;
     point.sessions += 1;
     point.messages += session.messageCount;
     point.userMessages += session.userMessageCount;
+    const list = sessionsByPoint.get(key);
+    if (list) {
+      list.push(session);
+    } else {
+      sessionsByPoint.set(key, [session]);
+    }
+  }
+
+  const maxBucketActive =
+    input.range.granularity === "hour" ? 3600 : MAX_DAILY_ACTIVE_SECONDS;
+  for (const [key, bucketSessions] of sessionsByPoint) {
+    const point = seeded.get(key);
+    if (point) {
+      point.activeSeconds = computeMergedActiveSeconds(
+        bucketSessions,
+        maxBucketActive,
+      );
+    }
   }
 
   return Array.from(seeded.values());
@@ -1521,6 +1563,7 @@ export async function getUsageDashboardSnapshot(input: UsageQueryInput) {
       currentSessions,
       previousBuckets,
       previousSessions,
+      timezone: input.range.timezone,
     }),
     tokenTrend: buildTokenTrend(
       input,

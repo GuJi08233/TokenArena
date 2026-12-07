@@ -24,13 +24,30 @@ export const INGEST_MAX_SESSIONS = 500;
 export const INGEST_MAX_PAYLOAD_BYTES = 8 * 1024 * 1024;
 
 /**
- * Ceiling for one reported token count in a single 30-minute model bucket.
- *
- * A bucket is one model's usage on one device in half an hour, so 200 million
- * tokens per component field (up to 1 billion across all five fields) is well
- * above legitimate throughput while preventing trivial single-request inflation.
+ * Ceiling for one reported cached/cache-creation token count in a single
+ * 30-minute model bucket.
  */
 export const INGEST_MAX_TOKEN_COUNT = 200_000_000;
+
+/**
+ * Physical ceilings for fresh input and generated tokens in a single 30-minute
+ * model bucket on one device. Even dozens of concurrent agents cannot sustain
+ * >20M output+reasoning tokens (>11,100 tok/s) or >50M fresh uncached input
+ * tokens in 30 minutes, while legitimate heavy prompt caching can still use up
+ * to `INGEST_MAX_TOKEN_COUNT` (200M).
+ */
+export const INGEST_MAX_BUCKET_INPUT_TOKENS = 50_000_000;
+export const INGEST_MAX_BUCKET_OUTPUT_TOKENS = 20_000_000;
+export const INGEST_MAX_BUCKET_REASONING_TOKENS = 20_000_000;
+export const INGEST_MAX_BUCKET_GENERATION_TOKENS = 20_000_000;
+
+/**
+ * Guard against malformed provider/proxy overflow rows (e.g. input=3,
+ * output=124M): generating >1M tokens in a 30-minute bucket requires at least
+ * 1,000 total prompt/context tokens.
+ */
+export const INGEST_MEGA_GENERATION_THRESHOLD = 1_000_000;
+export const INGEST_MIN_PROMPT_FOR_MEGA_GENERATION = 1_000;
 
 /**
  * Ceiling for one reported token count on a session record, which can span
@@ -174,6 +191,24 @@ const tokenCountSchema = z
   .int()
   .nonnegative()
   .max(INGEST_MAX_TOKEN_COUNT);
+
+const bucketInputTokenCountSchema = z
+  .number()
+  .int()
+  .nonnegative()
+  .max(INGEST_MAX_BUCKET_INPUT_TOKENS);
+
+const bucketOutputTokenCountSchema = z
+  .number()
+  .int()
+  .nonnegative()
+  .max(INGEST_MAX_BUCKET_OUTPUT_TOKENS);
+
+const bucketReasoningTokenCountSchema = z
+  .number()
+  .int()
+  .nonnegative()
+  .max(INGEST_MAX_BUCKET_REASONING_TOKENS);
 
 const bucketTotalTokenCountSchema = z
   .number()
@@ -413,19 +448,44 @@ export const usageDeleteQuerySchema = z.object({
   deviceId: ingestDeviceIdSchema,
 });
 
-const ingestBucketSchema = z.object({
-  source: nonEmptyBoundedId(INGEST_SOURCE_MAX_BYTES),
-  model: ingestModelSchema,
-  projectKey: truncatedText(INGEST_PROJECT_MAX_BYTES),
-  projectLabel: truncatedText(INGEST_PROJECT_MAX_BYTES),
-  bucketStart: bucketStartSchema,
-  inputTokens: tokenCountSchema,
-  outputTokens: tokenCountSchema,
-  reasoningTokens: tokenCountSchema,
-  cachedTokens: tokenCountSchema,
-  cacheCreationTokens: tokenCountSchema.default(0),
-  totalTokens: bucketTotalTokenCountSchema,
-});
+const ingestBucketSchema = z
+  .object({
+    source: nonEmptyBoundedId(INGEST_SOURCE_MAX_BYTES),
+    model: ingestModelSchema,
+    projectKey: truncatedText(INGEST_PROJECT_MAX_BYTES),
+    projectLabel: truncatedText(INGEST_PROJECT_MAX_BYTES),
+    bucketStart: bucketStartSchema,
+    inputTokens: bucketInputTokenCountSchema,
+    outputTokens: bucketOutputTokenCountSchema,
+    reasoningTokens: bucketReasoningTokenCountSchema,
+    cachedTokens: tokenCountSchema,
+    cacheCreationTokens: tokenCountSchema.default(0),
+    totalTokens: bucketTotalTokenCountSchema,
+  })
+  .superRefine((bucket, ctx) => {
+    const generationTokens = bucket.outputTokens + bucket.reasoningTokens;
+    if (generationTokens > INGEST_MAX_BUCKET_GENERATION_TOKENS) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["outputTokens"],
+        message: `Combined outputTokens and reasoningTokens must not exceed ${INGEST_MAX_BUCKET_GENERATION_TOKENS} per bucket.`,
+      });
+    }
+
+    const promptSideTokens =
+      bucket.inputTokens + bucket.cachedTokens + bucket.cacheCreationTokens;
+    if (
+      generationTokens > INGEST_MEGA_GENERATION_THRESHOLD &&
+      promptSideTokens < INGEST_MIN_PROMPT_FOR_MEGA_GENERATION
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["outputTokens"],
+        message:
+          "Output/reasoning tokens exceed plausible ratio for prompt size.",
+      });
+    }
+  });
 
 const ingestSessionSchema = z
   .object({

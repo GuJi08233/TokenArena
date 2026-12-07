@@ -340,6 +340,58 @@ describe("recomputeLeaderboardUserDays", () => {
     expect(stmt.values).toContain(BigInt("9007199254740995"));
   });
 
+  it("deduplicates cross-device sessions by (source, sessionHash) and merges concurrent activeSeconds capped at 24h", async () => {
+    const day = new Date("2026-12-07T02:00:00.000Z");
+    const db = createMockDb({
+      usageSession: {
+        findMany: vi.fn().mockResolvedValue([
+          // Duplicate session uploaded from two devices: should count once (richest copy).
+          {
+            source: "opencode",
+            sessionHash: "dup-hash",
+            firstMessageAt: new Date("2026-12-07T02:00:00.000Z"),
+            lastMessageAt: new Date("2026-12-07T03:00:00.000Z"),
+            activeSeconds: 1800,
+            totalTokens: BigInt(10_000),
+            messageCount: 10,
+            userMessageCount: 4,
+          },
+          {
+            source: "opencode",
+            sessionHash: "dup-hash",
+            firstMessageAt: new Date("2026-12-07T02:00:00.000Z"),
+            lastMessageAt: new Date("2026-12-07T03:00:00.000Z"),
+            activeSeconds: 2400,
+            totalTokens: BigInt(50_000),
+            messageCount: 20,
+            userMessageCount: 8,
+          },
+          // Concurrent overlapping session in the exact same 02:00-03:00 window.
+          {
+            source: "codex",
+            sessionHash: "concurrent-hash",
+            firstMessageAt: new Date("2026-12-07T02:00:00.000Z"),
+            lastMessageAt: new Date("2026-12-07T03:00:00.000Z"),
+            activeSeconds: 2400,
+            totalTokens: BigInt(30_000),
+            messageCount: 12,
+            userMessageCount: 5,
+          },
+        ]),
+      },
+    });
+
+    await recomputeLeaderboardUserDays(db, {
+      userId: "user-1",
+      dates: [day],
+    });
+
+    const stmt = rawUpsert(db);
+    // 2 unique sessions (not 3), messages = 20 + 12 = 32, userMessages = 8 + 5 = 13,
+    // and merged activeSeconds = min(2400 + 2400, 3600) = 3600.
+    expect(stmt.values).toEqual(expect.arrayContaining([3600, 2, 32, 13]));
+  });
+
   it("uses one bulk deleteMany for all zeroed dates and one bulk upsert for active dates", async () => {
     const dateWithData = new Date("2026-03-28T00:00:00.000Z");
     const dateWithoutData1 = new Date("2026-03-29T00:00:00.000Z");

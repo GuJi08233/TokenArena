@@ -29,6 +29,10 @@ import {
 } from "@/lib/usage/date-range";
 import { formatDateInput } from "@/lib/usage/format";
 import {
+  computeDailyCappedActiveSeconds,
+  dedupeCrossDeviceSessions,
+} from "@/lib/usage/session-metrics";
+import {
   getLeaderboardEligibleSourceFilter,
   getUsageSourceLabel,
   LEADERBOARD_ELIGIBLE_TOOL_SOURCES,
@@ -456,17 +460,29 @@ export async function getActivityHeatmap365(input: {
   const dailyRows = await prisma.$queryRaw<DailyHeatmapAggregate[]>(Prisma.sql`
     WITH day_ranges ("date", "startAt", "endAt") AS (
       VALUES ${Prisma.join(dayRanges)}
+    ), deduped_sessions AS (
+      SELECT DISTINCT ON (s."source", s."sessionHash")
+        s."firstMessageAt",
+        s."activeSeconds"
+      FROM "UsageSession" s
+      WHERE s."userId" = ${input.userId}::text
+        AND s."source" IN (${Prisma.join(LEADERBOARD_ELIGIBLE_TOOL_SOURCES)})
+        AND s."firstMessageAt" >= ${range365.from.toISOString()}::timestamp(3)
+        AND s."firstMessageAt" <= ${range365.to.toISOString()}::timestamp(3)
+      ORDER BY
+        s."source",
+        s."sessionHash",
+        s."totalTokens" DESC,
+        s."activeSeconds" DESC,
+        s."messageCount" DESC,
+        s."lastMessageAt" DESC
     ), day_events AS (
       SELECT
         d."date", s."activeSeconds"::bigint AS "activeSeconds",
         1::bigint AS "sessions", 0::bigint AS "totalTokens"
       FROM day_ranges d
-      JOIN "UsageSession" s ON s."userId" = ${input.userId}::text
-        AND s."source" IN (${Prisma.join(LEADERBOARD_ELIGIBLE_TOOL_SOURCES)})
-        AND s."firstMessageAt" >= d."startAt"
+      JOIN deduped_sessions s ON s."firstMessageAt" >= d."startAt"
         AND s."firstMessageAt" < d."endAt"
-      WHERE s."firstMessageAt" >= ${range365.from.toISOString()}::timestamp(3)
-        AND s."firstMessageAt" <= ${range365.to.toISOString()}::timestamp(3)
 
       UNION ALL
 
@@ -482,7 +498,7 @@ export async function getActivityHeatmap365(input: {
     )
     SELECT
       "date",
-      SUM("activeSeconds")::double precision AS "activeSeconds",
+      LEAST(SUM("activeSeconds"), 86400)::double precision AS "activeSeconds",
       SUM("sessions")::double precision AS "sessions",
       LEAST(SUM("totalTokens"), 9223372036854775807)::bigint AS "totalTokens"
     FROM day_events
@@ -557,12 +573,25 @@ async function loadPublicProfileUsageSnapshot(input: {
         where: bucketWhere,
         _sum: { totalTokens: true },
       }),
-      prisma.usageSession.aggregate({
+      prisma.usageSession.findMany({
         where: sessionWhere,
-        _sum: { activeSeconds: true },
-        _count: { _all: true },
+        select: {
+          source: true,
+          sessionHash: true,
+          firstMessageAt: true,
+          lastMessageAt: true,
+          activeSeconds: true,
+          totalTokens: true,
+          messageCount: true,
+        },
       }),
     ]);
+
+  const dedupedSessions = dedupeCrossDeviceSessions(sessionTotals);
+  const { totalSeconds: mergedActiveSeconds } = computeDailyCappedActiveSeconds(
+    dedupedSessions,
+    (ts) => formatDateInput(ts, input.timezone),
+  );
 
   let totalTokens = 0;
   let estimatedCostUsd = 0;
@@ -606,8 +635,8 @@ async function loadPublicProfileUsageSnapshot(input: {
     overview: {
       totalTokens,
       estimatedCostUsd,
-      activeSeconds: sessionTotals._sum.activeSeconds ?? 0,
-      sessions: sessionTotals._count._all,
+      activeSeconds: mergedActiveSeconds,
+      sessions: dedupedSessions.length,
     },
   };
 }

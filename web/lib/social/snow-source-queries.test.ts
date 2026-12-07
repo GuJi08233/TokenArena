@@ -4,7 +4,7 @@ const mocks = vi.hoisted(() => ({
   userFindUnique: vi.fn(),
   accountFindMany: vi.fn(),
   groupBy: vi.fn(),
-  sessionAggregate: vi.fn(),
+  sessionFindMany: vi.fn(),
   queryRaw: vi.fn(),
   getPricingCatalog: vi.fn(),
   getArenaSummaryForProfile: vi.fn(),
@@ -16,7 +16,7 @@ vi.mock("@/lib/prisma", () => ({
     user: { findUnique: mocks.userFindUnique },
     account: { findMany: mocks.accountFindMany },
     usageBucket: { groupBy: mocks.groupBy },
-    usageSession: { aggregate: mocks.sessionAggregate },
+    usageSession: { findMany: mocks.sessionFindMany },
     $queryRaw: mocks.queryRaw,
   },
 }));
@@ -78,10 +78,26 @@ describe("public profile Snow tool aggregation", () => {
       totalActiveDays: 0,
     });
     mocks.getProfileAchievementWall.mockResolvedValue([]);
-    mocks.sessionAggregate.mockResolvedValue({
-      _sum: { activeSeconds: 120 },
-      _count: { _all: 2 },
-    });
+    mocks.sessionFindMany.mockResolvedValue([
+      {
+        source: "snow",
+        sessionHash: "s1",
+        firstMessageAt: new Date("2026-09-30T08:00:00.000Z"),
+        lastMessageAt: new Date("2026-09-30T08:01:00.000Z"),
+        activeSeconds: 60,
+        totalTokens: BigInt(100),
+        messageCount: 2,
+      },
+      {
+        source: "snow",
+        sessionHash: "s2",
+        firstMessageAt: new Date("2026-09-30T09:00:00.000Z"),
+        lastMessageAt: new Date("2026-09-30T09:01:00.000Z"),
+        activeSeconds: 60,
+        totalTokens: BigInt(100),
+        messageCount: 2,
+      },
+    ]);
   });
 
   afterEach(() => {

@@ -7,7 +7,7 @@ const mocks = vi.hoisted(() => ({
   accountFindMany: vi.fn(),
   followFindUnique: vi.fn(),
   groupBy: vi.fn(),
-  sessionAggregate: vi.fn(),
+  sessionFindMany: vi.fn(),
   queryRaw: vi.fn(),
   getPricingCatalog: vi.fn(),
   getArenaSummaryForProfile: vi.fn(),
@@ -20,7 +20,7 @@ vi.mock("@/lib/prisma", () => ({
     account: { findMany: mocks.accountFindMany },
     follow: { findUnique: mocks.followFindUnique },
     usageBucket: { groupBy: mocks.groupBy },
-    usageSession: { aggregate: mocks.sessionAggregate },
+    usageSession: { findMany: mocks.sessionFindMany },
     $queryRaw: mocks.queryRaw,
   },
 }));
@@ -144,10 +144,35 @@ describe("public profile optional achievements", () => {
             },
           ],
     );
-    mocks.sessionAggregate.mockResolvedValue({
-      _sum: { activeSeconds: 600 },
-      _count: { _all: 3 },
-    });
+    mocks.sessionFindMany.mockResolvedValue([
+      {
+        source: "codex",
+        sessionHash: "s1",
+        firstMessageAt: new Date("2026-10-10T01:00:00.000Z"),
+        lastMessageAt: new Date("2026-10-10T01:05:00.000Z"),
+        activeSeconds: 200,
+        totalTokens: BigInt(300_000),
+        messageCount: 4,
+      },
+      {
+        source: "codex",
+        sessionHash: "s2",
+        firstMessageAt: new Date("2026-10-10T02:00:00.000Z"),
+        lastMessageAt: new Date("2026-10-10T02:05:00.000Z"),
+        activeSeconds: 200,
+        totalTokens: BigInt(300_000),
+        messageCount: 4,
+      },
+      {
+        source: "codex",
+        sessionHash: "s3",
+        firstMessageAt: new Date("2026-10-10T03:00:00.000Z"),
+        lastMessageAt: new Date("2026-10-10T03:05:00.000Z"),
+        activeSeconds: 200,
+        totalTokens: BigInt(400_000),
+        messageCount: 4,
+      },
+    ]);
     mocks.getArenaSummaryForProfile.mockResolvedValue({
       score: 120,
       level: 2,
@@ -272,14 +297,39 @@ describe("public profile optional achievements", () => {
 
   it("loads arena summary, achievement wall, and linked accounts concurrently with usage snapshot", async () => {
     let releaseUsage!: () => void;
-    mocks.sessionAggregate.mockImplementation(
+    mocks.sessionFindMany.mockImplementation(
       () =>
         new Promise((resolve) => {
           releaseUsage = () =>
-            resolve({
-              _sum: { activeSeconds: 600 },
-              _count: { _all: 3 },
-            });
+            resolve([
+              {
+                source: "codex",
+                sessionHash: "s1",
+                firstMessageAt: new Date("2026-10-10T01:00:00.000Z"),
+                lastMessageAt: new Date("2026-10-10T01:05:00.000Z"),
+                activeSeconds: 200,
+                totalTokens: BigInt(300_000),
+                messageCount: 4,
+              },
+              {
+                source: "codex",
+                sessionHash: "s2",
+                firstMessageAt: new Date("2026-10-10T02:00:00.000Z"),
+                lastMessageAt: new Date("2026-10-10T02:05:00.000Z"),
+                activeSeconds: 200,
+                totalTokens: BigInt(300_000),
+                messageCount: 4,
+              },
+              {
+                source: "codex",
+                sessionHash: "s3",
+                firstMessageAt: new Date("2026-10-10T03:00:00.000Z"),
+                lastMessageAt: new Date("2026-10-10T03:05:00.000Z"),
+                activeSeconds: 200,
+                totalTokens: BigInt(400_000),
+                messageCount: 4,
+              },
+            ]);
         }),
     );
 
@@ -310,7 +360,7 @@ describe("public profile optional achievements", () => {
     expect(mocks.accountFindMany).not.toHaveBeenCalled();
     expect(mocks.followFindUnique).not.toHaveBeenCalled();
     expect(mocks.groupBy).not.toHaveBeenCalled();
-    expect(mocks.sessionAggregate).not.toHaveBeenCalled();
+    expect(mocks.sessionFindMany).not.toHaveBeenCalled();
     expect(mocks.queryRaw).not.toHaveBeenCalled();
     expect(mocks.getArenaSummaryForProfile).not.toHaveBeenCalled();
     expect(mocks.getProfileAchievementWall).not.toHaveBeenCalled();

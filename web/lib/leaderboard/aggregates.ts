@@ -2,6 +2,11 @@ import { randomUUID } from "node:crypto";
 import { prisma } from "@/lib/prisma";
 import { toUtcTimestampLiteral } from "@/lib/sql-timestamp";
 import { countToPgInteger, tokenCountToBigInt } from "@/lib/token-counts";
+import {
+  computeMergedActiveSeconds,
+  dedupeCrossDeviceSessions,
+  MAX_DAILY_ACTIVE_SECONDS,
+} from "@/lib/usage/session-metrics";
 import { getLeaderboardEligibleSourceFilter } from "@/lib/usage/sources";
 import { Prisma } from "../../generated/prisma/client";
 import { getShanghaiDateKey, startOfShanghaiDay } from "./date";
@@ -266,15 +271,21 @@ export async function recomputeLeaderboardUserDays(
             }),
       },
       select: {
+        source: true,
+        sessionHash: true,
         firstMessageAt: true,
+        lastMessageAt: true,
         activeSeconds: true,
+        totalTokens: true,
         messageCount: true,
         userMessageCount: true,
       },
     }),
   ]);
 
+  const dedupedSessions = dedupeCrossDeviceSessions(sessions);
   const rows = new Map<string, LeaderboardAccumulator>();
+  const sessionsByDay = new Map<string, typeof dedupedSessions>();
 
   for (const bucket of buckets) {
     const row = ensureAccumulator(rows, bucket.bucketStart);
@@ -286,12 +297,30 @@ export async function recomputeLeaderboardUserDays(
     row.totalTokens += tokenCountToBigInt(bucket.totalTokens);
   }
 
-  for (const session of sessions) {
+  for (const session of dedupedSessions) {
+    const dayKey = getShanghaiDateKey(
+      startOfShanghaiDay(session.firstMessageAt),
+    );
     const row = ensureAccumulator(rows, session.firstMessageAt);
-    row.activeSeconds += session.activeSeconds;
     row.sessions += 1;
     row.messages += session.messageCount;
     row.userMessages += session.userMessageCount;
+    const dayList = sessionsByDay.get(dayKey);
+    if (dayList) {
+      dayList.push(session);
+    } else {
+      sessionsByDay.set(dayKey, [session]);
+    }
+  }
+
+  for (const [dayKey, daySessions] of sessionsByDay) {
+    const row = rows.get(dayKey);
+    if (row) {
+      row.activeSeconds = computeMergedActiveSeconds(
+        daySessions,
+        MAX_DAILY_ACTIVE_SECONDS,
+      );
+    }
   }
 
   const datesToDelete: Date[] = [];

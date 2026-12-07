@@ -6,6 +6,9 @@ import {
   filterOptionsQuerySchema,
   INGEST_BUCKET_ALIGNMENT_MS,
   INGEST_FUTURE_TOLERANCE_MS,
+  INGEST_MAX_BUCKET_GENERATION_TOKENS,
+  INGEST_MAX_BUCKET_INPUT_TOKENS,
+  INGEST_MAX_BUCKET_OUTPUT_TOKENS,
   INGEST_MAX_BUCKETS,
   INGEST_MAX_SESSION_MODEL_USAGES,
   INGEST_MAX_SESSION_TOKEN_COUNT,
@@ -113,6 +116,78 @@ describe("ingestRequestSchema bounds", () => {
                 totalTokens: 0,
               },
             ],
+          }),
+        ],
+      }).success,
+    ).toBe(false);
+  });
+
+  it("rejects physically implausible 30-minute bucket fresh input, output+reasoning, and zero-prompt explosion payloads", () => {
+    // Legitimate heavy cached multi-agent bucket still passes.
+    expect(
+      parseIngest({
+        buckets: [
+          ingestBucket({
+            inputTokens: 40_000_000,
+            outputTokens: 3_000_000,
+            reasoningTokens: 1_000_000,
+            cachedTokens: 180_000_000,
+            totalTokens: 224_000_000,
+          }),
+        ],
+      }).success,
+    ).toBe(true);
+
+    // Fresh uncached input above 50M/30min fails.
+    expect(
+      parseIngest({
+        buckets: [
+          ingestBucket({
+            inputTokens: INGEST_MAX_BUCKET_INPUT_TOKENS + 1,
+            totalTokens: INGEST_MAX_BUCKET_INPUT_TOKENS + 1,
+          }),
+        ],
+      }).success,
+    ).toBe(false);
+
+    // Output above 20M/30min fails.
+    expect(
+      parseIngest({
+        buckets: [
+          ingestBucket({
+            inputTokens: 100_000,
+            outputTokens: INGEST_MAX_BUCKET_OUTPUT_TOKENS + 1,
+            totalTokens: INGEST_MAX_BUCKET_OUTPUT_TOKENS + 100_001,
+          }),
+        ],
+      }).success,
+    ).toBe(false);
+
+    // Combined output + reasoning above 20M/30min fails even when each is <= 20M.
+    expect(
+      parseIngest({
+        buckets: [
+          ingestBucket({
+            inputTokens: 100_000,
+            outputTokens: 15_000_000,
+            reasoningTokens: INGEST_MAX_BUCKET_GENERATION_TOKENS - 14_999_999,
+            totalTokens: 20_100_001,
+          }),
+        ],
+      }).success,
+    ).toBe(false);
+
+    // Zero/tiny-prompt multi-million output explosion fails (e.g. malformed provider overflow).
+    expect(
+      parseIngest({
+        buckets: [
+          ingestBucket({
+            inputTokens: 250,
+            outputTokens: 2_000_000,
+            reasoningTokens: 0,
+            cachedTokens: 0,
+            cacheCreationTokens: 0,
+            totalTokens: 2_000_250,
           }),
         ],
       }).success,

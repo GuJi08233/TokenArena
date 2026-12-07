@@ -81,7 +81,8 @@ describe("getActivityHeatmap365", () => {
     expect(mocks.buckets).not.toHaveBeenCalled();
 
     const [statement] = mocks.queryRaw.mock.calls[0];
-    expect(statement.sql).toContain('JOIN "UsageSession"');
+    expect(statement.sql).toContain('FROM "UsageSession"');
+    expect(statement.sql).toContain("DISTINCT ON");
     expect(statement.sql).toContain('JOIN "UsageBucket"');
     expect(statement.sql).toContain('s."source" IN');
     expect(statement.sql).toContain('b."source" IN');

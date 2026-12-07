@@ -22,6 +22,11 @@ import { getTransactionTimeoutMs } from "@/lib/transaction-timeout";
 import { resolveDashboardRange } from "@/lib/usage/date-range";
 import { formatDateInput } from "@/lib/usage/format";
 import { getUsagePreference } from "@/lib/usage/preferences";
+import {
+  computeMergedActiveSeconds,
+  dedupeCrossDeviceSessions,
+  MAX_DAILY_ACTIVE_SECONDS,
+} from "@/lib/usage/session-metrics";
 import type { UsageShareCardPersona } from "@/lib/usage/share-card";
 import {
   getLeaderboardEligibleSourceFilter,
@@ -183,9 +188,13 @@ export function buildAllTimeMetrics(input: {
   }>;
   sessions: Array<{
     firstMessageAt: Date;
+    lastMessageAt?: Date;
     activeSeconds: number;
     deviceId: string;
     source?: string;
+    sessionHash?: string;
+    totalTokens?: bigint | number;
+    messageCount?: number;
   }>;
   following: Array<{ followingId: string; createdAt: Date }>;
   followers: Array<{ followerId: string; createdAt: Date }>;
@@ -220,10 +229,12 @@ export function buildAllTimeMetrics(input: {
   const eligibleBuckets = input.buckets.filter((bucket) =>
     isLeaderboardEligibleSource(bucket.source),
   );
-  const eligibleSessions = input.sessions.filter(
-    (session) =>
-      session.source === undefined ||
-      isLeaderboardEligibleSource(session.source),
+  const eligibleSessions = dedupeCrossDeviceSessions(
+    input.sessions.filter(
+      (session) =>
+        session.source === undefined ||
+        isLeaderboardEligibleSource(session.source),
+    ),
   );
 
   for (const bucket of eligibleBuckets) {
@@ -263,15 +274,37 @@ export function buildAllTimeMetrics(input: {
     totalEstimatedCostUsd += estimatedCostUsd;
   }
 
+  const sessionsByDay = new Map<
+    string,
+    { latestAt: string; sessions: typeof eligibleSessions }
+  >();
+
   for (const session of eligibleSessions) {
     const at = session.firstMessageAt.toISOString();
+    const dayKey = formatDateInput(session.firstMessageAt, input.timezone);
     addTimelineValue(sessionValuesByTimestamp, at, 1);
-    addTimelineValue(activeSecondsByTimestamp, at, session.activeSeconds);
     recordDistinctTimelineKey(firstDeviceTimestamp, session.deviceId, at);
-    activityDayKeys.add(
-      formatDateInput(session.firstMessageAt, input.timezone),
+    activityDayKeys.add(dayKey);
+    const dayGroup = sessionsByDay.get(dayKey);
+    if (dayGroup) {
+      dayGroup.sessions.push(session);
+      if (at > dayGroup.latestAt) {
+        dayGroup.latestAt = at;
+      }
+    } else {
+      sessionsByDay.set(dayKey, { latestAt: at, sessions: [session] });
+    }
+  }
+
+  for (const { latestAt, sessions: daySessions } of sessionsByDay.values()) {
+    const mergedDayActive = computeMergedActiveSeconds(
+      daySessions,
+      MAX_DAILY_ACTIVE_SECONDS,
     );
-    totalActiveSeconds += session.activeSeconds;
+    if (mergedDayActive > 0) {
+      addTimelineValue(activeSecondsByTimestamp, latestAt, mergedDayActive);
+      totalActiveSeconds += mergedDayActive;
+    }
   }
 
   const tokenTimeline = finalizeTimeline(tokenValuesByTimestamp);
@@ -511,8 +544,13 @@ async function loadAchievementMetrics(userId: string) {
           source: getLeaderboardEligibleSourceFilter(),
         },
         select: {
+          source: true,
+          sessionHash: true,
           firstMessageAt: true,
+          lastMessageAt: true,
           activeSeconds: true,
+          totalTokens: true,
+          messageCount: true,
           deviceId: true,
         },
         orderBy: { firstMessageAt: "asc" },
