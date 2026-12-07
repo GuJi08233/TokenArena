@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.34.0](https://github.com/GuJi08233/TokenArena/compare/v0.33.1...v0.34.0) (2026-12-07)
+
+
+### Features
+
+* **desktop:** add built-in Windows update checker and installer ([e468bb3](https://github.com/GuJi08233/TokenArena/commit/e468bb3c7fe8d6dbab58d41de2af8a1f6724d1ec))
+
+
+### Bug Fixes
+
+* **cli:** fix token accounting, dedup, and session bugs across parsers ([60e07be](https://github.com/GuJi08233/TokenArena/commit/60e07be6e9e19dedc4ce9b4f904c1f88510a1a59))
+* **web:** exclude muse usage from leaderboards ([9883e61](https://github.com/GuJi08233/TokenArena/commit/9883e61cf233e8cee7442b225baa98493ea42220))
+* **web:** harden ingest/achievements security and exclude non-official tools from leaderboards ([edb7b45](https://github.com/GuJi08233/TokenArena/commit/edb7b45cbf31eeb44c9f29231170089ac49f7642))
+
 ## [0.33.1](https://github.com/GuJi08233/TokenArena/compare/v0.33.0...v0.33.1) (2026-12-05)
 
 
