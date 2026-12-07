@@ -138,7 +138,22 @@ describe("ingestRequestSchema bounds", () => {
       }).success,
     ).toBe(true);
 
-    // Fresh uncached input above 50M/30min fails.
+    // Legitimate heavy unsplit-cache input bucket still passes.
+    expect(
+      parseIngest({
+        buckets: [
+          ingestBucket({
+            inputTokens: 180_000_000,
+            outputTokens: 500_000,
+            reasoningTokens: 0,
+            cachedTokens: 0,
+            totalTokens: 180_500_000,
+          }),
+        ],
+      }).success,
+    ).toBe(true);
+
+    // Input above 200M/30min fails.
     expect(
       parseIngest({
         buckets: [
@@ -177,17 +192,33 @@ describe("ingestRequestSchema bounds", () => {
       }).success,
     ).toBe(false);
 
-    // Zero/tiny-prompt multi-million output explosion fails (e.g. malformed provider overflow).
+    // Missing-input bucket below 10M output still passes (providers occasionally omit input_tokens).
+    expect(
+      parseIngest({
+        buckets: [
+          ingestBucket({
+            inputTokens: 0,
+            outputTokens: 1_500_000,
+            reasoningTokens: 0,
+            cachedTokens: 0,
+            cacheCreationTokens: 0,
+            totalTokens: 1_500_000,
+          }),
+        ],
+      }).success,
+    ).toBe(true);
+
+    // Zero/tiny-prompt >10M output explosion fails (e.g. malformed provider overflow).
     expect(
       parseIngest({
         buckets: [
           ingestBucket({
             inputTokens: 250,
-            outputTokens: 2_000_000,
+            outputTokens: 12_000_000,
             reasoningTokens: 0,
             cachedTokens: 0,
             cacheCreationTokens: 0,
-            totalTokens: 2_000_250,
+            totalTokens: 12_000_250,
           }),
         ],
       }).success,
