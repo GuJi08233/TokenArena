@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.36.2](https://github.com/GuJi08233/TokenArena/compare/v0.36.1...v0.36.2) (2026-12-07)
+
+
+### Bug Fixes
+
+* **cli:** skip zero-filled codex rollouts and report malformed filenames ([ff3bcb4](https://github.com/GuJi08233/TokenArena/commit/ff3bcb4d3975321628dcb786d1cecab5518ae2ef))
+
 ## [0.36.1](https://github.com/GuJi08233/TokenArena/compare/v0.36.0...v0.36.1) (2026-12-07)
 
 
