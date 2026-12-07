@@ -1,8 +1,22 @@
 # syntax=docker/dockerfile:1
 
-# Shared minimal Node runtime base (no global package manager installed)
-FROM node:22.23.4-alpine AS base
+# Shared minimal Node build base
+FROM node:22.23.5-alpine3.24 AS base
 WORKDIR /app
+
+# Shared minimal Node runtime base: patch Alpine OS packages and strip unused
+# package managers (npm/npx/corepack/yarn) from final runtime images.
+FROM base AS runtime-base
+RUN apk upgrade --no-cache \
+    && rm -rf \
+      /usr/local/lib/node_modules/npm \
+      /usr/local/lib/node_modules/corepack \
+      /usr/local/bin/npm \
+      /usr/local/bin/npx \
+      /usr/local/bin/corepack \
+      /usr/local/bin/yarn \
+      /usr/local/bin/yarnpkg \
+      /opt/yarn*
 
 # Shared build base with pinned pnpm
 FROM base AS pnpm-base
@@ -77,16 +91,15 @@ ARG NEXT_PUBLIC_APP_VERSION=dev
 ENV NEXT_TELEMETRY_DISABLED=1
 ENV NODE_ENV=production
 ENV NEXT_PUBLIC_APP_VERSION=$NEXT_PUBLIC_APP_VERSION
-# Build-time placeholders (overridden at runtime)
-ENV BETTER_AUTH_URL=http://localhost:3000
-ENV BETTER_AUTH_SECRET=build-time-placeholder-secret-key
-ENV DATABASE_URL=postgresql://build:build@localhost:5432/build
-
 WORKDIR /app/web
-RUN pnpm build
+# Build-time placeholders (overridden at runtime; scoped to RUN to avoid image ENV warnings)
+RUN BETTER_AUTH_URL=http://localhost:3000 \
+    BETTER_AUTH_SECRET=build-time-placeholder-secret-key \
+    DATABASE_URL=postgresql://build:build@localhost:5432/build \
+    pnpm build
 
-# Stage 4: Database migration runner (non-root, isolated Prisma CLI only, no pnpm)
-FROM base AS migrate
+# Stage 4: Database migration runner (non-root, isolated Prisma CLI only, no package managers)
+FROM runtime-base AS migrate
 ENV NODE_ENV=production
 ENV CHECKPOINT_DISABLE=1
 
@@ -101,7 +114,7 @@ USER nextjs
 CMD ["./node_modules/.bin/prisma", "migrate", "deploy"]
 
 # Stage 5: Production runner (non-root, read-only app code, standalone + isolated migrate runtime)
-FROM base AS runner
+FROM runtime-base AS runner
 ARG NEXT_PUBLIC_APP_VERSION=dev
 ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1
