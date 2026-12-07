@@ -12,7 +12,8 @@ import { AccountMenu } from "@/components/usage/account-menu";
 import { PreferenceSaveAlert } from "@/components/usage/preference-save-alert";
 import { UsernameAutoAdjustedToast } from "@/components/usage/username-auto-adjusted-toast";
 import { Link } from "@/i18n/navigation";
-import { authConfig } from "@/lib/auth-config";
+import { isUserIdAdmin } from "@/lib/admin-auth";
+import { getRuntimeSettings } from "@/lib/system-settings";
 import type { UsageShareCardData } from "@/lib/usage/share-card";
 import { cn } from "@/lib/utils";
 
@@ -40,9 +41,17 @@ export async function AppShell({
   mainClassName,
   children,
 }: AppShellProps) {
-  const [t, tCommon] = await Promise.all([
+  const [t, tCommon, settings, isAdmin] = await Promise.all([
     getTranslations({ locale, namespace: "social.nav" }),
     getTranslations({ locale, namespace: "common" }),
+    getRuntimeSettings(),
+    viewer
+      ? isUserIdAdmin({
+          id: viewer.id,
+          email: viewer.email,
+          username: viewer.username,
+        })
+      : Promise.resolve(false),
   ]);
   const navItems = viewer
     ? [
@@ -118,6 +127,7 @@ export async function AppShell({
                   name={viewer.name}
                   image={viewer.image}
                   username={viewer.username}
+                  isAdmin={isAdmin}
                 />
               </>
             ) : (
@@ -129,7 +139,7 @@ export async function AppShell({
                 <Button asChild variant="outline" size="sm">
                   <Link href="/login">{t("signIn")}</Link>
                 </Button>
-                {!authConfig.isProduction ? (
+                {settings.authMode !== "production" ? (
                   <Button asChild size="sm">
                     <Link href="/register">{t("register")}</Link>
                   </Button>

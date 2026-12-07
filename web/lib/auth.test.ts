@@ -787,3 +787,75 @@ describe("Linux.do OAuth sign-up", () => {
     ]);
   });
 });
+
+describe("dynamic auth hot-reload", () => {
+  it("caches instance for unchanged settings and rebuilds when authMode or OAuth settings change", async () => {
+    vi.resetModules();
+    vi.stubEnv("AUTH_MODE", "self-hosted");
+    vi.stubEnv("BETTER_AUTH_URL", BASE_URL);
+    vi.stubEnv("BETTER_AUTH_SECRET", "test-secret-with-at-least-32-characters");
+    vi.stubEnv("GITHUB_CLIENT_ID", "");
+    vi.stubEnv("GITHUB_CLIENT_SECRET", "");
+    vi.stubEnv("GITLAB_BASE_URL", "");
+    vi.stubEnv("GITLAB_CLIENT_ID", "");
+    vi.stubEnv("GITLAB_CLIENT_SECRET", "");
+
+    const { getDynamicAuth, invalidateAuthInstanceCache } = await import(
+      "@/lib/auth"
+    );
+    const { getRuntimeSettings, invalidateSystemSettingsCache } = await import(
+      "@/lib/system-settings"
+    );
+    const {
+      getEnabledLoginProvidersFromSettings,
+      getEnabledOAuth2ProviderConfigsFromSettings,
+    } = await import("@/lib/auth-providers");
+
+    invalidateSystemSettingsCache();
+    invalidateAuthInstanceCache();
+
+    const first = await getDynamicAuth();
+    const second = await getDynamicAuth();
+    expect(second).toBe(first);
+    expect(first.options.emailAndPassword?.enabled).toBe(true);
+
+    // Switch to production mode with GitHub + GitLab configured at runtime.
+    vi.stubEnv("AUTH_MODE", "production");
+    vi.stubEnv("GITHUB_CLIENT_ID", "gh-live-id");
+    vi.stubEnv("GITHUB_CLIENT_SECRET", "gh-live-secret");
+    vi.stubEnv("GITLAB_BASE_URL", "https://git.internal.example/");
+    vi.stubEnv("GITLAB_CLIENT_ID", "gl-live-id");
+    vi.stubEnv("GITLAB_CLIENT_SECRET", "gl-live-secret");
+    invalidateSystemSettingsCache();
+
+    const third = await getDynamicAuth();
+    expect(third).not.toBe(first);
+    expect(third.options.emailAndPassword?.enabled).toBe(false);
+    expect(third.options.socialProviders?.github).toMatchObject({
+      clientId: "gh-live-id",
+      clientSecret: "gh-live-secret",
+      enabled: true,
+    });
+
+    const settings = await getRuntimeSettings();
+    const providers = getEnabledLoginProvidersFromSettings(settings);
+    expect(providers.map((p) => p.id)).toEqual(
+      expect.arrayContaining(["github", "gitlab"]),
+    );
+
+    const oauth2Configs = getEnabledOAuth2ProviderConfigsFromSettings(settings);
+    const gitlabConfig = oauth2Configs.find((c) => c.providerId === "gitlab");
+    expect(gitlabConfig).toMatchObject({
+      authorizationUrl: "https://git.internal.example/oauth/authorize",
+      tokenUrl: "https://git.internal.example/oauth/token",
+      userInfoUrl: "https://git.internal.example/api/v4/user",
+      clientId: "gl-live-id",
+      clientSecret: "gl-live-secret",
+    });
+
+    // Manual cache invalidation forces a fresh instance even when settings match.
+    invalidateAuthInstanceCache();
+    const fourth = await getDynamicAuth();
+    expect(fourth).not.toBe(third);
+  }, 60_000);
+});

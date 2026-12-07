@@ -5,6 +5,7 @@ import type {
 } from "better-auth/plugins/generic-oauth";
 import { resolveAuthMode } from "./auth-config";
 import { toUsernameCandidate } from "./auth-username.server";
+import type { RuntimeSettings } from "./system-settings";
 
 const OAUTH_USERINFO_TIMEOUT_MS = 8_000;
 
@@ -72,6 +73,7 @@ type OAuth2ProviderDefinition = ProviderBase & {
   getUserInfo?: (
     tokens: OAuth2Tokens,
     env?: NodeJS.ProcessEnv,
+    baseUrlOverride?: string,
   ) => Promise<GenericOAuthUserInfo | null>;
   mapProfileToUser?: (profile: Record<string, unknown>) => {
     name?: string;
@@ -152,8 +154,14 @@ export function mapLinuxdoProfile(profile: Record<string, unknown>) {
   };
 }
 
-async function getGitLabUserInfo(tokens: OAuth2Tokens, env = process.env) {
-  const baseUrl = getEnvValue("GITLAB_BASE_URL", env)?.replace(/\/+$/, "");
+async function getGitLabUserInfo(
+  tokens: OAuth2Tokens,
+  env = process.env,
+  baseUrlOverride?: string,
+) {
+  const baseUrl = (baseUrlOverride ?? getEnvValue("GITLAB_BASE_URL", env))
+    ?.trim()
+    .replace(/\/+$/, "");
   if (!baseUrl) {
     return null;
   }
@@ -398,6 +406,109 @@ export function getEnabledOAuth2ProviderConfigs(
         userInfoUrl,
         clientId: credentials.clientId,
         clientSecret: credentials.clientSecret,
+        scopes: provider.scopes,
+        redirectURI: provider.redirectURI,
+        pkce: provider.pkce,
+        getUserInfo,
+        mapProfileToUser: provider.mapProfileToUser,
+      } satisfies GenericOAuthConfig,
+    ];
+  });
+}
+
+function resolveRuntimeOAuth2BaseUrl(
+  provider: OAuth2ProviderDefinition,
+  settings: RuntimeSettings,
+): string | null {
+  if (provider.id === "gitlab") {
+    const trimmed = settings.oauth.gitlab.baseUrl.trim();
+    return trimmed ? trimmed.replace(/\/+$/, "") : null;
+  }
+
+  return null;
+}
+
+function hasRuntimeSocialCredentials(
+  provider: SocialProviderDefinition,
+  settings: RuntimeSettings,
+): boolean {
+  const creds = settings.oauth[provider.id];
+  return Boolean(creds.clientId.trim() && creds.clientSecret.trim());
+}
+
+function hasRuntimeOAuth2Config(
+  provider: OAuth2ProviderDefinition,
+  settings: RuntimeSettings,
+): boolean {
+  const creds = settings.oauth[provider.id];
+  if (!creds.clientId.trim() || !creds.clientSecret.trim()) {
+    return false;
+  }
+
+  if (provider.baseUrl) {
+    return Boolean(resolveRuntimeOAuth2BaseUrl(provider, settings));
+  }
+
+  return Boolean(
+    provider.authorizationUrl?.trim() &&
+      provider.tokenUrl?.trim() &&
+      provider.userInfoUrl?.trim(),
+  );
+}
+
+export function getEnabledLoginProvidersFromSettings(
+  settings: RuntimeSettings,
+): LoginProvider[] {
+  if (settings.authMode !== "production") {
+    return [];
+  }
+
+  return providerDefinitions.reduce<LoginProvider[]>((acc, provider) => {
+    const isEnabled =
+      provider.kind === "social"
+        ? hasRuntimeSocialCredentials(provider, settings)
+        : hasRuntimeOAuth2Config(provider, settings);
+    if (isEnabled) {
+      acc.push({ id: provider.id, kind: provider.kind, label: provider.label });
+    }
+    return acc;
+  }, []);
+}
+
+export function getEnabledOAuth2ProviderConfigsFromSettings(
+  settings: RuntimeSettings,
+): GenericOAuthConfig[] {
+  return oauth2ProviderDefinitions.flatMap((provider) => {
+    if (!hasRuntimeOAuth2Config(provider, settings)) {
+      return [];
+    }
+
+    const creds = settings.oauth[provider.id];
+    const clientId = creds.clientId.trim();
+    const clientSecret = creds.clientSecret.trim();
+    if (!clientId || !clientSecret) {
+      return [];
+    }
+
+    const baseUrl = resolveRuntimeOAuth2BaseUrl(provider, settings);
+    const authorizationUrl =
+      provider.authorizationUrl ?? `${baseUrl}/oauth/authorize`;
+    const tokenUrl = provider.tokenUrl ?? `${baseUrl}/oauth/token`;
+    const userInfoUrl = provider.userInfoUrl ?? `${baseUrl}/api/v4/user`;
+    const getUserInfoFn = provider.getUserInfo;
+    const getUserInfo = getUserInfoFn
+      ? (tokens: OAuth2Tokens) =>
+          getUserInfoFn(tokens, process.env, baseUrl ?? undefined)
+      : undefined;
+
+    return [
+      {
+        providerId: provider.id,
+        authorizationUrl,
+        tokenUrl,
+        userInfoUrl,
+        clientId,
+        clientSecret,
         scopes: provider.scopes,
         redirectURI: provider.redirectURI,
         pkce: provider.pkce,

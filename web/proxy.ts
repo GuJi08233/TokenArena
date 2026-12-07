@@ -14,6 +14,7 @@ const PROTECTED_PREFIXES = [
   "/following",
   "/followers",
   "/achievements",
+  "/admin",
 ];
 const AUTH_PAGES = ["/login", "/register"];
 const handleI18nRouting = createMiddleware(routing);

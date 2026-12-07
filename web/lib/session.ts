@@ -2,9 +2,10 @@ import "server-only";
 
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
-import { auth } from "./auth";
+import { getDynamicAuth } from "./auth";
 
 export async function getOptionalSession() {
+  const auth = await getDynamicAuth();
   return auth.api.getSession({ headers: await headers() });
 }
 

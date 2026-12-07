@@ -53,6 +53,9 @@ describe("proxy protected routes", () => {
     "/en/achievements",
     "/zh/achievements",
     "/en/achievements/detail",
+    "/en/admin",
+    "/zh/admin",
+    "/en/admin/settings",
   ])("redirects an unauthenticated request to %s", (path) => {
     const response = proxy(buildRequest(`http://localhost:3000${path}`));
 

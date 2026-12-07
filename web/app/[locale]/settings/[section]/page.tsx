@@ -5,9 +5,10 @@ import { getTranslations } from "next-intl/server";
 
 import { AppShell } from "@/components/app/app-shell";
 import { SettingsBody } from "@/components/usage/settings-body";
-import { auth } from "@/lib/auth";
-import { getEnabledLoginProviders } from "@/lib/auth-providers";
+import { getDynamicAuth } from "@/lib/auth";
+import { getEnabledLoginProvidersFromSettings } from "@/lib/auth-providers";
 import { getSessionOrRedirect } from "@/lib/session";
+import { getRuntimeSettings } from "@/lib/system-settings";
 import { listUsageApiKeys } from "@/lib/usage/api-keys";
 import { getUsagePreference } from "@/lib/usage/preferences";
 import { parseSettingsSectionParam } from "@/lib/usage/settings-routes";
@@ -53,14 +54,16 @@ export default async function SettingsSectionPage({
     notFound();
   }
 
-  const [session, requestHeaders] = await Promise.all([
+  const [session, requestHeaders, dynamicAuth, settings] = await Promise.all([
     getSessionOrRedirect(locale),
     headers(),
+    getDynamicAuth(),
+    getRuntimeSettings(),
   ]);
   const [preference, keys, accounts] = await Promise.all([
     getUsagePreference(session.user.id),
     listUsageApiKeys(session.user.id),
-    auth.api.listUserAccounts({ headers: requestHeaders }),
+    dynamicAuth.api.listUserAccounts({ headers: requestHeaders }),
   ]);
 
   const settingsProps = {
@@ -87,7 +90,7 @@ export default async function SettingsSectionPage({
       updatedAt: account.updatedAt.toISOString(),
       scopes: account.scopes,
     })),
-    availableProviders: getEnabledLoginProviders(),
+    availableProviders: getEnabledLoginProvidersFromSettings(settings),
   } as const;
 
   return (

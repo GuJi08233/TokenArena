@@ -7,8 +7,8 @@ import { RegisterForm } from "@/components/auth/register-form";
 import { LanguageSwitcher } from "@/components/shared/language-switcher";
 import { ThemeSwitcher } from "@/components/shared/theme-switcher";
 import { getAuthenticatedAppPath } from "@/lib/account-setup";
-import { isProduction } from "@/lib/auth-config";
 import { getOptionalSession } from "@/lib/session";
+import { getRuntimeSettings } from "@/lib/system-settings";
 
 export async function generateMetadata({
   params,
@@ -29,14 +29,15 @@ export default async function RegisterPage({
 }: {
   params: Promise<{ locale: string }>;
 }) {
-  const [{ locale }, session, t] = await Promise.all([
+  const [{ locale }, session, t, settings] = await Promise.all([
     params,
     getOptionalSession(),
     getTranslations("auth.register"),
+    getRuntimeSettings(),
   ]);
 
   // Registration is not available in production mode
-  if (isProduction) {
+  if (settings.authMode === "production") {
     redirect(`/${locale}/login`);
   }
 

@@ -4,6 +4,7 @@ import {
   getAppOrigin,
   resolveAppLocale,
 } from "@/lib/site-url";
+import { getRuntimeSettings } from "@/lib/system-settings";
 
 const ACCESS_TOKEN_TTL_BUFFER_MS = 5 * 60 * 1000;
 const DEFAULT_SHARE_TIMEOUT_MS = 30000;
@@ -46,11 +47,13 @@ export type WechatShareTicketPayload = {
 };
 
 type AccessTokenCache = {
+  credentialKey: string;
   value: string;
   expiresAt: number;
 };
 
 type WechatAccessTokenResult = {
+  credentialKey: string;
   accessToken: string;
   expiresAt: number;
 };
@@ -60,9 +63,10 @@ type FetchLike = typeof fetch;
 let accessTokenCache: AccessTokenCache | null = null;
 let accessTokenPromise: Promise<WechatAccessTokenResult> | null = null;
 
-function getWechatEnv() {
-  const appid = process.env.WECHAT_OPEN_APP_ID?.trim();
-  const secret = process.env.WECHAT_OPEN_APP_SECRET?.trim();
+async function getWechatEnv() {
+  const settings = await getRuntimeSettings();
+  const appid = settings.integrations.wechatOpenAppId.trim();
+  const secret = settings.integrations.wechatOpenAppSecret.trim();
 
   if (!appid || !secret) {
     throw new Error("WECHAT_SHARE_NOT_CONFIGURED");
@@ -71,12 +75,15 @@ function getWechatEnv() {
   return { appid, secret };
 }
 
-function readCachedAccessToken(now: number) {
+function readCachedAccessToken(now: number, credentialKey: string) {
   if (!accessTokenCache) {
     return null;
   }
 
-  if (accessTokenCache.expiresAt <= now + ACCESS_TOKEN_TTL_BUFFER_MS) {
+  if (
+    accessTokenCache.credentialKey !== credentialKey ||
+    accessTokenCache.expiresAt <= now + ACCESS_TOKEN_TTL_BUFFER_MS
+  ) {
     accessTokenCache = null;
     return null;
   }
@@ -130,17 +137,25 @@ export function buildWechatProfileSharePayload(input: {
 }
 
 export async function getWechatAccessToken(fetchImpl: FetchLike = fetch) {
+  const { appid, secret } = await getWechatEnv();
+  const credentialKey = `${appid}:${secret}`;
   const now = Date.now();
-  const cached = readCachedAccessToken(now);
+  const cached = readCachedAccessToken(now, credentialKey);
 
   if (cached) {
     return cached;
   }
 
   if (!accessTokenPromise) {
-    accessTokenPromise = requestWechatAccessToken(fetchImpl)
+    accessTokenPromise = requestWechatAccessToken(
+      fetchImpl,
+      appid,
+      secret,
+      credentialKey,
+    )
       .then((result) => {
         accessTokenCache = {
+          credentialKey: result.credentialKey,
           value: result.accessToken,
           expiresAt: result.expiresAt,
         };
@@ -155,8 +170,12 @@ export async function getWechatAccessToken(fetchImpl: FetchLike = fetch) {
   return result.accessToken;
 }
 
-async function requestWechatAccessToken(fetchImpl: FetchLike) {
-  const { appid, secret } = getWechatEnv();
+async function requestWechatAccessToken(
+  fetchImpl: FetchLike,
+  appid: string,
+  secret: string,
+  credentialKey: string,
+) {
   const response = await fetchImpl(
     "https://api.weixin.qq.com/cgi-bin/stable_token",
     {
@@ -191,6 +210,7 @@ async function requestWechatAccessToken(fetchImpl: FetchLike) {
   }
 
   return {
+    credentialKey,
     accessToken: parsed.access_token,
     expiresAt: Date.now() + parsed.expires_in * 1000,
   } satisfies WechatAccessTokenResult;
@@ -252,7 +272,7 @@ export async function createWechatProfileShareTicketPayload(
   },
   fetchImpl: FetchLike = fetch,
 ) {
-  const { appid } = getWechatEnv();
+  const { appid } = await getWechatEnv();
   const ticket = await createWechatPcOpenSdkTicket(fetchImpl);
 
   return buildWechatProfileSharePayload({

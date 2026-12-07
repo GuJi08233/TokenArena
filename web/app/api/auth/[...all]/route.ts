@@ -1,11 +1,27 @@
 import { toNextJsHandler } from "better-auth/next-js";
 import { NextResponse } from "next/server";
-import { auth } from "@/lib/auth";
+import { getDynamicAuth } from "@/lib/auth";
 import { JSON_BODY_MAX_BYTES } from "@/lib/json-body";
 
 const LEGACY_OAUTH2_CALLBACK_PREFIX = "/api/auth/oauth2/callback/";
 const AUTH_POST_BODY_MAX_BYTES = JSON_BODY_MAX_BYTES;
-const handler = toNextJsHandler(auth);
+
+type DynamicAuthInstance = Awaited<ReturnType<typeof getDynamicAuth>>;
+type NextJsAuthHandler = ReturnType<typeof toNextJsHandler>;
+
+const handlerCache = new WeakMap<DynamicAuthInstance, NextJsAuthHandler>();
+
+async function getHandler(): Promise<NextJsAuthHandler> {
+  const authInstance = await getDynamicAuth();
+  const cached = handlerCache.get(authInstance);
+  if (cached) {
+    return cached;
+  }
+
+  const created = toNextJsHandler(authInstance);
+  handlerCache.set(authInstance, created);
+  return created;
+}
 
 function rewriteLegacyOAuth2CallbackRequest(request: Request): Request {
   const url = new URL(request.url);
@@ -66,7 +82,8 @@ async function isBodyWithinLimit(
   return true;
 }
 
-export function GET(request: Request) {
+export async function GET(request: Request) {
+  const handler = await getHandler();
   return handler.GET(rewriteLegacyOAuth2CallbackRequest(request));
 }
 
@@ -78,5 +95,6 @@ export async function POST(request: Request) {
     );
   }
 
+  const handler = await getHandler();
   return handler.POST(rewriteLegacyOAuth2CallbackRequest(request));
 }

@@ -10,7 +10,6 @@ import { SocialShell } from "@/components/social/social-shell";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Link } from "@/i18n/navigation";
-import { authConfig } from "@/lib/auth-config";
 import {
   leaderboardMetricSchema,
   leaderboardPeriodSchema,
@@ -24,6 +23,7 @@ import {
   type LeaderboardPeriod,
 } from "@/lib/leaderboard/types";
 import { getOptionalSession } from "@/lib/session";
+import { getRuntimeSettings } from "@/lib/system-settings";
 import { formatTokenCount, formatUsdAmount } from "@/lib/usage/format";
 import { cn } from "@/lib/utils";
 
@@ -150,11 +150,13 @@ export default async function LeaderboardPage({
   params,
   searchParams,
 }: LeaderboardPageProps) {
-  const [{ locale }, viewer, resolvedSearchParams] = await Promise.all([
-    params,
-    getOptionalSession(),
-    searchParams ?? Promise.resolve(undefined),
-  ]);
+  const [{ locale }, viewer, resolvedSearchParams, settings] =
+    await Promise.all([
+      params,
+      getOptionalSession(),
+      searchParams ?? Promise.resolve(undefined),
+      getRuntimeSettings(),
+    ]);
   const period = resolvePeriod(firstValue(resolvedSearchParams?.period));
   const metric = resolveMetric(firstValue(resolvedSearchParams?.metric));
   // The board does not read finished-period results, so issuing their badges
@@ -327,7 +329,7 @@ export default async function LeaderboardPage({
                 <Button asChild variant="outline" size="sm">
                   <Link href="/login">{tNav("signIn")}</Link>
                 </Button>
-                {!authConfig.isProduction ? (
+                {settings.authMode !== "production" ? (
                   <Button asChild size="sm">
                     <Link href="/register">{tNav("register")}</Link>
                   </Button>

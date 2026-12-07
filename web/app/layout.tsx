@@ -9,6 +9,7 @@ import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { defaultLocale } from "@/lib/i18n";
 import { getAppOrigin } from "@/lib/site-url";
+import { getRuntimeSettings } from "@/lib/system-settings";
 import { getThemeMode, themeCookieName } from "@/lib/theme";
 import { geistMono } from "./fonts";
 import "./globals.css";
@@ -67,12 +68,13 @@ export default async function RootLayout({
 }: Readonly<{
   children: React.ReactNode;
 }>) {
-  const gaSecret = process.env.GA_SECRET?.trim();
-  const clarityId = process.env.CLARITY_ID?.trim();
-  const [cookieStore, locale] = await Promise.all([
+  const [cookieStore, locale, settings] = await Promise.all([
     cookies(),
     getLocale().catch(() => defaultLocale),
+    getRuntimeSettings(),
   ]);
+  const gaSecret = settings.integrations.gaSecret;
+  const clarityId = settings.integrations.clarityId;
   const initialThemeMode = getThemeMode(
     cookieStore.get(themeCookieName)?.value,
   );

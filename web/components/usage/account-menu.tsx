@@ -1,6 +1,13 @@
 "use client";
 
-import { Cog, Home, LayoutDashboard, LogOut, Users } from "lucide-react";
+import {
+  Cog,
+  Home,
+  LayoutDashboard,
+  LogOut,
+  Shield,
+  Users,
+} from "lucide-react";
 import Image from "next/image";
 import { useTranslations } from "next-intl";
 import { useEffect, useRef, useState } from "react";
@@ -13,6 +20,7 @@ type AccountMenuProps = {
   name?: string | null;
   image?: string | null;
   username?: string | null;
+  isAdmin?: boolean;
 };
 
 function getInitial(value: string) {
@@ -96,6 +104,7 @@ export function AccountMenu({
   name,
   image,
   username,
+  isAdmin,
 }: AccountMenuProps) {
   const t = useTranslations("common");
   const tUsage = useTranslations("usage.accountMenu");
@@ -119,6 +128,15 @@ export function AccountMenu({
     },
     { href: "/people", label: tSocial("people"), icon: Users },
     { href: "/settings/account", label: t("settings"), icon: Cog },
+    ...(isAdmin
+      ? [
+          {
+            href: "/admin",
+            label: tSocial.has("admin") ? tSocial("admin") : "Admin",
+            icon: Shield,
+          },
+        ]
+      : []),
   ];
 
   useEffect(() => {

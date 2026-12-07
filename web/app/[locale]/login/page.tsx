@@ -9,9 +9,9 @@ import { LanguageSwitcher } from "@/components/shared/language-switcher";
 import { ThemeSwitcher } from "@/components/shared/theme-switcher";
 import { Link } from "@/i18n/navigation";
 import { getAuthenticatedAppPath } from "@/lib/account-setup";
-import { authMode, isSelfHosted } from "@/lib/auth-config";
-import { getEnabledLoginProviders } from "@/lib/auth-providers";
+import { getEnabledLoginProvidersFromSettings } from "@/lib/auth-providers";
 import { getOptionalSession } from "@/lib/session";
+import { getRuntimeSettings } from "@/lib/system-settings";
 
 type LoginPageProps = {
   params: Promise<{
@@ -27,9 +27,15 @@ export async function generateMetadata({
 }: {
   params: Promise<{ locale: string }>;
 }): Promise<Metadata> {
-  const { locale } = await params;
+  const [{ locale }, settings] = await Promise.all([
+    params,
+    getRuntimeSettings(),
+  ]);
   const t = await getTranslations({ locale, namespace: "auth.login" });
-  const description = isSelfHosted ? t("description") : t("oauthDescription");
+  const description =
+    settings.authMode === "self-hosted"
+      ? t("description")
+      : t("oauthDescription");
 
   return {
     title: `${t("title")} | Token Arena`,
@@ -41,12 +47,13 @@ export default async function LoginPage({
   params,
   searchParams,
 }: LoginPageProps) {
-  const [{ locale }, session, t] = await Promise.all([
+  const [{ locale }, session, t, settings] = await Promise.all([
     params,
     getOptionalSession(),
     getTranslations("auth.login"),
+    getRuntimeSettings(),
   ]);
-  const providers = getEnabledLoginProviders();
+  const providers = getEnabledLoginProvidersFromSettings(settings);
 
   if (session) {
     redirect(getAuthenticatedAppPath(locale, session.user));
@@ -54,7 +61,10 @@ export default async function LoginPage({
 
   const resolvedSearchParams = searchParams ? await searchParams : undefined;
   const showInvalidSessionMessage = resolvedSearchParams?.invalid === "1";
-  const description = isSelfHosted ? t("description") : t("oauthDescription");
+  const description =
+    settings.authMode === "self-hosted"
+      ? t("description")
+      : t("oauthDescription");
 
   return (
     <div className="dark min-h-screen-ios">
@@ -103,7 +113,7 @@ export default async function LoginPage({
         }
       >
         <LoginForm
-          mode={authMode}
+          mode={settings.authMode}
           showInvalidSessionMessage={showInvalidSessionMessage}
           providers={providers}
         />
