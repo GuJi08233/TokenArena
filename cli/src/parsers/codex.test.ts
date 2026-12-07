@@ -1060,10 +1060,63 @@ describe("Codex usage and replay regressions", () => {
         flush: () => {},
       });
       expect(result.partial).toBe(true);
+      expect(result.failureReason).toBe(
+        "malformed or incomplete JSONL line(s) (corrupt.jsonl)",
+      );
       expect(bucketTotal(result)).toBe(150);
       expect(cachedKeys).not.toContain(corruptPath);
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  it("skips zero-filled NUL rollout files with a warning without marking partial", async () => {
+    const directory = makeTempDir("tokenarena-codex-null-");
+    writeFixture(directory, "healthy", [
+      metadata("t-healthy"),
+      tokenEvent(1, counters(100)),
+    ]);
+    writeFileSync(join(directory, "crash-zeroed.jsonl"), "\0".repeat(4096));
+
+    const warning = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    try {
+      const result = await new CodexParser(directory).parse();
+      expect(bucketTotal(result)).toBe(100);
+      expect(result.partial).toBeUndefined();
+      expect(result.incomplete).toBeUndefined();
+      expect(result.failureReason).toBeUndefined();
+      expect(warning).toHaveBeenCalledOnce();
+      expect(warning.mock.calls[0]?.[0]).toContain("crash-zeroed.jsonl");
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
+  it("still marks mixed valid JSON and NUL corruption partial and summarizes multiple malformed files", async () => {
+    const directory = makeTempDir("tokenarena-codex-multi-malformed-");
+    writeFileSync(
+      join(directory, "a-mixed.jsonl"),
+      [
+        JSON.stringify(metadata("t-mixed")),
+        JSON.stringify(tokenEvent(1, counters(40))),
+        "\0".repeat(64),
+      ].join("\n"),
+    );
+
+    const single = await new CodexParser(directory).parse();
+    expect(bucketTotal(single)).toBe(40);
+    expect(single.partial).toBe(true);
+    expect(single.failureReason).toBe(
+      "malformed or incomplete JSONL line(s) (a-mixed.jsonl)",
+    );
+
+    writeFileSync(join(directory, "b-broken.jsonl"), "{broken");
+    writeFileSync(join(directory, "c-broken.jsonl"), "{broken");
+
+    const multi = await new CodexParser(directory).parse();
+    expect(multi.partial).toBe(true);
+    expect(multi.failureReason).toBe(
+      "malformed or incomplete JSONL line(s) (a-mixed.jsonl, b-broken.jsonl, +1 more)",
+    );
   });
 });

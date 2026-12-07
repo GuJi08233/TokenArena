@@ -225,6 +225,20 @@ interface ReadRolloutResult {
   incomplete: boolean;
 }
 
+function isAllNullBytes(content: string): boolean {
+  for (let i = 0; i < content.length; i++) {
+    if (content.charCodeAt(i) !== 0) return false;
+  }
+  return content.length > 0;
+}
+
+function formatFileSummary(paths: string[]): string {
+  if (paths.length === 0) return "";
+  const preview = paths.slice(0, 2).map((path) => basename(path));
+  const extra = paths.length > 2 ? `, +${paths.length - 2} more` : "";
+  return ` (${preview.join(", ")}${extra})`;
+}
+
 function readRollout(path: string): ReadRolloutResult {
   const rawContent = readFileSafe(path);
   if (rawContent === null) {
@@ -235,6 +249,12 @@ function readRollout(path: string): ReadRolloutResult {
     ? rawContent.slice(1)
     : rawContent;
   if (!content) {
+    return { rollout: null, partial: false, incomplete: false };
+  }
+  if (isAllNullBytes(content)) {
+    logger.warn(
+      `Codex rollout contains only NUL bytes; skipping ${basename(path)}`,
+    );
     return { rollout: null, partial: false, incomplete: false };
   }
   const tokens: TokenEvent[] = [];
@@ -662,6 +682,8 @@ export class CodexParser implements IParser {
     const activeCacheKeys = fileCache ? new Set<string>(files) : null;
     let partial = false;
     let incomplete = false;
+    const partialFiles: string[] = [];
+    const incompleteFiles: string[] = [];
 
     for (const path of files) {
       let file: Rollout | null = null;
@@ -672,8 +694,14 @@ export class CodexParser implements IParser {
           file = deserializeRollout(cached);
         } else {
           const read = readRollout(path);
-          if (read.partial) partial = true;
-          if (read.incomplete) incomplete = true;
+          if (read.partial) {
+            partial = true;
+            partialFiles.push(path);
+          }
+          if (read.incomplete) {
+            incomplete = true;
+            incompleteFiles.push(path);
+          }
           file = read.rollout;
           if (file && !read.partial && !read.incomplete) {
             fileCache.set(path, fingerprint, serializeRollout(file));
@@ -681,8 +709,14 @@ export class CodexParser implements IParser {
         }
       } else {
         const read = readRollout(path);
-        if (read.partial) partial = true;
-        if (read.incomplete) incomplete = true;
+        if (read.partial) {
+          partial = true;
+          partialFiles.push(path);
+        }
+        if (read.incomplete) {
+          incomplete = true;
+          incompleteFiles.push(path);
+        }
         file = read.rollout;
       }
       if (!file) continue;
@@ -885,9 +919,9 @@ export class CodexParser implements IParser {
 
     if (deferred.length === 0) {
       const failureReason = incomplete
-        ? "unreadable rollout file(s)"
+        ? `unreadable rollout file(s)${formatFileSummary(incompleteFiles)}`
         : partial
-          ? "malformed or incomplete JSONL line(s)"
+          ? `malformed or incomplete JSONL line(s)${formatFileSummary(partialFiles)}`
           : undefined;
       return {
         buckets: aggregateToBuckets(entries),
