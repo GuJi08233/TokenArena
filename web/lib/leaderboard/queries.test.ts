@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
     usageBucket: { groupBy: vi.fn() },
     user: { findMany: vi.fn() },
     follow: { findMany: vi.fn() },
+    leaderboardExclusion: { findMany: vi.fn() },
   },
 }));
 
@@ -60,6 +61,7 @@ describe("cost leaderboard viewer rank", () => {
     mocks.prisma.usageBucket.groupBy.mockResolvedValue([]);
     mocks.prisma.leaderboardUserDay.groupBy.mockResolvedValue([]);
     mocks.prisma.follow.findMany.mockResolvedValue([]);
+    mocks.prisma.leaderboardExclusion.findMany.mockResolvedValue([]);
     mocks.prisma.user.findMany.mockImplementation(async (query) =>
       query.where.id.in.map((id: string) => ({
         id,
@@ -871,6 +873,58 @@ describe("cost leaderboard viewer rank", () => {
       userId: "mixed",
       totalTokens: 1_000_000,
       estimatedCostUsd: 3,
+    });
+  });
+
+  it("hides whole-account excluded users on global board and closes rank gaps", async () => {
+    mocks.prisma.leaderboardSnapshot.findUnique.mockResolvedValue({
+      id: "snapshot-1",
+      generatedAt: now,
+      windowStart: null,
+      windowEnd: null,
+    });
+    mocks.prisma.leaderboardSnapshotEntry.findMany.mockResolvedValue([
+      snapshotEntry("excluded-user", 1),
+      snapshotEntry("clean-user", 2),
+    ]);
+    mocks.prisma.leaderboardExclusion.findMany.mockResolvedValue([
+      {
+        userId: "excluded-user",
+        source: null,
+        windowStart: null,
+        windowEnd: null,
+        active: true,
+      },
+    ]);
+    mocks.prisma.user.findMany.mockResolvedValue([
+      {
+        id: "excluded-user",
+        name: "Excluded",
+        username: "excluded",
+        image: null,
+        usagePreference: { bio: null, publicProfileEnabled: true },
+        _count: { followers: 0, following: 0 },
+      },
+      {
+        id: "clean-user",
+        name: "Clean",
+        username: "clean",
+        image: null,
+        usagePreference: { bio: null, publicProfileEnabled: true },
+        _count: { followers: 0, following: 0 },
+      },
+    ]);
+
+    const page = await getLeaderboardPageData({
+      period: "all_time",
+      metric: "total_tokens",
+      now,
+    });
+
+    expect(page.global.entries).toHaveLength(1);
+    expect(page.global.entries[0]).toMatchObject({
+      userId: "clean-user",
+      rank: 1,
     });
   });
 });

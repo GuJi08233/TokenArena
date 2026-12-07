@@ -2,6 +2,7 @@ import { after, NextResponse } from "next/server";
 
 import { synchronizeAchievementsInBackground } from "@/lib/achievements/queries";
 import { readJsonBody } from "@/lib/json-body";
+import { evaluateIngestAnomalyInBackground } from "@/lib/moderation/anomaly-triage";
 import {
   createRateLimitResponse,
   ingestDeleteRateLimiter,
@@ -91,6 +92,10 @@ export async function POST(request: Request) {
   // response, so its failure cannot make the CLI re-send the batch.
   if (parsed.data.syncAchievements && affectedDates.length > 0) {
     after(() => synchronizeAchievementsInBackground(apiKey.userId, "ingest"));
+  }
+
+  if (parsed.data.buckets.length > 0) {
+    after(() => evaluateIngestAnomalyInBackground(apiKey.userId, parsed.data));
   }
 
   return NextResponse.json(responseBody);

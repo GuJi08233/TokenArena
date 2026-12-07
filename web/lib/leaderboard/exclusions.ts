@@ -1,0 +1,335 @@
+import { prisma } from "@/lib/prisma";
+import type { Prisma } from "../../generated/prisma/client";
+import {
+  ageAllLeaderboardSnapshots,
+  collectAffectedLeaderboardDates,
+  recomputeLeaderboardUserDays,
+} from "./aggregates";
+import { startOfShanghaiDay } from "./date";
+
+export type LeaderboardExclusionRecord = {
+  id?: string;
+  userId: string;
+  source: string | null;
+  windowStart: Date | null;
+  windowEnd: Date | null;
+  active?: boolean;
+};
+
+type LeaderboardExclusionReadClient = {
+  leaderboardExclusion?: {
+    findMany?: typeof prisma.leaderboardExclusion.findMany;
+  };
+};
+
+const MAX_ENUMERATED_EXCLUSION_DAYS = 366;
+
+export async function getActiveLeaderboardExclusions(
+  db: LeaderboardExclusionReadClient = prisma,
+  userIds?: string[],
+): Promise<LeaderboardExclusionRecord[]> {
+  if (!db?.leaderboardExclusion?.findMany) {
+    return [];
+  }
+
+  if (userIds && userIds.length === 0) {
+    return [];
+  }
+
+  return db.leaderboardExclusion.findMany({
+    where: {
+      active: true,
+      ...(userIds ? { userId: { in: userIds } } : {}),
+    },
+  });
+}
+
+function matchesExclusionBounds(
+  exclusion: LeaderboardExclusionRecord,
+  input: { userId: string; source: string; timestamp: Date },
+): boolean {
+  if (exclusion.userId !== input.userId) {
+    return false;
+  }
+
+  if (exclusion.source !== null && exclusion.source !== input.source) {
+    return false;
+  }
+
+  const ts = input.timestamp.getTime();
+  if (exclusion.windowStart !== null && ts < exclusion.windowStart.getTime()) {
+    return false;
+  }
+
+  if (exclusion.windowEnd !== null && ts > exclusion.windowEnd.getTime()) {
+    return false;
+  }
+
+  return true;
+}
+
+export function isBucketExcludedFromLeaderboard(
+  bucket: { userId: string; source: string; bucketStart: Date },
+  exclusions: readonly LeaderboardExclusionRecord[],
+): boolean {
+  if (exclusions.length === 0) {
+    return false;
+  }
+
+  return exclusions.some((exclusion) =>
+    matchesExclusionBounds(exclusion, {
+      userId: bucket.userId,
+      source: bucket.source,
+      timestamp: bucket.bucketStart,
+    }),
+  );
+}
+
+export function isSessionExcludedFromLeaderboard(
+  session: { userId: string; source: string; firstMessageAt: Date },
+  exclusions: readonly LeaderboardExclusionRecord[],
+): boolean {
+  if (exclusions.length === 0) {
+    return false;
+  }
+
+  return exclusions.some((exclusion) =>
+    matchesExclusionBounds(exclusion, {
+      userId: session.userId,
+      source: session.source,
+      timestamp: session.firstMessageAt,
+    }),
+  );
+}
+
+export function isWholeAccountExcludedFromLeaderboard(
+  userId: string,
+  exclusions: readonly LeaderboardExclusionRecord[],
+): boolean {
+  if (exclusions.length === 0) {
+    return false;
+  }
+
+  return exclusions.some(
+    (exclusion) =>
+      exclusion.userId === userId &&
+      exclusion.source === null &&
+      exclusion.windowStart === null &&
+      exclusion.windowEnd === null,
+  );
+}
+
+/**
+ * Build a Prisma `NOT` predicate for `usageBucket.groupBy` / `findMany`
+ * that excludes all buckets covered by active `LeaderboardExclusion` rules.
+ * Returns `undefined` when there are no active exclusions (zero overhead).
+ */
+export function buildLeaderboardExclusionBucketNotWhere(
+  exclusions: readonly LeaderboardExclusionRecord[],
+): Prisma.UsageBucketWhereInput | undefined {
+  if (exclusions.length === 0) {
+    return undefined;
+  }
+
+  const predicates: Prisma.UsageBucketWhereInput[] = exclusions.map(
+    (exclusion) => ({
+      userId: exclusion.userId,
+      ...(exclusion.source !== null ? { source: exclusion.source } : {}),
+      ...(exclusion.windowStart !== null || exclusion.windowEnd !== null
+        ? {
+            bucketStart: {
+              ...(exclusion.windowStart !== null
+                ? { gte: exclusion.windowStart }
+                : {}),
+              ...(exclusion.windowEnd !== null
+                ? { lte: exclusion.windowEnd }
+                : {}),
+            },
+          }
+        : {}),
+    }),
+  );
+
+  return predicates.length === 1 ? predicates[0] : { OR: predicates };
+}
+
+function enumerateShanghaiDaysBetween(start: Date, end: Date): Date[] | null {
+  const firstDay = startOfShanghaiDay(start);
+  const lastDay = startOfShanghaiDay(end);
+  if (firstDay.getTime() > lastDay.getTime()) {
+    return [];
+  }
+
+  const dates: Date[] = [];
+  const cursor = new Date(firstDay.getTime());
+  while (cursor.getTime() <= lastDay.getTime()) {
+    if (dates.length >= MAX_ENUMERATED_EXCLUSION_DAYS) {
+      return null;
+    }
+    dates.push(new Date(cursor.getTime()));
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+  }
+  return dates;
+}
+
+async function resolveDatesForExclusionRecompute(input: {
+  userId: string;
+  windowStart: Date | null;
+  windowEnd: Date | null;
+  includeRawUsageTables: boolean;
+}): Promise<Date[]> {
+  if (input.windowStart && input.windowEnd) {
+    const enumerated = enumerateShanghaiDaysBetween(
+      input.windowStart,
+      input.windowEnd,
+    );
+    if (enumerated !== null) {
+      return enumerated;
+    }
+  }
+
+  if (input.includeRawUsageTables) {
+    const bucketRange =
+      input.windowStart || input.windowEnd
+        ? {
+            bucketStart: {
+              ...(input.windowStart ? { gte: input.windowStart } : {}),
+              ...(input.windowEnd ? { lte: input.windowEnd } : {}),
+            },
+          }
+        : {};
+    const sessionRange =
+      input.windowStart || input.windowEnd
+        ? {
+            firstMessageAt: {
+              ...(input.windowStart ? { gte: input.windowStart } : {}),
+              ...(input.windowEnd ? { lte: input.windowEnd } : {}),
+            },
+          }
+        : {};
+
+    const [buckets, sessions] = await Promise.all([
+      prisma.usageBucket.findMany({
+        where: { userId: input.userId, ...bucketRange },
+        select: { bucketStart: true },
+      }),
+      prisma.usageSession.findMany({
+        where: { userId: input.userId, ...sessionRange },
+        select: { firstMessageAt: true },
+      }),
+    ]);
+
+    return collectAffectedLeaderboardDates({
+      bucketStarts: buckets.map((b) => b.bucketStart),
+      sessionStarts: sessions.map((s) => s.firstMessageAt),
+    });
+  }
+
+  const statDateRange =
+    input.windowStart || input.windowEnd
+      ? {
+          statDate: {
+            ...(input.windowStart
+              ? { gte: startOfShanghaiDay(input.windowStart) }
+              : {}),
+            ...(input.windowEnd
+              ? { lte: startOfShanghaiDay(input.windowEnd) }
+              : {}),
+          },
+        }
+      : {};
+
+  const existingDays = await prisma.leaderboardUserDay.findMany({
+    where: {
+      userId: input.userId,
+      ...statDateRange,
+    },
+    select: { statDate: true },
+  });
+
+  return existingDays.map((row) => row.statDate);
+}
+
+export async function applyLeaderboardExclusionAndRecompute(input: {
+  userId: string;
+  source?: string | null;
+  windowStart?: Date | null;
+  windowEnd?: Date | null;
+  reason: string;
+  reviewId?: string | null;
+  createdById?: string | null;
+}) {
+  const exclusion = await prisma.leaderboardExclusion.create({
+    data: {
+      userId: input.userId,
+      source: input.source ?? null,
+      windowStart: input.windowStart ?? null,
+      windowEnd: input.windowEnd ?? null,
+      reason: input.reason,
+      reviewId: input.reviewId ?? null,
+      createdById: input.createdById ?? null,
+      active: true,
+    },
+  });
+
+  const isWholeAccount =
+    exclusion.source === null &&
+    exclusion.windowStart === null &&
+    exclusion.windowEnd === null;
+
+  if (isWholeAccount) {
+    await prisma.leaderboardUserDay.deleteMany({
+      where: { userId: exclusion.userId },
+    });
+  } else {
+    const dates = await resolveDatesForExclusionRecompute({
+      userId: exclusion.userId,
+      windowStart: exclusion.windowStart,
+      windowEnd: exclusion.windowEnd,
+      includeRawUsageTables: false,
+    });
+    if (dates.length > 0) {
+      await recomputeLeaderboardUserDays(prisma, {
+        userId: exclusion.userId,
+        dates,
+      });
+    }
+  }
+
+  await ageAllLeaderboardSnapshots(prisma);
+  return exclusion;
+}
+
+export async function revokeLeaderboardExclusionAndRecompute(
+  exclusionId: string,
+) {
+  const existing = await prisma.leaderboardExclusion.findUnique({
+    where: { id: exclusionId },
+  });
+
+  if (!existing) {
+    return null;
+  }
+
+  const updated = await prisma.leaderboardExclusion.update({
+    where: { id: exclusionId },
+    data: { active: false },
+  });
+
+  const dates = await resolveDatesForExclusionRecompute({
+    userId: updated.userId,
+    windowStart: updated.windowStart,
+    windowEnd: updated.windowEnd,
+    includeRawUsageTables: true,
+  });
+
+  if (dates.length > 0) {
+    await recomputeLeaderboardUserDays(prisma, {
+      userId: updated.userId,
+      dates,
+    });
+  }
+
+  await ageAllLeaderboardSnapshots(prisma);
+  return updated;
+}

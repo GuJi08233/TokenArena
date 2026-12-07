@@ -576,4 +576,92 @@ describe("recomputeLeaderboardUserDays", () => {
       }),
     );
   });
+
+  it("filters out buckets and sessions covered by active leaderboard exclusions", async () => {
+    const excludedStart = new Date("2026-03-28T02:00:00.000Z");
+    const keptStart = new Date("2026-03-28T06:00:00.000Z");
+
+    const db = {
+      ...createMockDb({
+        usageBucket: {
+          findMany: vi.fn().mockResolvedValue([
+            {
+              source: "codex",
+              bucketStart: excludedStart,
+              inputTokens: BigInt(9_000_000),
+              outputTokens: BigInt(1_000_000),
+              reasoningTokens: BigInt(0),
+              cachedTokens: BigInt(0),
+              cacheCreationTokens: BigInt(0),
+              totalTokens: BigInt(10_000_000),
+            },
+            {
+              source: "claude",
+              bucketStart: keptStart,
+              inputTokens: BigInt(500),
+              outputTokens: BigInt(200),
+              reasoningTokens: BigInt(0),
+              cachedTokens: BigInt(0),
+              cacheCreationTokens: BigInt(0),
+              totalTokens: BigInt(700),
+            },
+          ]),
+        },
+        usageSession: {
+          findMany: vi.fn().mockResolvedValue([
+            {
+              source: "codex",
+              sessionHash: "excluded-sess",
+              firstMessageAt: excludedStart,
+              lastMessageAt: excludedStart,
+              activeSeconds: 3600,
+              totalTokens: BigInt(10_000_000),
+              messageCount: 100,
+              userMessageCount: 50,
+            },
+            {
+              source: "claude",
+              sessionHash: "kept-sess",
+              firstMessageAt: keptStart,
+              lastMessageAt: new Date("2026-03-28T06:05:00.000Z"),
+              activeSeconds: 120,
+              totalTokens: BigInt(700),
+              messageCount: 6,
+              userMessageCount: 3,
+            },
+          ]),
+        },
+      }),
+      leaderboardExclusion: {
+        findMany: vi.fn().mockResolvedValue([
+          {
+            userId: "user-1",
+            source: "codex",
+            windowStart: new Date("2026-03-28T01:00:00.000Z"),
+            windowEnd: new Date("2026-03-28T03:00:00.000Z"),
+            active: true,
+          },
+        ]),
+      },
+    };
+
+    await recomputeLeaderboardUserDays(db, {
+      userId: "user-1",
+      dates: [excludedStart],
+    });
+
+    const stmt = rawUpsert(db);
+    expect(stmt.values).toEqual(
+      expect.arrayContaining([
+        BigInt(500),
+        BigInt(200),
+        BigInt(700),
+        120,
+        1,
+        6,
+        3,
+      ]),
+    );
+    expect(stmt.values).not.toContain(BigInt(10_000_000));
+  });
 });

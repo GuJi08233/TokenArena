@@ -16,6 +16,11 @@ import {
 import { getLeaderboardEligibleSourceFilter } from "@/lib/usage/sources";
 import { Prisma } from "../../generated/prisma/client";
 import { resolveLeaderboardWindow, sameLeaderboardWindow } from "./date";
+import {
+  buildLeaderboardExclusionBucketNotWhere,
+  getActiveLeaderboardExclusions,
+  isWholeAccountExcludedFromLeaderboard,
+} from "./exclusions";
 import { LEADERBOARD_SNAPSHOT_TTL_MS } from "./snapshot";
 import type {
   LeaderboardDataset,
@@ -337,27 +342,32 @@ async function getEstimatedCostMapForUsers(
     return new Map<string, number>();
   }
 
-  const [catalog, rows] = await Promise.all([
+  const [catalog, activeExclusions] = await Promise.all([
     getPricingCatalog(),
-    prisma.usageBucket.groupBy({
-      by: ["userId", "model"],
-      where: {
-        userId: {
-          in: userIds,
-        },
-        source: getLeaderboardEligibleSourceFilter(),
-        ...buildBucketWindowWhere(window),
-      },
-      _sum: {
-        inputTokens: true,
-        outputTokens: true,
-        reasoningTokens: true,
-        cachedTokens: true,
-        cacheCreationTokens: true,
-        totalTokens: true,
-      },
-    }),
+    getActiveLeaderboardExclusions(prisma, userIds),
   ]);
+  const exclusionNotWhere =
+    buildLeaderboardExclusionBucketNotWhere(activeExclusions);
+
+  const rows = await prisma.usageBucket.groupBy({
+    by: ["userId", "model"],
+    where: {
+      userId: {
+        in: userIds,
+      },
+      source: getLeaderboardEligibleSourceFilter(),
+      ...buildBucketWindowWhere(window),
+      ...(exclusionNotWhere ? { NOT: exclusionNotWhere } : {}),
+    },
+    _sum: {
+      inputTokens: true,
+      outputTokens: true,
+      reasoningTokens: true,
+      cachedTokens: true,
+      cacheCreationTokens: true,
+      totalTokens: true,
+    },
+  });
 
   return new Map(
     Array.from(
@@ -444,20 +454,24 @@ async function hydrateEntries(
   const needsEstimatedCost = summaries.every(
     (summary) => summary.estimatedCostUsd === 0,
   );
-  const [users, relationMap, estimatedCostMap] = await Promise.all([
-    prisma.user.findMany({
-      where: {
-        id: {
-          in: ids,
+  const [users, relationMap, estimatedCostMap, activeExclusions] =
+    await Promise.all([
+      prisma.user.findMany({
+        where: {
+          id: {
+            in: ids,
+          },
         },
-      },
-      select: leaderboardUserSelect,
-    }),
-    getRelationMap(viewerUserId, ids),
-    needsEstimatedCost
-      ? getEstimatedCostMapForUsers(ids, window)
-      : Promise.resolve(new Map<string, number>()),
-  ]);
+        select: leaderboardUserSelect,
+      }),
+      getRelationMap(viewerUserId, ids),
+      needsEstimatedCost
+        ? getEstimatedCostMapForUsers(ids, window)
+        : Promise.resolve(new Map<string, number>()),
+      scope === "global"
+        ? getActiveLeaderboardExclusions(prisma, ids)
+        : Promise.resolve([]),
+    ]);
 
   const userMap = new Map(users.map((user) => [user.id, user]));
   const entries: LeaderboardEntry[] = [];
@@ -466,13 +480,15 @@ async function hydrateEntries(
   for (const summary of summaries) {
     const user = userMap.get(summary.userId);
 
-    // 快照读出之后用户可能刚关闭公开资料，输出时复核权限。
+    // 快照读出之后用户可能刚关闭公开资料，或账号刚被移出公开榜，输出时复核权限。
     // 私密用户仍可在自己的关注榜看到自己。
     // 隐藏的行之后的名次顺延补上，榜单不留空号，第一名也始终存在。
     if (
       !user ||
       (!user.usagePreference?.publicProfileEnabled &&
-        !(scope === "following" && user.id === viewerUserId))
+        !(scope === "following" && user.id === viewerUserId)) ||
+      (scope === "global" &&
+        isWholeAccountExcludedFromLeaderboard(user.id, activeExclusions))
     ) {
       hiddenAbove++;
       continue;
@@ -569,31 +585,36 @@ async function computeGlobalSummaries(input: {
   const window = resolveLeaderboardWindow(input.period, input.now);
 
   if (input.metric === "estimated_cost") {
-    const [catalog, groupedRows] = await Promise.all([
+    const [catalog, activeExclusions] = await Promise.all([
       getPricingCatalog(),
-      prisma.usageBucket.groupBy({
-        by: ["userId", "model"],
-        where: {
-          ...buildBucketWindowWhere(window),
-          source: getLeaderboardEligibleSourceFilter(),
-          user: {
-            usagePreference: {
-              is: {
-                publicProfileEnabled: true,
-              },
+      getActiveLeaderboardExclusions(prisma),
+    ]);
+    const exclusionNotWhere =
+      buildLeaderboardExclusionBucketNotWhere(activeExclusions);
+
+    const groupedRows = await prisma.usageBucket.groupBy({
+      by: ["userId", "model"],
+      where: {
+        ...buildBucketWindowWhere(window),
+        source: getLeaderboardEligibleSourceFilter(),
+        user: {
+          usagePreference: {
+            is: {
+              publicProfileEnabled: true,
             },
           },
         },
-        _sum: {
-          inputTokens: true,
-          outputTokens: true,
-          reasoningTokens: true,
-          cachedTokens: true,
-          cacheCreationTokens: true,
-          totalTokens: true,
-        },
-      }),
-    ]);
+        ...(exclusionNotWhere ? { NOT: exclusionNotWhere } : {}),
+      },
+      _sum: {
+        inputTokens: true,
+        outputTokens: true,
+        reasoningTokens: true,
+        cachedTokens: true,
+        cacheCreationTokens: true,
+        totalTokens: true,
+      },
+    });
 
     const aggregates = buildUserUsageAggregates(groupedRows, catalog, {
       onlyPricedModels: true,
@@ -993,41 +1014,46 @@ async function getFollowingCostRankedSummaries(input: {
     };
   }
 
-  const [catalog, groupedRows] = await Promise.all([
+  const [catalog, activeExclusions] = await Promise.all([
     getPricingCatalog(),
-    prisma.usageBucket.groupBy({
-      by: ["userId", "model"],
-      where: {
-        ...buildBucketWindowWhere(window),
-        source: getLeaderboardEligibleSourceFilter(),
-        userId: {
-          in: ids,
+    getActiveLeaderboardExclusions(prisma, ids),
+  ]);
+  const exclusionNotWhere =
+    buildLeaderboardExclusionBucketNotWhere(activeExclusions);
+
+  const groupedRows = await prisma.usageBucket.groupBy({
+    by: ["userId", "model"],
+    where: {
+      ...buildBucketWindowWhere(window),
+      source: getLeaderboardEligibleSourceFilter(),
+      userId: {
+        in: ids,
+      },
+      OR: [
+        {
+          userId: input.viewerUserId,
         },
-        OR: [
-          {
-            userId: input.viewerUserId,
-          },
-          {
-            user: {
-              usagePreference: {
-                is: {
-                  publicProfileEnabled: true,
-                },
+        {
+          user: {
+            usagePreference: {
+              is: {
+                publicProfileEnabled: true,
               },
             },
           },
-        ],
-      },
-      _sum: {
-        inputTokens: true,
-        outputTokens: true,
-        reasoningTokens: true,
-        cachedTokens: true,
-        cacheCreationTokens: true,
-        totalTokens: true,
-      },
-    }),
-  ]);
+        },
+      ],
+      ...(exclusionNotWhere ? { NOT: exclusionNotWhere } : {}),
+    },
+    _sum: {
+      inputTokens: true,
+      outputTokens: true,
+      reasoningTokens: true,
+      cachedTokens: true,
+      cacheCreationTokens: true,
+      totalTokens: true,
+    },
+  });
 
   const aggregates = buildUserUsageAggregates(groupedRows, catalog, {
     onlyPricedModels: true,

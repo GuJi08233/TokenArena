@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => ({
   ingestUsagePayload: vi.fn(),
   deleteUsageDeviceSnapshot: vi.fn(),
   synchronizeAchievementsInBackground: vi.fn(),
+  evaluateIngestAnomalyInBackground: vi.fn(),
 }));
 
 vi.mock("next/server", async (importOriginal) => ({
@@ -16,6 +17,10 @@ vi.mock("next/server", async (importOriginal) => ({
 vi.mock("@/lib/achievements/queries", () => ({
   synchronizeAchievementsInBackground:
     mocks.synchronizeAchievementsInBackground,
+}));
+
+vi.mock("@/lib/moderation/anomaly-triage", () => ({
+  evaluateIngestAnomalyInBackground: mocks.evaluateIngestAnomalyInBackground,
 }));
 
 vi.mock("@/lib/usage/api-keys", async (importOriginal) => {
@@ -96,6 +101,7 @@ describe("usage ingest route", () => {
       affectedDates: [AFFECTED_DATE],
     });
     mocks.synchronizeAchievementsInBackground.mockResolvedValue(undefined);
+    mocks.evaluateIngestAnomalyInBackground.mockResolvedValue(undefined);
   });
 
   it("rejects a declared body larger than the ingest limit", async () => {
@@ -166,6 +172,38 @@ describe("usage ingest route", () => {
 
     expect(response.status).toBe(200);
     expect(mocks.after).not.toHaveBeenCalled();
+  });
+
+  it("schedules background anomaly triage when buckets are present", async () => {
+    const bucket = {
+      source: "codex",
+      model: "gpt-5",
+      projectKey: "proj-1",
+      projectLabel: "proj-1",
+      bucketStart: "2026-04-01T10:00:00.000Z",
+      inputTokens: 1000,
+      outputTokens: 500,
+      reasoningTokens: 0,
+      cachedTokens: 0,
+      cacheCreationTokens: 0,
+      totalTokens: 1500,
+    };
+
+    const response = await POST(
+      ingestRequest({ syncAchievements: false, buckets: [bucket] }),
+    );
+
+    expect(response.status).toBe(200);
+    expect(mocks.after).toHaveBeenCalledOnce();
+    expect(mocks.evaluateIngestAnomalyInBackground).not.toHaveBeenCalled();
+
+    await runScheduledWork();
+    expect(mocks.evaluateIngestAnomalyInBackground).toHaveBeenCalledWith(
+      "user-1",
+      expect.objectContaining({
+        buckets: [expect.objectContaining({ source: "codex", model: "gpt-5" })],
+      }),
+    );
   });
 
   it("skips achievement sync when no leaderboard-eligible dates were affected", async () => {

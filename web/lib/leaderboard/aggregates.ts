@@ -11,6 +11,11 @@ import { getLeaderboardEligibleSourceFilter } from "@/lib/usage/sources";
 import { Prisma } from "../../generated/prisma/client";
 import { getShanghaiDateKey, startOfShanghaiDay } from "./date";
 import {
+  getActiveLeaderboardExclusions,
+  isBucketExcludedFromLeaderboard,
+  isSessionExcludedFromLeaderboard,
+} from "./exclusions";
+import {
   resolveAffectedSnapshotPeriods,
   resolveStaleSnapshotGeneratedAt,
 } from "./snapshot";
@@ -20,6 +25,9 @@ type LeaderboardAggregateWriteClient = {
   usageBucket: Pick<typeof prisma.usageBucket, "findMany">;
   usageSession: Pick<typeof prisma.usageSession, "findMany">;
   leaderboardUserDay: Pick<typeof prisma.leaderboardUserDay, "deleteMany">;
+  leaderboardExclusion?: {
+    findMany?: typeof prisma.leaderboardExclusion.findMany;
+  };
 };
 
 type LeaderboardAccumulator = {
@@ -239,7 +247,7 @@ export async function recomputeLeaderboardUserDays(
 
   const eligibleSources = getLeaderboardEligibleSourceFilter();
 
-  const [buckets, sessions] = await Promise.all([
+  const [rawBuckets, rawSessions, activeExclusions] = await Promise.all([
     db.usageBucket.findMany({
       where: {
         userId: input.userId,
@@ -251,6 +259,7 @@ export async function recomputeLeaderboardUserDays(
             }),
       },
       select: {
+        source: true,
         bucketStart: true,
         inputTokens: true,
         outputTokens: true,
@@ -281,7 +290,38 @@ export async function recomputeLeaderboardUserDays(
         userMessageCount: true,
       },
     }),
+    getActiveLeaderboardExclusions(db, [input.userId]),
   ]);
+
+  const buckets =
+    activeExclusions.length > 0
+      ? rawBuckets.filter(
+          (bucket) =>
+            !isBucketExcludedFromLeaderboard(
+              {
+                userId: input.userId,
+                source: bucket.source ?? "",
+                bucketStart: bucket.bucketStart,
+              },
+              activeExclusions,
+            ),
+        )
+      : rawBuckets;
+
+  const sessions =
+    activeExclusions.length > 0
+      ? rawSessions.filter(
+          (session) =>
+            !isSessionExcludedFromLeaderboard(
+              {
+                userId: input.userId,
+                source: session.source ?? "",
+                firstMessageAt: session.firstMessageAt,
+              },
+              activeExclusions,
+            ),
+        )
+      : rawSessions;
 
   const dedupedSessions = dedupeCrossDeviceSessions(sessions);
   const rows = new Map<string, LeaderboardAccumulator>();
