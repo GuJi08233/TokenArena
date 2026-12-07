@@ -39,7 +39,7 @@ import {
   ingestRequestSchema,
 } from "./contracts";
 import { deleteUsageDeviceSnapshot, ingestUsagePayload } from "./ingest";
-import { getOfficialToolSourceFilter } from "./sources";
+import { getLeaderboardEligibleSourceFilter } from "./sources";
 
 function buildPayload(syncAchievements?: boolean) {
   return ingestRequestSchema.parse({
@@ -129,11 +129,13 @@ describe("ingestUsagePayload", () => {
     expect(mocks.lockAdvisoryKeys.mock.invocationCallOrder[0]).toBeLessThan(
       tx.usageBucket.findMany.mock.invocationCallOrder[0] ?? 0,
     );
+    const eligibleFilter = getLeaderboardEligibleSourceFilter();
+    expect(eligibleFilter.in).not.toContain("muse");
     expect(tx.usageBucket.findMany).toHaveBeenCalledWith({
       where: {
         userId: "user-1",
         deviceId: "dev-1",
-        source: getOfficialToolSourceFilter(),
+        source: eligibleFilter,
       },
       select: { bucketStart: true },
     });
@@ -141,17 +143,50 @@ describe("ingestUsagePayload", () => {
       where: {
         userId: "user-1",
         deviceId: "dev-1",
-        source: getOfficialToolSourceFilter(),
+        source: eligibleFilter,
       },
       select: { firstMessageAt: true },
     });
-    // Deletion itself removes all sources (both official and custom) for the device.
+    // Deletion itself removes all sources (both eligible, muse, and custom) for the device.
     expect(tx.usageBucket.deleteMany).toHaveBeenCalledWith({
       where: { userId: "user-1", deviceId: "dev-1" },
     });
     expect(tx.usageSession.deleteMany).toHaveBeenCalledWith({
       where: { userId: "user-1", deviceId: "dev-1" },
     });
+  });
+
+  it("deletes muse-only device snapshots without recomputing leaderboards or aging snapshots", async () => {
+    const tx = {
+      usageBucket: {
+        findMany: vi.fn().mockResolvedValue([]),
+        deleteMany: vi.fn().mockResolvedValue({ count: 3 }),
+      },
+      usageSession: {
+        findMany: vi.fn().mockResolvedValue([]),
+        deleteMany: vi.fn().mockResolvedValue({ count: 0 }),
+      },
+    };
+    mocks.prisma.$transaction.mockImplementation(async (callback) =>
+      callback(tx),
+    );
+
+    const result = await deleteUsageDeviceSnapshot({
+      userId: "user-1",
+      deviceId: "muse-device",
+    });
+
+    expect(result).toEqual({ deletedBuckets: 3, deletedSessions: 0 });
+    expect(tx.usageBucket.findMany).toHaveBeenCalledWith({
+      where: {
+        userId: "user-1",
+        deviceId: "muse-device",
+        source: getLeaderboardEligibleSourceFilter(),
+      },
+      select: { bucketStart: true },
+    });
+    expect(mocks.recomputeLeaderboardUserDays).not.toHaveBeenCalled();
+    expect(mocks.invalidateLeaderboardSnapshots).not.toHaveBeenCalled();
   });
 
   it("persists cache writes in buckets and derives session totals from model usage", async () => {
@@ -703,6 +738,11 @@ describe("ingestUsagePayload", () => {
       deviceId: "device-1234",
       sessions: [{ source: "codex", sessionHash: "codex-session-1" }],
     });
+    expect(mocks.collectAffectedLeaderboardDates).toHaveBeenCalledWith({
+      bucketStarts: [],
+      sessionStarts: ["2026-12-03T02:05:00.000Z"],
+      existingSessionStarts: [],
+    });
     expect(tx.$executeRaw).toHaveBeenCalledTimes(2);
     const values = boundValues(tx.$executeRaw);
     expect(values).toContain("muse-spark");
@@ -714,5 +754,79 @@ describe("ingestUsagePayload", () => {
       sessionCount: 1,
       deviceId: "device-1234",
     });
+  });
+
+  it("persists muse-only buckets for personal usage without updating leaderboards", async () => {
+    const tx = buildTransactionClient();
+    mocks.prisma.$transaction.mockImplementation(async (callback) =>
+      callback(tx),
+    );
+    const payload = ingestRequestSchema.parse({
+      ...buildPayload(false),
+      buckets: [
+        {
+          source: "muse",
+          model: "muse-spark",
+          projectKey: "muse",
+          projectLabel: "Muse",
+          bucketStart: "2026-12-03T02:00:00.000Z",
+          inputTokens: 10_000,
+          outputTokens: 2_000,
+          reasoningTokens: 0,
+          cachedTokens: 0,
+          cacheCreationTokens: 0,
+          totalTokens: 12_000,
+        },
+      ],
+      sessions: [
+        {
+          source: "muse",
+          projectKey: "muse",
+          projectLabel: "Muse",
+          sessionHash: "muse-session-only",
+          firstMessageAt: "2026-12-03T02:01:00.000Z",
+          lastMessageAt: "2026-12-03T02:02:00.000Z",
+          durationSeconds: 60,
+          activeSeconds: 0,
+          messageCount: 3,
+          userMessageCount: 0,
+          primaryModel: "muse-spark",
+          totalTokens: 12_000,
+        },
+      ],
+    });
+
+    const result = await ingestUsagePayload({
+      userId: "user-1",
+      apiKeyId: "key-1",
+      payload,
+    });
+
+    // Bucket is persisted for personal /usage; muse session is dropped.
+    expect(tx.$executeRaw).toHaveBeenCalledTimes(1);
+    const values = boundValues(tx.$executeRaw);
+    expect(values).toContain("muse");
+    expect(values).toContain("muse-spark");
+    expect(values).not.toContain("muse-session-only");
+    expect(result).toEqual({
+      ok: true,
+      bucketCount: 1,
+      sessionCount: 0,
+      deviceId: "device-1234",
+    });
+
+    // Muse-only uploads never touch LeaderboardUserDay or age LeaderboardSnapshots.
+    expect(mocks.findExistingSessionStartDates).toHaveBeenCalledWith(tx, {
+      userId: "user-1",
+      deviceId: "device-1234",
+      sessions: [],
+    });
+    expect(mocks.collectAffectedLeaderboardDates).toHaveBeenCalledWith({
+      bucketStarts: [],
+      sessionStarts: [],
+      existingSessionStarts: [],
+    });
+    expect(mocks.recomputeLeaderboardUserDays).not.toHaveBeenCalled();
+    expect(mocks.invalidateLeaderboardSnapshots).not.toHaveBeenCalled();
   });
 });

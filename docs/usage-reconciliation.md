@@ -220,6 +220,10 @@ Web 只读统计将 `snow` 与 `snow-app` 汇总为 **Snow**，工具筛选同�
   `(sessionId, messageId)` 去重；Web 入库侧同时忽略历史旧版 CLI 上传的 `muse` 会话，
   不计入会话数、消息数、总跨度与最近会话表。
 - **项目维度**：Muse 对话没有 cwd 项目概念，project 固定为 `Muse`。
+- **榜单与公开统计口径**：Muse 用量仅用于个人 `/usage` 面板分析，不计入排行榜
+  （含 `total_tokens`、`estimated_cost` 与 `LeaderboardUserDay`）、成就统计、
+  首页全站统计及公开资料/徽章汇总；仅包含 `muse` 的上传或设备删除不会触发
+  排行榜日汇总重算与快照失效。
 
 ## 新增本地来源（cc-switch / magpie 参考）
 

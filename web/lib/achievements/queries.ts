@@ -22,8 +22,8 @@ import { formatDateInput } from "@/lib/usage/format";
 import { getUsagePreference } from "@/lib/usage/preferences";
 import type { UsageShareCardPersona } from "@/lib/usage/share-card";
 import {
-  getOfficialToolSourceFilter,
-  isOfficialToolSource,
+  getLeaderboardEligibleSourceFilter,
+  isLeaderboardEligibleSource,
   normalizeUsageSource,
 } from "@/lib/usage/sources";
 import {
@@ -182,6 +182,7 @@ export function buildAllTimeMetrics(input: {
     firstMessageAt: Date;
     activeSeconds: number;
     deviceId: string;
+    source?: string;
   }>;
   following: Array<{ followingId: string; createdAt: Date }>;
   followers: Array<{ followerId: string; createdAt: Date }>;
@@ -213,11 +214,16 @@ export function buildAllTimeMetrics(input: {
   let totalTokens = 0;
   let totalActiveSeconds = 0;
   let totalEstimatedCostUsd = 0;
-  const officialBuckets = input.buckets.filter((bucket) =>
-    isOfficialToolSource(bucket.source),
+  const eligibleBuckets = input.buckets.filter((bucket) =>
+    isLeaderboardEligibleSource(bucket.source),
+  );
+  const eligibleSessions = input.sessions.filter(
+    (session) =>
+      session.source === undefined ||
+      isLeaderboardEligibleSource(session.source),
   );
 
-  for (const bucket of officialBuckets) {
+  for (const bucket of eligibleBuckets) {
     const at = bucket.bucketStart.toISOString();
     const normalized = {
       totalTokens: tokenCountToNumber(bucket.totalTokens),
@@ -254,7 +260,7 @@ export function buildAllTimeMetrics(input: {
     totalEstimatedCostUsd += estimatedCostUsd;
   }
 
-  for (const session of input.sessions) {
+  for (const session of eligibleSessions) {
     const at = session.firstMessageAt.toISOString();
     addTimelineValue(sessionValuesByTimestamp, at, 1);
     addTimelineValue(activeSecondsByTimestamp, at, session.activeSeconds);
@@ -329,7 +335,7 @@ export function buildAllTimeMetrics(input: {
   let lastRecentBucketAt: string | null = null;
   let lastRecentSessionAt: string | null = null;
 
-  for (const bucket of officialBuckets) {
+  for (const bucket of eligibleBuckets) {
     const timestamp = bucket.bucketStart.getTime();
     if (
       timestamp < recentRange.from.getTime() ||
@@ -356,7 +362,7 @@ export function buildAllTimeMetrics(input: {
     lastRecentBucketAt = bucket.bucketStart.toISOString();
   }
 
-  for (const session of input.sessions) {
+  for (const session of eligibleSessions) {
     const timestamp = session.firstMessageAt.getTime();
     if (
       timestamp < recentRange.from.getTime() ||
@@ -404,7 +410,7 @@ export function buildAllTimeMetrics(input: {
     todayKey: formatDateInput(now, input.timezone),
     yesterdayKey: formatDateInput(yesterday, input.timezone),
     totalTokens,
-    totalSessions: input.sessions.length,
+    totalSessions: eligibleSessions.length,
     totalActiveSeconds,
     tokenTimeline,
     costTimeline,
@@ -480,7 +486,7 @@ async function loadAchievementMetrics(userId: string) {
       prisma.usageBucket.findMany({
         where: {
           userId,
-          source: getOfficialToolSourceFilter(),
+          source: getLeaderboardEligibleSourceFilter(),
         },
         select: {
           bucketStart: true,
@@ -500,7 +506,7 @@ async function loadAchievementMetrics(userId: string) {
       prisma.usageSession.findMany({
         where: {
           userId,
-          source: getOfficialToolSourceFilter(),
+          source: getLeaderboardEligibleSourceFilter(),
         },
         select: {
           firstMessageAt: true,

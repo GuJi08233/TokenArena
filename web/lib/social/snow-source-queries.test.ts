@@ -30,7 +30,7 @@ vi.mock("@/lib/achievements/profile-wall", () => ({
   getProfileAchievementWall: mocks.getProfileAchievementWall,
 }));
 
-import { getOfficialToolSourceFilter } from "@/lib/usage/sources";
+import { getLeaderboardEligibleSourceFilter } from "@/lib/usage/sources";
 import { getPublicProfilePageData } from "./queries";
 
 function sourceRow(source: string, totalTokens: bigint | null) {
@@ -131,9 +131,11 @@ describe("public profile Snow tool aggregation", () => {
       "gemini",
       "other-tool",
     ]);
+    const eligibleFilter = getLeaderboardEligibleSourceFilter();
+    expect(eligibleFilter.in).not.toContain("muse");
     expect(mocks.groupBy).toHaveBeenCalledWith({
       by: ["source"],
-      where: { userId: "user-1", source: getOfficialToolSourceFilter() },
+      where: { userId: "user-1", source: eligibleFilter },
       _sum: { totalTokens: true },
     });
   });
@@ -160,7 +162,7 @@ describe("public profile Snow tool aggregation", () => {
       by: ["source"],
       where: {
         userId: "user-1",
-        source: getOfficialToolSourceFilter(),
+        source: getLeaderboardEligibleSourceFilter(),
         bucketStart: {
           gte: new Date("2026-09-01T00:00:00.000Z"),
           lte: new Date("2026-09-02T23:59:59.999Z"),

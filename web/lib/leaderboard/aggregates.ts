@@ -4,7 +4,7 @@ import {
   tokenCountToBigInt,
   tokenCountToNumber,
 } from "@/lib/token-counts";
-import { getOfficialToolSourceFilter } from "@/lib/usage/sources";
+import { getLeaderboardEligibleSourceFilter } from "@/lib/usage/sources";
 import { getShanghaiDateKey, startOfShanghaiDay } from "./date";
 import {
   resolveAffectedSnapshotPeriods,
@@ -205,13 +205,13 @@ export async function recomputeLeaderboardUserDays(
     }
   }
 
-  const officialSources = getOfficialToolSourceFilter();
+  const eligibleSources = getLeaderboardEligibleSourceFilter();
 
   const [buckets, sessions] = await Promise.all([
     db.usageBucket.findMany({
       where: {
         userId: input.userId,
-        source: officialSources,
+        source: eligibleSources,
         ...(dateRanges.length === 1
           ? { bucketStart: dateRanges[0] }
           : {
@@ -231,7 +231,7 @@ export async function recomputeLeaderboardUserDays(
     db.usageSession.findMany({
       where: {
         userId: input.userId,
-        source: officialSources,
+        source: eligibleSources,
         ...(dateRanges.length === 1
           ? { firstMessageAt: dateRanges[0] }
           : {

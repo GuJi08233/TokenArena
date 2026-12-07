@@ -12,7 +12,7 @@ import {
   tokenCountToBigInt,
   tokenCountToNumber,
 } from "@/lib/token-counts";
-import { getOfficialToolSourceFilter } from "@/lib/usage/sources";
+import { getLeaderboardEligibleSourceFilter } from "@/lib/usage/sources";
 import { Prisma } from "../../generated/prisma/client";
 import { resolveLeaderboardWindow, sameLeaderboardWindow } from "./date";
 import { LEADERBOARD_SNAPSHOT_TTL_MS } from "./snapshot";
@@ -337,7 +337,7 @@ async function getEstimatedCostMapForUsers(
         userId: {
           in: userIds,
         },
-        source: getOfficialToolSourceFilter(),
+        source: getLeaderboardEligibleSourceFilter(),
         ...buildBucketWindowWhere(window),
       },
       _sum: {
@@ -544,7 +544,7 @@ async function computeGlobalSummaries(input: {
         by: ["userId", "model"],
         where: {
           ...buildBucketWindowWhere(window),
-          source: getOfficialToolSourceFilter(),
+          source: getLeaderboardEligibleSourceFilter(),
           user: {
             usagePreference: {
               is: {
@@ -895,7 +895,7 @@ async function getFollowingCostRankedSummaries(input: {
       by: ["userId", "model"],
       where: {
         ...buildBucketWindowWhere(window),
-        source: getOfficialToolSourceFilter(),
+        source: getLeaderboardEligibleSourceFilter(),
         userId: {
           in: ids,
         },

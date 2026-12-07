@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { getOfficialToolSourceFilter } from "@/lib/usage/sources";
+import { getLeaderboardEligibleSourceFilter } from "@/lib/usage/sources";
 
 const mocks = vi.hoisted(() => ({
   findUnique: vi.fn(),
@@ -489,14 +489,27 @@ describe("badge streak lookup", () => {
     expect(result).toMatchObject({ data: { currentStreakDays: 3 } });
     // Every session the account ever synced used to be read on each request.
     expect(bucketWindows()).toEqual([new Date(now.getTime() - 45 * DAY_MS)]);
+    const eligibleFilter = getLeaderboardEligibleSourceFilter();
+    expect(eligibleFilter.in).not.toContain("muse");
     expect(mocks.findManySessions).toHaveBeenCalledWith({
       where: {
         userId: "user_streak",
-        source: getOfficialToolSourceFilter(),
+        source: eligibleFilter,
         firstMessageAt: { gte: new Date(now.getTime() - 45 * DAY_MS) },
       },
       select: { firstMessageAt: true },
     });
+    expect(mocks.groupByBuckets).toHaveBeenCalledWith(
+      expect.objectContaining({
+        by: ["model"],
+        where: { userId: "user_streak", source: eligibleFilter },
+      }),
+    );
+    expect(mocks.aggregateSessions).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { userId: "user_streak", source: eligibleFilter },
+      }),
+    );
   });
 
   it("widens the window until the whole streak fits", async () => {

@@ -85,6 +85,8 @@ describe("getActivityHeatmap365", () => {
     expect(statement.sql).toContain('JOIN "UsageBucket"');
     expect(statement.sql).toContain('s."source" IN');
     expect(statement.sql).toContain('b."source" IN');
+    expect(statement.values).toContain("codex");
+    expect(statement.values).not.toContain("muse");
     expect(statement.sql).toContain("UNION ALL");
     expect(statement.sql).toContain('s."firstMessageAt" <=');
     expect(statement.sql).toContain('b."bucketStart" <=');

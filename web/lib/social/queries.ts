@@ -29,10 +29,10 @@ import {
 } from "@/lib/usage/date-range";
 import { formatDateInput } from "@/lib/usage/format";
 import {
-  getOfficialToolSourceFilter,
+  getLeaderboardEligibleSourceFilter,
   getUsageSourceLabel,
+  LEADERBOARD_ELIGIBLE_TOOL_SOURCES,
   normalizeUsageSource,
-  OFFICIAL_TOOL_SOURCES,
 } from "@/lib/usage/sources";
 import type { DashboardRange } from "@/lib/usage/types";
 import { Prisma } from "../../generated/prisma/client";
@@ -455,7 +455,7 @@ export async function getActivityHeatmap365(input: {
         1::bigint AS "sessions", 0::bigint AS "totalTokens"
       FROM day_ranges d
       JOIN "UsageSession" s ON s."userId" = ${input.userId}::text
-        AND s."source" IN (${Prisma.join(OFFICIAL_TOOL_SOURCES)})
+        AND s."source" IN (${Prisma.join(LEADERBOARD_ELIGIBLE_TOOL_SOURCES)})
         AND s."firstMessageAt" >= d."startAt"
         AND s."firstMessageAt" < d."endAt"
       WHERE s."firstMessageAt" >= ${range365.from.toISOString()}::timestamp(3)
@@ -467,7 +467,7 @@ export async function getActivityHeatmap365(input: {
         d."date", 0::bigint, 0::bigint, b."totalTokens"
       FROM day_ranges d
       JOIN "UsageBucket" b ON b."userId" = ${input.userId}::text
-        AND b."source" IN (${Prisma.join(OFFICIAL_TOOL_SOURCES)})
+        AND b."source" IN (${Prisma.join(LEADERBOARD_ELIGIBLE_TOOL_SOURCES)})
         AND b."bucketStart" >= d."startAt"
         AND b."bucketStart" < d."endAt"
       WHERE b."bucketStart" >= ${range365.from.toISOString()}::timestamp(3)
@@ -500,10 +500,10 @@ async function loadPublicProfileUsageSnapshot(input: {
   timezone: string;
   range: DashboardRange | null;
 }) {
-  const officialSources = getOfficialToolSourceFilter();
+  const eligibleSources = getLeaderboardEligibleSourceFilter();
   const bucketWhere = {
     userId: input.userId,
-    source: officialSources,
+    source: eligibleSources,
     ...(input.range
       ? {
           bucketStart: {
@@ -515,7 +515,7 @@ async function loadPublicProfileUsageSnapshot(input: {
   };
   const sessionWhere = {
     userId: input.userId,
-    source: officialSources,
+    source: eligibleSources,
     ...(input.range
       ? {
           firstMessageAt: {

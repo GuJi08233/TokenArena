@@ -44,7 +44,7 @@ vi.mock("@/lib/usage/preferences", () => ({
 vi.mock("@/lib/prisma", () => ({ prisma: mocks.prisma }));
 
 import { PG_INTEGER_MAX } from "@/lib/token-counts";
-import { getOfficialToolSourceFilter } from "@/lib/usage/sources";
+import { getLeaderboardEligibleSourceFilter } from "@/lib/usage/sources";
 import {
   buildAllTimeMetrics,
   getAchievementNotificationData,
@@ -359,14 +359,16 @@ describe("achievement synchronization", () => {
     ]);
   });
 
-  it("loads only official tool sources when synchronizing achievements", async () => {
+  it("loads only leaderboard-eligible tool sources when synchronizing achievements", async () => {
     await synchronizeAchievementsForUser("user-1", "ingest");
 
+    const eligibleFilter = getLeaderboardEligibleSourceFilter();
+    expect(eligibleFilter.in).not.toContain("muse");
     expect(mocks.prisma.usageBucket.findMany).toHaveBeenCalledWith(
       expect.objectContaining({
         where: {
           userId: "user-1",
-          source: getOfficialToolSourceFilter(),
+          source: eligibleFilter,
         },
       }),
     );
@@ -374,13 +376,14 @@ describe("achievement synchronization", () => {
       expect.objectContaining({
         where: {
           userId: "user-1",
-          source: getOfficialToolSourceFilter(),
+          source: eligibleFilter,
         },
       }),
     );
   });
 
-  it("excludes non-official bucket sources in buildAllTimeMetrics", () => {
+  it("excludes non-official and muse sources in buildAllTimeMetrics", () => {
+    const museDay = new Date("2026-04-02T12:00:00.000Z");
     const metrics = buildAllTimeMetrics({
       timezone: "UTC",
       buckets: [
@@ -398,6 +401,19 @@ describe("achievement synchronization", () => {
           deviceId: "device-1",
         },
         {
+          bucketStart: museDay,
+          totalTokens: BigInt(500_000_000),
+          inputTokens: BigInt(500_000_000),
+          outputTokens: BigInt(0),
+          reasoningTokens: BigInt(0),
+          cachedTokens: BigInt(0),
+          cacheCreationTokens: BigInt(0),
+          model: "muse-spark",
+          source: "muse",
+          projectKey: "muse",
+          deviceId: "device-muse",
+        },
+        {
           bucketStart: FIRST_SYNC_AT,
           totalTokens: BigInt(999_999_999),
           inputTokens: BigInt(999_999_999),
@@ -411,7 +427,20 @@ describe("achievement synchronization", () => {
           deviceId: "device-2",
         },
       ],
-      sessions: [],
+      sessions: [
+        {
+          firstMessageAt: museDay,
+          activeSeconds: 3_600,
+          deviceId: "device-muse",
+          source: "muse",
+        },
+        {
+          firstMessageAt: FIRST_SYNC_AT,
+          activeSeconds: 120,
+          deviceId: "device-1",
+          source: "codex",
+        },
+      ],
       following: [],
       followers: [],
       publicProfileEnabled: true,
@@ -420,8 +449,14 @@ describe("achievement synchronization", () => {
     });
 
     expect(metrics.totalTokens).toBe(1_000);
+    expect(metrics.totalSessions).toBe(1);
+    expect(metrics.totalActiveSeconds).toBe(120);
+    expect(metrics.activeDayKeys).toEqual(["2026-04-01"]);
     expect(metrics.toolTimeline).toEqual([
       { key: "codex", at: FIRST_SYNC_AT.toISOString() },
+    ]);
+    expect(metrics.deviceTimeline).toEqual([
+      { key: "device-1", at: FIRST_SYNC_AT.toISOString() },
     ]);
   });
 

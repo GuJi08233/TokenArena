@@ -2,11 +2,14 @@ import { describe, expect, it } from "vitest";
 import { SUPPORTED_TOOLS } from "@/lib/landing/supported-tools";
 import { dashboardQuerySchema, ingestRequestSchema } from "./contracts";
 import {
-  getOfficialToolSourceFilter,
+  getLeaderboardEligibleSourceFilter,
   getUsageSourceFilter,
   getUsageSourceLabel,
+  isLeaderboardEligibleSource,
   isOfficialToolSource,
   isTokenOnlyUsageSource,
+  LEADERBOARD_ELIGIBLE_TOOL_SOURCES,
+  LEADERBOARD_EXCLUDED_TOOL_SOURCES,
   normalizeUsageSource,
   OFFICIAL_TOOL_SOURCES,
 } from "./sources";
@@ -72,14 +75,35 @@ describe("Snow read-side grouping", () => {
     expect(OFFICIAL_TOOL_SOURCES).toEqual(
       SUPPORTED_TOOLS.map((tool) => tool.id),
     );
-    expect(getOfficialToolSourceFilter()).toEqual({
-      in: [...OFFICIAL_TOOL_SOURCES],
-    });
+    expect(OFFICIAL_TOOL_SOURCES).toContain("muse");
     for (const tool of SUPPORTED_TOOLS) {
       expect(isOfficialToolSource(tool.id)).toBe(true);
     }
     for (const custom of ["", "custom-bot", "my-script", "seed", "unknown"]) {
       expect(isOfficialToolSource(custom)).toBe(false);
+    }
+  });
+
+  it("excludes muse from leaderboard-eligible sources while keeping all other official tools", () => {
+    expect(LEADERBOARD_EXCLUDED_TOOL_SOURCES).toEqual(["muse"]);
+    expect(LEADERBOARD_ELIGIBLE_TOOL_SOURCES).toEqual(
+      OFFICIAL_TOOL_SOURCES.filter((id) => id !== "muse"),
+    );
+    expect(LEADERBOARD_ELIGIBLE_TOOL_SOURCES).toHaveLength(
+      SUPPORTED_TOOLS.length - LEADERBOARD_EXCLUDED_TOOL_SOURCES.length,
+    );
+    expect(isOfficialToolSource("muse")).toBe(true);
+    expect(isLeaderboardEligibleSource("muse")).toBe(false);
+    expect(getLeaderboardEligibleSourceFilter()).toEqual({
+      in: [...LEADERBOARD_ELIGIBLE_TOOL_SOURCES],
+    });
+    expect(getLeaderboardEligibleSourceFilter().in).not.toContain("muse");
+
+    for (const tool of SUPPORTED_TOOLS) {
+      expect(isLeaderboardEligibleSource(tool.id)).toBe(tool.id !== "muse");
+    }
+    for (const custom of ["", "custom-bot", "my-script", "seed", "unknown"]) {
+      expect(isLeaderboardEligibleSource(custom)).toBe(false);
     }
   });
 });

@@ -22,8 +22,8 @@ import {
   type ingestRequestSchema,
 } from "./contracts";
 import {
-  getOfficialToolSourceFilter,
-  isOfficialToolSource,
+  getLeaderboardEligibleSourceFilter,
+  isLeaderboardEligibleSource,
   isTokenOnlyUsageSource,
 } from "./sources";
 
@@ -558,13 +558,13 @@ export async function deleteUsageDeviceSnapshot(
   return prisma.$transaction(
     async (tx) => {
       await lockUserUsage(tx, input.userId);
-      const officialSources = getOfficialToolSourceFilter();
+      const eligibleSources = getLeaderboardEligibleSourceFilter();
       const [existingBuckets, existingSessions] = await Promise.all([
         tx.usageBucket.findMany({
           where: {
             userId: input.userId,
             deviceId: input.deviceId,
-            source: officialSources,
+            source: eligibleSources,
           },
           select: {
             bucketStart: true,
@@ -574,7 +574,7 @@ export async function deleteUsageDeviceSnapshot(
           where: {
             userId: input.userId,
             deviceId: input.deviceId,
-            source: officialSources,
+            source: eligibleSources,
           },
           select: {
             firstMessageAt: true,
@@ -653,17 +653,17 @@ export async function ingestUsagePayload(input: IngestUsagePayloadInput) {
         });
       }
 
-      const officialBuckets = input.payload.buckets.filter((bucket) =>
-        isOfficialToolSource(bucket.source),
+      const eligibleBuckets = input.payload.buckets.filter((bucket) =>
+        isLeaderboardEligibleSource(bucket.source),
       );
-      const officialSessions = sessions.filter((session) =>
-        isOfficialToolSource(session.source),
+      const eligibleSessions = sessions.filter((session) =>
+        isLeaderboardEligibleSource(session.source),
       );
 
       const existingSessionStarts = await findExistingSessionStartDates(tx, {
         userId: input.userId,
         deviceId: input.payload.device.deviceId,
-        sessions: officialSessions.map((session) => ({
+        sessions: eligibleSessions.map((session) => ({
           source: session.source,
           sessionHash: session.sessionHash,
         })),
@@ -673,8 +673,8 @@ export async function ingestUsagePayload(input: IngestUsagePayloadInput) {
       await upsertSessions(tx, input, sessions, catalog);
 
       const affectedDates = collectAffectedLeaderboardDates({
-        bucketStarts: officialBuckets.map((bucket) => bucket.bucketStart),
-        sessionStarts: officialSessions.map(
+        bucketStarts: eligibleBuckets.map((bucket) => bucket.bucketStart),
+        sessionStarts: eligibleSessions.map(
           (session) => session.firstMessageAt,
         ),
         existingSessionStarts,

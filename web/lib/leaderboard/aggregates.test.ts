@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { getOfficialToolSourceFilter } from "@/lib/usage/sources";
+import { getLeaderboardEligibleSourceFilter } from "@/lib/usage/sources";
 import {
   ageAllLeaderboardSnapshots,
   collectAffectedLeaderboardDates,
@@ -354,14 +354,16 @@ describe("recomputeLeaderboardUserDays", () => {
       { gte: older, lt: new Date("2024-01-02T16:00:00.000Z") },
       { gte: newer, lt: new Date("2026-09-23T16:00:00.000Z") },
     ];
+    const eligibleFilter = getLeaderboardEligibleSourceFilter();
+    expect(eligibleFilter.in).not.toContain("muse");
     expect(db.usageBucket.findMany.mock.calls[0][0].where).toEqual({
       userId: "user-1",
-      source: getOfficialToolSourceFilter(),
+      source: eligibleFilter,
       OR: ranges.map((range) => ({ bucketStart: range })),
     });
     expect(db.usageSession.findMany.mock.calls[0][0].where).toEqual({
       userId: "user-1",
-      source: getOfficialToolSourceFilter(),
+      source: eligibleFilter,
       OR: ranges.map((range) => ({ firstMessageAt: range })),
     });
     expect(
@@ -429,7 +431,7 @@ describe("recomputeLeaderboardUserDays", () => {
       expect.objectContaining({
         where: expect.objectContaining({
           userId: "user-1",
-          source: getOfficialToolSourceFilter(),
+          source: getLeaderboardEligibleSourceFilter(),
         }),
       }),
     );
@@ -437,7 +439,7 @@ describe("recomputeLeaderboardUserDays", () => {
       expect.objectContaining({
         where: expect.objectContaining({
           userId: "user-1",
-          source: getOfficialToolSourceFilter(),
+          source: getLeaderboardEligibleSourceFilter(),
         }),
       }),
     );

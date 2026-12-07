@@ -3,10 +3,10 @@ import { SUPPORTED_TOOLS } from "@/lib/landing/supported-tools";
 /**
  * Single source of truth for official CLI tool identifiers.
  *
- * Non-official / custom `source` strings are still accepted on ingest and
- * shown in the user's personal `/usage` dashboard, but are excluded from all
- * leaderboards, public rankings, landing stats, achievements, and public
- * profile / badge aggregates.
+ * Mirrors `SUPPORTED_TOOLS` (all first-party CLI parsers). Non-official /
+ * custom `source` strings are still accepted on ingest and shown in the user's
+ * personal `/usage` dashboard, but are excluded from all leaderboards and
+ * public / competitive aggregates.
  */
 export const OFFICIAL_TOOL_SOURCES: readonly string[] = SUPPORTED_TOOLS.map(
   (tool) => tool.id,
@@ -18,9 +18,43 @@ export function isOfficialToolSource(source: string): boolean {
   return officialToolSourceSet.has(source);
 }
 
-/** Prisma `where.source` filter matching only official tool sources. */
-export function getOfficialToolSourceFilter(): { in: string[] } {
-  return { in: [...OFFICIAL_TOOL_SOURCES] };
+/**
+ * Official CLI tool sources excluded from leaderboards, public rankings,
+ * landing stats, achievements, and public profile / badge aggregates.
+ *
+ * These sources are still accepted on ingest and shown on the user's personal
+ * `/usage` dashboard only.
+ */
+export const LEADERBOARD_EXCLUDED_TOOL_SOURCES = ["muse"] as const;
+
+const leaderboardExcludedToolSourceSet = new Set<string>(
+  LEADERBOARD_EXCLUDED_TOOL_SOURCES,
+);
+
+/**
+ * Tool sources eligible for leaderboards, public rankings, landing stats,
+ * achievements, and public profile / badge aggregates.
+ *
+ * Derived from `OFFICIAL_TOOL_SOURCES` minus `LEADERBOARD_EXCLUDED_TOOL_SOURCES`
+ * so Shanghai `LeaderboardUserDay` aggregates and non-Shanghai raw
+ * `UsageBucket` / `UsageSession` queries always use the exact same allowlist.
+ */
+export const LEADERBOARD_ELIGIBLE_TOOL_SOURCES: readonly string[] =
+  OFFICIAL_TOOL_SOURCES.filter(
+    (source) => !leaderboardExcludedToolSourceSet.has(source),
+  );
+
+const leaderboardEligibleToolSourceSet = new Set<string>(
+  LEADERBOARD_ELIGIBLE_TOOL_SOURCES,
+);
+
+export function isLeaderboardEligibleSource(source: string): boolean {
+  return leaderboardEligibleToolSourceSet.has(source);
+}
+
+/** Prisma `where.source` filter matching only leaderboard-eligible tool sources. */
+export function getLeaderboardEligibleSourceFilter(): { in: string[] } {
+  return { in: [...LEADERBOARD_ELIGIBLE_TOOL_SOURCES] };
 }
 
 /** Read-side product grouping only. Never normalize persisted upload identities. */

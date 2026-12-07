@@ -290,4 +290,31 @@ describe("Snow dashboard read integration", () => {
     for (const [args] of mocks.groupBy.mock.calls)
       expect(args.where).toEqual({ userId: "user" });
   });
+
+  it("keeps muse buckets visible on personal /usage overview, breakdowns, and filters", async () => {
+    mocks.buckets
+      .mockResolvedValueOnce([bucket("muse", 2), bucket("codex", 1)])
+      .mockResolvedValueOnce([]);
+    mocks.groupBy.mockImplementation(async ({ by }: { by: string[] }) =>
+      by[0] === "source" ? [{ source: "muse" }, { source: "codex" }] : [],
+    );
+
+    const [snapshot, options] = await Promise.all([
+      getUsageDashboardSnapshot({ userId: "user", range, filters: {} }),
+      getFilterOptions("user"),
+    ]);
+
+    expect(snapshot.overview.totalTokens.current).toBe(450);
+    expect(
+      snapshot.breakdowns.tools.find((row) => row.key === "muse"),
+    ).toMatchObject({ name: "muse", totalTokens: 300 });
+    expect(options.sources).toEqual([
+      { value: "codex", label: "codex" },
+      { value: "muse", label: "muse" },
+    ]);
+    expect(mocks.buckets.mock.calls[0][0].where).toEqual({
+      userId: "user",
+      bucketStart: { gte: range.from, lte: range.to },
+    });
+  });
 });
