@@ -1,5 +1,6 @@
 "use client";
 
+import Image from "next/image";
 import { useTranslations } from "next-intl";
 import { useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -24,12 +25,18 @@ import {
   USERNAME_MIN_LENGTH,
   USERNAME_TAKEN_ERROR_MESSAGE,
 } from "@/lib/auth-username";
+import {
+  ClientAvatarError,
+  prepareAvatarUploadBlob,
+} from "@/lib/client-avatar-image";
 import { emitPreferenceSavedNotice } from "@/lib/usage/preference-notice";
 import type { ProjectMode } from "@/lib/usage/types";
 
 type AccountIdentityCardProps = {
   initialName?: string;
   initialUsername?: string;
+  initialImage?: string | null;
+  onImageChange?: (nextImage: string | null) => void;
   requireUsernameSetup?: boolean;
   initialBio: string | null;
   preferenceSnapshot: {
@@ -103,12 +110,29 @@ function formStatusReducer(
 export function AccountIdentityCard({
   initialName = "",
   initialUsername = "",
+  initialImage = null,
+  onImageChange,
   requireUsernameSetup = false,
   initialBio,
   preferenceSnapshot,
 }: AccountIdentityCardProps) {
   const { push, refresh } = useRouter();
   const t = useTranslations("usage.settings");
+  const avatarInputRef = useRef<HTMLInputElement | null>(null);
+  const [avatarOverride, setAvatarOverride] = useState<
+    string | null | undefined
+  >(undefined);
+  const [failedAvatarSrc, setFailedAvatarSrc] = useState<string | null>(null);
+  const [avatarBusy, setAvatarBusy] = useState<"upload" | "remove" | null>(
+    null,
+  );
+  const [avatarError, setAvatarError] = useState<string | null>(null);
+  const [avatarNotice, setAvatarNotice] = useState<string | null>(null);
+  const currentAvatarImage =
+    avatarOverride !== undefined ? avatarOverride : (initialImage ?? null);
+  const avatarImageFailed = Boolean(
+    currentAvatarImage && failedAvatarSrc === currentAvatarImage,
+  );
   // react-doctor-disable-next-line react-doctor/no-derived-useState -- form input, initial value from prop
   const [name, setName] = useState(initialName);
   // react-doctor-disable-next-line react-doctor/no-derived-useState -- form input, initial value from prop
@@ -355,6 +379,100 @@ export function AccountIdentityCard({
     }
   };
 
+  const handleAvatarFileChange = async (
+    event: React.ChangeEvent<HTMLInputElement>,
+  ) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) {
+      return;
+    }
+
+    setAvatarError(null);
+    setAvatarNotice(null);
+    setAvatarBusy("upload");
+
+    try {
+      const processedBlob = await prepareAvatarUploadBlob(file);
+      const formData = new FormData();
+      formData.append(
+        "file",
+        processedBlob,
+        processedBlob.type === "image/jpeg" ? "avatar.jpg" : "avatar.webp",
+      );
+
+      const response = await fetch("/api/user/avatar", {
+        method: "POST",
+        body: formData,
+      });
+      const payload = (await response.json().catch(() => null)) as {
+        image?: string;
+        error?: string;
+      } | null;
+
+      if (!response.ok || typeof payload?.image !== "string") {
+        if (payload?.error === "INVALID_IMAGE_TYPE") {
+          setAvatarError(t("identity.avatar.errors.invalidType"));
+        } else if (payload?.error === "IMAGE_TOO_LARGE") {
+          setAvatarError(t("identity.avatar.errors.tooLarge"));
+        } else {
+          setAvatarError(t("identity.avatar.errors.failed"));
+        }
+        return;
+      }
+
+      setFailedAvatarSrc(null);
+      setAvatarOverride(payload.image);
+      onImageChange?.(payload.image);
+      setAvatarNotice(t("identity.avatar.saved"));
+      refresh();
+    } catch (error) {
+      if (error instanceof ClientAvatarError) {
+        if (error.code === "INVALID_IMAGE_TYPE") {
+          setAvatarError(t("identity.avatar.errors.invalidType"));
+        } else if (error.code === "IMAGE_TOO_LARGE") {
+          setAvatarError(t("identity.avatar.errors.tooLarge"));
+        } else {
+          setAvatarError(t("identity.avatar.errors.failed"));
+        }
+      } else {
+        setAvatarError(t("identity.avatar.errors.failed"));
+      }
+    } finally {
+      setAvatarBusy(null);
+    }
+  };
+
+  const handleAvatarRemove = async () => {
+    setAvatarError(null);
+    setAvatarNotice(null);
+    setAvatarBusy("remove");
+
+    try {
+      const response = await fetch("/api/user/avatar", {
+        method: "DELETE",
+      });
+
+      if (!response.ok) {
+        setAvatarError(t("identity.avatar.errors.failed"));
+        return;
+      }
+
+      setFailedAvatarSrc(null);
+      setAvatarOverride(null);
+      onImageChange?.(null);
+      setAvatarNotice(t("identity.avatar.removed"));
+      refresh();
+    } catch {
+      setAvatarError(t("identity.avatar.errors.failed"));
+    } finally {
+      setAvatarBusy(null);
+    }
+  };
+
+  const avatarInitial =
+    (name.trim() || username.trim() || "?").charAt(0).toUpperCase() || "?";
+
   return (
     <div className="space-y-3">
       {requireUsernameSetup ? (
@@ -374,6 +492,79 @@ export function AccountIdentityCard({
           <AlertDescription>{status.successMessage}</AlertDescription>
         </Alert>
       ) : null}
+
+      {avatarError ? (
+        <Alert variant="destructive">
+          <AlertDescription>{avatarError}</AlertDescription>
+        </Alert>
+      ) : null}
+
+      {avatarNotice ? (
+        <Alert>
+          <AlertDescription>{avatarNotice}</AlertDescription>
+        </Alert>
+      ) : null}
+
+      <div className="space-y-2 pb-2">
+        <Label>{t("identity.avatar.label")}</Label>
+        <div className="flex flex-wrap items-center gap-4">
+          {currentAvatarImage && !avatarImageFailed ? (
+            <Image
+              src={currentAvatarImage}
+              alt=""
+              width={64}
+              height={64}
+              className="size-16 shrink-0 rounded-full border border-border/60 object-cover"
+              onError={() => {
+                setFailedAvatarSrc(currentAvatarImage);
+              }}
+              unoptimized
+            />
+          ) : (
+            <span className="inline-flex size-16 shrink-0 items-center justify-center rounded-full border border-border/60 bg-foreground text-lg font-semibold text-background">
+              {avatarInitial}
+            </span>
+          )}
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                ref={avatarInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                className="hidden"
+                onChange={handleAvatarFileChange}
+              />
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={avatarBusy !== null}
+                onClick={() => avatarInputRef.current?.click()}
+              >
+                {avatarBusy === "upload"
+                  ? t("identity.avatar.uploading")
+                  : t("identity.avatar.upload")}
+              </Button>
+              {currentAvatarImage ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  disabled={avatarBusy !== null}
+                  onClick={handleAvatarRemove}
+                >
+                  {avatarBusy === "remove"
+                    ? t("identity.avatar.removing")
+                    : t("identity.avatar.remove")}
+                </Button>
+              ) : null}
+            </div>
+            <p className="text-xs text-muted-foreground">
+              {t("identity.avatar.hint")}
+            </p>
+          </div>
+        </div>
+      </div>
 
       <form className="space-y-3" noValidate onSubmit={handleSubmit}>
         <div className="space-y-1.5">

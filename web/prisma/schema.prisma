@@ -88,9 +88,23 @@ model User {
   leaderboardPeriodEntries   LeaderboardPeriodEntry[]
   followers                  Follow[]                   @relation("FollowFollowing")
   following                  Follow[]                   @relation("FollowFollower")
+  avatar                     UserAvatar?
 
   @@unique([email])
   @@map("user")
+}
+
+model UserAvatar {
+  userId    String   @id
+  data      Bytes
+  mimeType  String
+  sha256    String
+  byteSize  Int
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("user_avatar")
 }
 
 model Session {

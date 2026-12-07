@@ -57,6 +57,10 @@ const nextConfig: NextConfig = {
         source: "/api/integrations/wechat/:path*",
         headers: [{ key: "Cache-Control", value: "no-store" }],
       },
+      {
+        source: "/api/user/avatar",
+        headers: [{ key: "Cache-Control", value: "no-store" }],
+      },
     ];
 
     if (process.env.NODE_ENV === "production") {

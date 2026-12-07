@@ -155,7 +155,22 @@
           "usernameInvalid": "Username may only contain letters, numbers, underscores, and periods.",
           "usernameTaken": "This username is already taken."
         },
-        "usernamePlaceholder": "your-name"
+        "usernamePlaceholder": "your-name",
+        "avatar": {
+          "label": "Avatar",
+          "hint": "PNG, JPG, or WebP. Automatically cropped to 256×256.",
+          "upload": "Change avatar",
+          "uploading": "Uploading...",
+          "remove": "Remove",
+          "removing": "Removing...",
+          "saved": "Avatar updated.",
+          "removed": "Avatar removed.",
+          "errors": {
+            "invalidType": "Please choose a PNG, JPG, or WebP image.",
+            "tooLarge": "Image is too large. Please choose a smaller file.",
+            "failed": "Unable to update your avatar right now."
+          }
+        }
       },
       "deleteAccount": {
         "title": "Delete account",
@@ -905,6 +920,7 @@
         "rank": "Rank",
         "user": "User",
         "totalTokens": "Total Tokens",
+        "pricedTokens": "Priced Tokens",
         "estimatedCost": "Est. Cost",
         "activeTime": "Active Time",
         "sessions": "Sessions"

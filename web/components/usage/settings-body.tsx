@@ -94,6 +94,19 @@ export function SettingsBody({
   // KEPT: section is independently updated via setSection in the button onClick handler
   // react-doctor-disable-next-line react-doctor/no-derived-useState -- navigation button toggles section independently
   const [section, setSection] = useState<SettingsSectionId>(initialSection);
+  const [viewerImageOverride, setViewerImageOverride] = useState<
+    string | null | undefined
+  >(undefined);
+  const resolvedViewerImage =
+    viewerImageOverride !== undefined
+      ? viewerImageOverride
+      : (viewer?.image ?? null);
+  const resolvedViewer = viewer
+    ? {
+        ...viewer,
+        image: resolvedViewerImage,
+      }
+    : undefined;
 
   const [preferences, setPreferences] = useState<SettingsPreferenceState>({
     timezone: initialTimezone,
@@ -180,7 +193,7 @@ export function SettingsBody({
 
   return (
     <div className={cn("flex flex-col", className)}>
-      {viewer ? <SettingsPageHeader viewer={viewer} /> : null}
+      {resolvedViewer ? <SettingsPageHeader viewer={resolvedViewer} /> : null}
       <div
         className={cn(
           "flex min-h-0 flex-col gap-0 md:flex-row md:items-start",
@@ -258,9 +271,11 @@ export function SettingsBody({
               <AccountIdentityCard
                 initialName={initialName}
                 initialUsername={initialUsername}
-                initialBio={preferences.bio}
+                initialImage={resolvedViewerImage}
+                onImageChange={setViewerImageOverride}
                 requireUsernameSetup={requireUsernameSetup}
                 preferenceSnapshot={preferenceSnapshot}
+                initialBio={preferences.bio}
               />
             ) : null}
 

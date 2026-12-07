@@ -137,6 +137,11 @@ export const WECHAT_SHARE_TICKET_RATE_LIMIT = {
   windowMs: 60_000,
 } as const;
 
+export const AVATAR_UPLOAD_RATE_LIMIT = {
+  limit: 20,
+  windowMs: 60_000,
+} as const;
+
 export const ingestPostRateLimiter = new SlidingWindowRateLimiter(
   INGEST_POST_RATE_LIMIT,
 );
@@ -161,6 +166,10 @@ export const wechatShareTicketRateLimiter = new SlidingWindowRateLimiter(
   WECHAT_SHARE_TICKET_RATE_LIMIT,
 );
 
+export const avatarUploadRateLimiter = new SlidingWindowRateLimiter(
+  AVATAR_UPLOAD_RATE_LIMIT,
+);
+
 /** Reset all route rate limiters (intended for isolated unit tests). */
 export function resetRateLimiters() {
   ingestPostRateLimiter.reset();
@@ -169,4 +178,5 @@ export function resetRateLimiters() {
   usageSettingsRateLimiter.reset();
   usagePreferencesPatchRateLimiter.reset();
   wechatShareTicketRateLimiter.reset();
+  avatarUploadRateLimiter.reset();
 }

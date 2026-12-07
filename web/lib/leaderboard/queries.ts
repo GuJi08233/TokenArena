@@ -221,7 +221,7 @@ async function getFollowingNetworkIds(
 function estimateGroupedRowCostUsd(
   row: UsageBucketCostGroupRow,
   catalog: Awaited<ReturnType<typeof getPricingCatalog>>,
-) {
+): number | null {
   const match = resolveOfficialPricingMatch(catalog, row.model);
   const estimate = estimateCostUsd(
     {
@@ -234,16 +234,23 @@ function estimateGroupedRowCostUsd(
     match?.cost,
   );
 
-  return estimate?.totalUsd ?? 0;
+  return estimate ? estimate.totalUsd : null;
 }
 
 function buildUserUsageAggregates(
   rows: UsageBucketCostGroupRow[],
   catalog: Awaited<ReturnType<typeof getPricingCatalog>>,
+  options?: { onlyPricedModels?: boolean },
 ) {
   const aggregates = new Map<string, LeaderboardUserUsageAggregate>();
+  const onlyPricedModels = options?.onlyPricedModels ?? false;
 
   for (const row of rows) {
+    const estimatedUsd = estimateGroupedRowCostUsd(row, catalog);
+    if (onlyPricedModels && (estimatedUsd === null || estimatedUsd <= 0)) {
+      continue;
+    }
+
     const current = aggregates.get(row.userId) ?? {
       userId: row.userId,
       inputTokens: 0,
@@ -263,7 +270,7 @@ function buildUserUsageAggregates(
       row._sum.cacheCreationTokens,
     );
     current.totalTokens += tokenCountToNumber(row._sum.totalTokens);
-    current.estimatedCostUsd += estimateGroupedRowCostUsd(row, catalog);
+    current.estimatedCostUsd += estimatedUsd ?? 0;
 
     aggregates.set(row.userId, current);
   }
@@ -353,10 +360,11 @@ async function getEstimatedCostMapForUsers(
   ]);
 
   return new Map(
-    Array.from(buildUserUsageAggregates(rows, catalog).values()).map((row) => [
-      row.userId,
-      row.estimatedCostUsd,
-    ]),
+    Array.from(
+      buildUserUsageAggregates(rows, catalog, {
+        onlyPricedModels: true,
+      }).values(),
+    ).map((row) => [row.userId, row.estimatedCostUsd]),
   );
 }
 
@@ -587,7 +595,9 @@ async function computeGlobalSummaries(input: {
       }),
     ]);
 
-    const aggregates = buildUserUsageAggregates(groupedRows, catalog);
+    const aggregates = buildUserUsageAggregates(groupedRows, catalog, {
+      onlyPricedModels: true,
+    });
     const summaries = await rankCostAggregatesWithDayStats(
       aggregates.values(),
       window,
@@ -1019,7 +1029,9 @@ async function getFollowingCostRankedSummaries(input: {
     }),
   ]);
 
-  const aggregates = buildUserUsageAggregates(groupedRows, catalog);
+  const aggregates = buildUserUsageAggregates(groupedRows, catalog, {
+    onlyPricedModels: true,
+  });
   const summaries = await rankCostAggregatesWithDayStats(
     aggregates.values(),
     window,

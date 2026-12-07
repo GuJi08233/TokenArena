@@ -272,7 +272,10 @@ export default async function LeaderboardPage({
           labels={{
             rank: t("table.rank"),
             user: t("table.user"),
-            totalTokens: t("table.totalTokens"),
+            totalTokens:
+              metric === "estimated_cost"
+                ? t("table.pricedTokens")
+                : t("table.totalTokens"),
             estimatedCost: t("table.estimatedCost"),
             activeTime: t("table.activeTime"),
             sessions: t("table.sessions"),
@@ -300,7 +303,10 @@ export default async function LeaderboardPage({
             labels={{
               rank: t("table.rank"),
               user: t("table.user"),
-              totalTokens: t("table.totalTokens"),
+              totalTokens:
+                metric === "estimated_cost"
+                  ? t("table.pricedTokens")
+                  : t("table.totalTokens"),
               estimatedCost: t("table.estimatedCost"),
               activeTime: t("table.activeTime"),
               sessions: t("table.sessions"),

@@ -757,4 +757,120 @@ describe("cost leaderboard viewer rank", () => {
       });
     }
   });
+
+  it("excludes unpriced models from both cost and token counts on estimated_cost boards", async () => {
+    const snapshot = {
+      id: "rebuilt-priced-only",
+      generatedAt: now,
+      windowStart: null,
+      windowEnd: null,
+    };
+    const anthropicModels = new Map([
+      [
+        "claude-sonnet-4-6",
+        {
+          id: "claude-sonnet-4-6",
+          name: "Claude Sonnet 4.6",
+          cost: {
+            input: 3,
+            output: 15,
+            cache_read: 0.3,
+            cache_write: 3.75,
+          },
+        },
+      ],
+    ]);
+    const pricedCatalog = new Map([
+      [
+        "anthropic",
+        {
+          id: "anthropic",
+          name: "Anthropic",
+          models: anthropicModels,
+          modelsByLower: anthropicModels,
+        },
+      ],
+    ]);
+    mocks.getPricingCatalog.mockResolvedValue(pricedCatalog);
+    mocks.prisma.leaderboardSnapshot.findUnique
+      .mockResolvedValueOnce(null)
+      .mockResolvedValue(snapshot);
+    mocks.prisma.usageBucket.groupBy.mockResolvedValue([
+      // Mixed user: 1 priced model (1M input = $3) + 1 unpriced custom model (90M input = $0)
+      {
+        userId: "mixed",
+        model: "claude-sonnet-4-6",
+        _sum: {
+          inputTokens: BigInt(1_000_000),
+          outputTokens: BigInt(0),
+          reasoningTokens: BigInt(0),
+          cachedTokens: BigInt(0),
+          cacheCreationTokens: BigInt(0),
+          totalTokens: BigInt(1_000_000),
+        },
+      },
+      {
+        userId: "mixed",
+        model: "custom-unpriced-proxy-model",
+        _sum: {
+          inputTokens: BigInt(90_000_000),
+          outputTokens: BigInt(500_000),
+          reasoningTokens: BigInt(0),
+          cachedTokens: BigInt(0),
+          cacheCreationTokens: BigInt(0),
+          totalTokens: BigInt(90_500_000),
+        },
+      },
+      // Unpriced-only user: should not appear on Spend leaderboard at all
+      {
+        userId: "unpriced-only",
+        model: "custom-unpriced-proxy-model",
+        _sum: {
+          inputTokens: BigInt(50_000_000),
+          outputTokens: BigInt(200_000),
+          reasoningTokens: BigInt(0),
+          cachedTokens: BigInt(0),
+          cacheCreationTokens: BigInt(0),
+          totalTokens: BigInt(50_200_000),
+        },
+      },
+    ]);
+    mocks.prisma.$transaction.mockImplementation(
+      async (fn: (tx: unknown) => unknown) =>
+        fn({
+          $executeRaw: async () => undefined,
+          $queryRaw: async () => [{ userId: "mixed" }],
+          leaderboardSnapshot: {
+            findUnique: async () => null,
+            upsert: async () => snapshot,
+          },
+          leaderboardSnapshotEntry: {
+            deleteMany: async () => undefined,
+            createMany: async () => undefined,
+          },
+        }),
+    );
+
+    const page = await getLeaderboardPageData({
+      period: "all_time",
+      metric: "estimated_cost",
+      viewerUserId: "mixed",
+      now,
+    });
+
+    expect(page.global.entries).toHaveLength(1);
+    expect(page.global.entries[0]).toMatchObject({
+      userId: "mixed",
+      inputTokens: 1_000_000,
+      outputTokens: 0,
+      totalTokens: 1_000_000,
+      estimatedCostUsd: 3,
+    });
+    expect(page.following?.entries).toHaveLength(1);
+    expect(page.following?.entries[0]).toMatchObject({
+      userId: "mixed",
+      totalTokens: 1_000_000,
+      estimatedCostUsd: 3,
+    });
+  });
 });
