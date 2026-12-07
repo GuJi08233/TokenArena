@@ -2,6 +2,34 @@ import { createHash, randomBytes } from "node:crypto";
 import { prisma } from "@/lib/prisma";
 import type { UsageApiKeyStatus } from "./types";
 
+/** Maximum active API keys allowed per account. */
+export const MAX_ACTIVE_USAGE_API_KEYS = 20;
+
+const BEARER_AUTH_HEADER_PATTERN = /^Bearer\s+(\S+)$/i;
+
+export class UsageApiKeyLimitError extends Error {
+  readonly limit: number;
+
+  constructor(limit = MAX_ACTIVE_USAGE_API_KEYS) {
+    super(`Maximum of ${limit} active API keys reached.`);
+    this.name = "UsageApiKeyLimitError";
+    this.limit = limit;
+  }
+}
+
+/** Extract a strict `Authorization: Bearer <token>` header value. */
+export function extractBearerToken(request: Request): string | null {
+  const header = request.headers.get("authorization")?.trim();
+
+  if (!header) {
+    return null;
+  }
+
+  const match = BEARER_AUTH_HEADER_PATTERN.exec(header);
+
+  return match?.[1] ?? null;
+}
+
 export function hashUsageApiKey(raw: string) {
   return createHash("sha256").update(raw).digest("hex");
 }
@@ -20,7 +48,22 @@ export function generateUsageApiKey() {
   };
 }
 
+async function assertBelowActiveKeyLimit(userId: string) {
+  const activeCount = await prisma.usageApiKey.count({
+    where: {
+      userId,
+      status: "active",
+    },
+  });
+
+  if (activeCount >= MAX_ACTIVE_USAGE_API_KEYS) {
+    throw new UsageApiKeyLimitError(MAX_ACTIVE_USAGE_API_KEYS);
+  }
+}
+
 export async function createUsageApiKey(userId: string, name: string) {
+  await assertBelowActiveKeyLimit(userId);
+
   const nextKey = generateUsageApiKey();
   const apiKey = await prisma.usageApiKey.create({
     data: {
@@ -58,6 +101,10 @@ export async function updateUsageApiKey(
 
   if (!existing) {
     return null;
+  }
+
+  if (input.status === "active" && existing.status !== "active") {
+    await assertBelowActiveKeyLimit(userId);
   }
 
   return prisma.usageApiKey.update({

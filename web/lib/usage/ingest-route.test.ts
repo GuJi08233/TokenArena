@@ -18,9 +18,13 @@ vi.mock("@/lib/achievements/queries", () => ({
     mocks.synchronizeAchievementsInBackground,
 }));
 
-vi.mock("@/lib/usage/api-keys", () => ({
-  findUsageApiKeyByRaw: mocks.findUsageApiKeyByRaw,
-}));
+vi.mock("@/lib/usage/api-keys", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/usage/api-keys")>();
+  return {
+    ...actual,
+    findUsageApiKeyByRaw: mocks.findUsageApiKeyByRaw,
+  };
+});
 
 vi.mock("@/lib/usage/ingest", () => ({
   ingestUsagePayload: mocks.ingestUsagePayload,
@@ -28,6 +32,11 @@ vi.mock("@/lib/usage/ingest", () => ({
 }));
 
 import { DELETE, POST } from "@/app/api/usage/ingest/route";
+import {
+  INGEST_DELETE_RATE_LIMIT,
+  INGEST_POST_RATE_LIMIT,
+  resetRateLimiters,
+} from "@/lib/rate-limit";
 import { INGEST_MAX_PAYLOAD_BYTES } from "@/lib/usage/contracts";
 
 function ingestRequest(body: Record<string, unknown>) {
@@ -67,6 +76,7 @@ async function runScheduledWork() {
 describe("usage ingest route", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    resetRateLimiters();
     mocks.findUsageApiKeyByRaw.mockResolvedValue({
       id: "key-1",
       userId: "user-1",
@@ -174,5 +184,80 @@ describe("usage ingest route", () => {
 
     expect(response.status).toBe(200);
     expect(mocks.after).not.toHaveBeenCalled();
+  });
+
+  it("requires strict Bearer authorization headers", async () => {
+    const responses = await Promise.all(
+      [
+        "ta_raw_key_without_scheme",
+        "Basic dXNlcjpwYXNz",
+        "Bearer ",
+        "Bearer two tokens",
+      ].map((authorization) =>
+        POST(
+          new Request("https://example.com/api/usage/ingest", {
+            method: "POST",
+            headers: {
+              authorization,
+              "content-type": "application/json",
+            },
+            body: "{}",
+          }),
+        ),
+      ),
+    );
+
+    for (const response of responses) {
+      expect(response.status).toBe(401);
+    }
+
+    expect(mocks.findUsageApiKeyByRaw).not.toHaveBeenCalled();
+  });
+
+  it("rate limits excessive POST ingest requests with 429 and Retry-After", async () => {
+    const allowedResponses = await Promise.all(
+      Array.from({ length: INGEST_POST_RATE_LIMIT.limit }, () =>
+        POST(ingestRequest({ syncAchievements: false })),
+      ),
+    );
+    for (const res of allowedResponses) {
+      expect(res.status).toBe(200);
+    }
+
+    const blocked = await POST(ingestRequest({ syncAchievements: false }));
+
+    expect(blocked.status).toBe(429);
+    expect(Number(blocked.headers.get("retry-after"))).toBeGreaterThanOrEqual(
+      1,
+    );
+    await expect(blocked.json()).resolves.toMatchObject({
+      error: "RATE_LIMITED",
+    });
+  });
+
+  it("rate limits excessive DELETE ingest requests with 429 and Retry-After", async () => {
+    mocks.deleteUsageDeviceSnapshot.mockResolvedValue({
+      deletedBuckets: 0,
+      deletedSessions: 0,
+    });
+
+    const allowedResponses = await Promise.all(
+      Array.from({ length: INGEST_DELETE_RATE_LIMIT.limit }, () =>
+        DELETE(deleteRequest()),
+      ),
+    );
+    for (const res of allowedResponses) {
+      expect(res.status).toBe(200);
+    }
+
+    const blocked = await DELETE(deleteRequest());
+
+    expect(blocked.status).toBe(429);
+    expect(Number(blocked.headers.get("retry-after"))).toBeGreaterThanOrEqual(
+      1,
+    );
+    await expect(blocked.json()).resolves.toMatchObject({
+      error: "RATE_LIMITED",
+    });
   });
 });

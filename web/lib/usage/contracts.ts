@@ -24,17 +24,50 @@ export const INGEST_MAX_SESSIONS = 500;
 export const INGEST_MAX_PAYLOAD_BYTES = 8 * 1024 * 1024;
 
 /**
- * Ceiling for one reported token count.
+ * Ceiling for one reported token count in a single 30-minute model bucket.
  *
- * A bucket is one model's usage on one device in half an hour, so a trillion
- * tokens is far beyond any real value, yet small enough that leaderboard sums
- * stay meaningful. Counts are client-reported: without a bound, a few uploads
- * pushed sums past what the shared rank queries could hold.
+ * A bucket is one model's usage on one device in half an hour, so 200 million
+ * tokens per component field (up to 1 billion across all five fields) is well
+ * above legitimate throughput while preventing trivial single-request inflation.
  */
-export const INGEST_MAX_TOKEN_COUNT = 1_000_000_000_000;
+export const INGEST_MAX_TOKEN_COUNT = 200_000_000;
 
-/** How far ahead of the server clock a reported timestamp may be. */
-export const INGEST_FUTURE_TOLERANCE_MS = 24 * 60 * 60 * 1000;
+/**
+ * Ceiling for one reported token count on a session record, which can span
+ * multiple hours or days across resumed conversations.
+ */
+export const INGEST_MAX_SESSION_TOKEN_COUNT = 2_000_000_000;
+
+/** Maximum number of per-model breakdown rows allowed inside one session. */
+export const INGEST_MAX_SESSION_MODEL_USAGES = 100;
+
+/** Maximum reported active generation time for a single session (7 days). */
+export const INGEST_MAX_SESSION_ACTIVE_SECONDS = 7 * 24 * 60 * 60;
+
+/** Maximum reported wall-clock span for a single session (365 days). */
+export const INGEST_MAX_SESSION_DURATION_SECONDS = 365 * 24 * 60 * 60;
+
+/** Earliest timestamp accepted on ingest (blocks 1970/0001 backdating). */
+export const INGEST_MIN_TIMESTAMP_MS = Date.UTC(2020, 0, 1);
+
+/**
+ * How far ahead of the server clock a reported timestamp may be.
+ *
+ * Date-only parsers (such as QwenPaw and Cursor) emit `YYYY-MM-DDT00:00:00Z`
+ * for the user's local calendar date, which in UTC+14 can be up to 14 hours
+ * ahead of UTC; 15 hours allows that plus a 1-hour clock-skew margin.
+ */
+export const INGEST_FUTURE_TOLERANCE_MS = 15 * 60 * 60 * 1000;
+
+/**
+ * Required UTC alignment for `bucketStart` (15 minutes).
+ *
+ * The CLI rounds to local half-hour boundaries; every IANA timezone offset
+ * (including UTC+5:45 / UTC+12:45) is a multiple of 15 minutes, so valid
+ * bucket starts always fall on `:00`, `:15`, `:30`, or `:45` with zero seconds
+ * and milliseconds. This blocks millisecond-jitter bucket stacking.
+ */
+export const INGEST_BUCKET_ALIGNMENT_MS = 15 * 60 * 1000;
 
 // Byte budgets for uploaded strings. The keys share one unique index whose
 // entries Postgres caps at about 2.7 kB, so they must stay well below it.
@@ -85,6 +118,15 @@ function boundedId(maxBytes: number) {
   });
 }
 
+/** An identifier that must arrive intact and non-empty. */
+function nonEmptyBoundedId(maxBytes: number) {
+  return boundedId(maxBytes)
+    .min(1, "Must not be empty.")
+    .refine((value) => value.trim().length > 0, {
+      message: "Must not be empty.",
+    });
+}
+
 /**
  * A name or label: shorten an oversized one deterministically, so the same
  * upload keeps mapping to the same row instead of failing the whole batch.
@@ -99,16 +141,45 @@ const tokenCountSchema = z
   .nonnegative()
   .max(INGEST_MAX_TOKEN_COUNT);
 
+const bucketTotalTokenCountSchema = z
+  .number()
+  .int()
+  .nonnegative()
+  .max(INGEST_MAX_TOKEN_COUNT * 5);
+
+const sessionTokenCountSchema = z
+  .number()
+  .int()
+  .nonnegative()
+  .max(INGEST_MAX_SESSION_TOKEN_COUNT);
+
+const sessionTotalTokenCountSchema = z
+  .number()
+  .int()
+  .nonnegative()
+  .max(INGEST_MAX_SESSION_TOKEN_COUNT * 5);
+
 /** Seconds and message counts are stored in `integer` columns. */
 const integerCountSchema = z.number().int().nonnegative().max(PG_INTEGER_MAX);
 
 const reportedAtSchema = z
   .string()
   .datetime()
+  .refine((value) => Date.parse(value) >= INGEST_MIN_TIMESTAMP_MS, {
+    message: "Timestamp is too far in the past.",
+  })
   .refine(
     (value) => Date.parse(value) <= Date.now() + INGEST_FUTURE_TOLERANCE_MS,
     { message: "Timestamp is in the future." },
   );
+
+const bucketStartSchema = reportedAtSchema.refine(
+  (value) => Date.parse(value) % INGEST_BUCKET_ALIGNMENT_MS === 0,
+  {
+    message:
+      "Bucket start must align to a 15-minute boundary with zero seconds and milliseconds.",
+  },
+);
 
 export function isValidTimezone(timezone: string): boolean {
   try {
@@ -191,51 +262,79 @@ export const usageDeleteQuerySchema = z.object({
 });
 
 const ingestBucketSchema = z.object({
-  source: boundedId(INGEST_SOURCE_MAX_BYTES),
+  source: nonEmptyBoundedId(INGEST_SOURCE_MAX_BYTES),
   model: truncatedText(INGEST_MODEL_MAX_BYTES),
   projectKey: truncatedText(INGEST_PROJECT_MAX_BYTES),
   projectLabel: truncatedText(INGEST_PROJECT_MAX_BYTES),
-  bucketStart: reportedAtSchema,
+  bucketStart: bucketStartSchema,
   inputTokens: tokenCountSchema,
   outputTokens: tokenCountSchema,
   reasoningTokens: tokenCountSchema,
   cachedTokens: tokenCountSchema,
   cacheCreationTokens: tokenCountSchema.default(0),
-  totalTokens: tokenCountSchema,
+  totalTokens: bucketTotalTokenCountSchema,
 });
 
-const ingestSessionSchema = z.object({
-  source: boundedId(INGEST_SOURCE_MAX_BYTES),
-  projectKey: truncatedText(INGEST_PROJECT_MAX_BYTES),
-  projectLabel: truncatedText(INGEST_PROJECT_MAX_BYTES),
-  sessionHash: boundedId(INGEST_ID_MAX_BYTES),
-  firstMessageAt: reportedAtSchema,
-  lastMessageAt: reportedAtSchema,
-  durationSeconds: integerCountSchema,
-  activeSeconds: integerCountSchema,
-  messageCount: integerCountSchema,
-  userMessageCount: integerCountSchema,
-  inputTokens: tokenCountSchema.optional(),
-  outputTokens: tokenCountSchema.optional(),
-  reasoningTokens: tokenCountSchema.optional(),
-  cachedTokens: tokenCountSchema.optional(),
-  cacheCreationTokens: tokenCountSchema.optional(),
-  totalTokens: tokenCountSchema.optional(),
-  primaryModel: truncatedText(INGEST_MODEL_MAX_BYTES).optional(),
-  modelUsages: z
-    .array(
-      z.object({
-        model: truncatedText(INGEST_MODEL_MAX_BYTES),
-        inputTokens: tokenCountSchema,
-        outputTokens: tokenCountSchema,
-        reasoningTokens: tokenCountSchema,
-        cachedTokens: tokenCountSchema,
-        cacheCreationTokens: tokenCountSchema.default(0),
-        totalTokens: tokenCountSchema,
-      }),
-    )
-    .optional(),
-});
+const ingestSessionSchema = z
+  .object({
+    source: nonEmptyBoundedId(INGEST_SOURCE_MAX_BYTES),
+    projectKey: truncatedText(INGEST_PROJECT_MAX_BYTES),
+    projectLabel: truncatedText(INGEST_PROJECT_MAX_BYTES),
+    sessionHash: nonEmptyBoundedId(INGEST_ID_MAX_BYTES),
+    firstMessageAt: reportedAtSchema,
+    lastMessageAt: reportedAtSchema,
+    // Keep integer column bounds in the schema and clamp extreme spans to
+    // INGEST_MAX_SESSION_*_SECONDS in `normalizeSessionTiming` so long-lived
+    // resumed or date-only CLI sessions never fail an entire upload batch.
+    durationSeconds: integerCountSchema,
+    activeSeconds: integerCountSchema,
+    messageCount: integerCountSchema,
+    userMessageCount: integerCountSchema,
+    inputTokens: sessionTokenCountSchema.optional(),
+    outputTokens: sessionTokenCountSchema.optional(),
+    reasoningTokens: sessionTokenCountSchema.optional(),
+    cachedTokens: sessionTokenCountSchema.optional(),
+    cacheCreationTokens: sessionTokenCountSchema.optional(),
+    totalTokens: sessionTotalTokenCountSchema.optional(),
+    primaryModel: truncatedText(INGEST_MODEL_MAX_BYTES).optional(),
+    modelUsages: z
+      .array(
+        z.object({
+          model: truncatedText(INGEST_MODEL_MAX_BYTES),
+          inputTokens: sessionTokenCountSchema,
+          outputTokens: sessionTokenCountSchema,
+          reasoningTokens: sessionTokenCountSchema,
+          cachedTokens: sessionTokenCountSchema,
+          cacheCreationTokens: sessionTokenCountSchema.default(0),
+          totalTokens: sessionTotalTokenCountSchema,
+        }),
+      )
+      .max(
+        INGEST_MAX_SESSION_MODEL_USAGES,
+        `A maximum of ${INGEST_MAX_SESSION_MODEL_USAGES} model usages is allowed per session.`,
+      )
+      .optional(),
+  })
+  .superRefine((session, ctx) => {
+    if (
+      Date.parse(session.firstMessageAt) > Date.parse(session.lastMessageAt)
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["lastMessageAt"],
+        message:
+          "lastMessageAt must be greater than or equal to firstMessageAt.",
+      });
+    }
+
+    if (session.userMessageCount > session.messageCount) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["userMessageCount"],
+        message: "userMessageCount must not exceed messageCount.",
+      });
+    }
+  });
 
 export const ingestRequestSchema = z.object({
   schemaVersion: z.literal(schemaVersion),

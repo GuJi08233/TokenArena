@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { getOfficialToolSourceFilter } from "@/lib/usage/sources";
 
 const mocks = vi.hoisted(() => ({
   findUnique: vi.fn(),
@@ -491,6 +492,7 @@ describe("badge streak lookup", () => {
     expect(mocks.findManySessions).toHaveBeenCalledWith({
       where: {
         userId: "user_streak",
+        source: getOfficialToolSourceFilter(),
         firstMessageAt: { gte: new Date(now.getTime() - 45 * DAY_MS) },
       },
       select: { firstMessageAt: true },

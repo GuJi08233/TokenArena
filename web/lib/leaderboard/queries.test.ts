@@ -20,6 +20,7 @@ vi.mock("@/lib/pricing/catalog", () => ({
 }));
 vi.mock("@/lib/prisma", () => ({ prisma: mocks.prisma }));
 
+import { getOfficialToolSourceFilter } from "@/lib/usage/sources";
 import { getLeaderboardPageData } from "./queries";
 
 function snapshotEntry(userId: string, rank: number) {
@@ -440,5 +441,51 @@ describe("cost leaderboard viewer rank", () => {
       totalTokens: 100,
     });
     expect(mocks.prisma.$queryRaw).toHaveBeenCalledOnce();
+    // Live Est. Cost hydration on total_tokens boards filters by official sources.
+    expect(mocks.prisma.usageBucket.groupBy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          source: getOfficialToolSourceFilter(),
+        }),
+      }),
+    );
+  });
+
+  it("restricts estimated_cost global snapshots and following boards to official tool sources", async () => {
+    const snapshot = {
+      id: "rebuilt-cost",
+      generatedAt: now,
+      windowStart: null,
+      windowEnd: null,
+    };
+    mocks.prisma.leaderboardSnapshot.findUnique
+      .mockResolvedValueOnce(null)
+      .mockResolvedValue(snapshot);
+    mocks.prisma.$transaction.mockImplementation(
+      async (fn: (tx: unknown) => unknown) =>
+        fn({
+          $queryRaw: async () => [],
+          leaderboardSnapshot: { upsert: async () => snapshot },
+          leaderboardSnapshotEntry: {
+            deleteMany: async () => undefined,
+            createMany: async () => undefined,
+          },
+        }),
+    );
+    mocks.prisma.leaderboardSnapshotEntry.findUnique.mockResolvedValue(null);
+
+    await getLeaderboardPageData({
+      period: "all_time",
+      metric: "estimated_cost",
+      viewerUserId: "viewer",
+      now,
+    });
+
+    expect(mocks.prisma.usageBucket.groupBy).toHaveBeenCalledTimes(2);
+    for (const [query] of mocks.prisma.usageBucket.groupBy.mock.calls) {
+      expect(query.where).toMatchObject({
+        source: getOfficialToolSourceFilter(),
+      });
+    }
   });
 });

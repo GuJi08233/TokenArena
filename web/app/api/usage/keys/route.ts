@@ -1,8 +1,16 @@
 import { NextResponse } from "next/server";
 
 import { parseJsonBody } from "@/lib/json-body";
+import {
+  createRateLimitResponse,
+  usageKeyCreateRateLimiter,
+} from "@/lib/rate-limit";
 import { getOptionalSession } from "@/lib/session";
-import { createUsageApiKey, listUsageApiKeys } from "@/lib/usage/api-keys";
+import {
+  createUsageApiKey,
+  listUsageApiKeys,
+  UsageApiKeyLimitError,
+} from "@/lib/usage/api-keys";
 import { usageKeyCreateSchema } from "@/lib/usage/contracts";
 
 async function getSessionUserId() {
@@ -30,16 +38,35 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "UNAUTHORIZED" }, { status: 401 });
   }
 
+  const rateLimit = usageKeyCreateRateLimiter.check(userId);
+  if (!rateLimit.allowed) {
+    return createRateLimitResponse(rateLimit);
+  }
+
   const body = await parseJsonBody(request, usageKeyCreateSchema);
 
   if (!body.success) {
     return body.response;
   }
 
-  const result = await createUsageApiKey(userId, body.data.name);
+  try {
+    const result = await createUsageApiKey(userId, body.data.name);
 
-  return NextResponse.json({
-    key: result.apiKey,
-    rawKey: result.rawKey,
-  });
+    return NextResponse.json({
+      key: result.apiKey,
+      rawKey: result.rawKey,
+    });
+  } catch (error) {
+    if (error instanceof UsageApiKeyLimitError) {
+      return NextResponse.json(
+        {
+          error: "API_KEY_LIMIT_REACHED",
+          maxActiveKeys: error.limit,
+        },
+        { status: 409 },
+      );
+    }
+
+    throw error;
+  }
 }

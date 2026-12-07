@@ -8,6 +8,7 @@ import {
 import { prisma } from "@/lib/prisma";
 import { tokenCountToNumber } from "@/lib/token-counts";
 import { formatDateInput } from "@/lib/usage/format";
+import { getOfficialToolSourceFilter } from "@/lib/usage/sources";
 
 const publicBadgeMetrics = [
   "streak",
@@ -353,18 +354,21 @@ async function loadCurrentStreakDays(input: {
       lookbackDays > STREAK_LOOKBACK_MAX_DAYS
         ? null
         : new Date(input.now.getTime() - lookbackDays * DAY_MS);
+    const officialSources = getOfficialToolSourceFilter();
     // react-doctor-disable-next-line react-doctor/async-await-in-loop -- each wider window is only read when the previous one could not settle the streak
     const [bucketRows, sessionRows] = await Promise.all([
       prisma.usageBucket.groupBy({
         by: ["bucketStart"],
         where: {
           userId: input.userId,
+          source: officialSources,
           ...(since ? { bucketStart: { gte: since } } : {}),
         },
       }),
       prisma.usageSession.findMany({
         where: {
           userId: input.userId,
+          source: officialSources,
           ...(since ? { firstMessageAt: { gte: since } } : {}),
         },
         select: { firstMessageAt: true },
@@ -435,12 +439,13 @@ export async function getPublicBadgeData(input: {
 
   const timezone = user.usagePreference?.timezone ?? "UTC";
   const now = new Date();
+  const officialSources = getOfficialToolSourceFilter();
   const [catalog, modelTotals, currentStreakDays, sessionSummary] =
     await Promise.all([
       getPricingCatalog(),
       prisma.usageBucket.groupBy({
         by: ["model"],
-        where: { userId: user.id },
+        where: { userId: user.id, source: officialSources },
         _sum: {
           totalTokens: true,
           inputTokens: true,
@@ -452,7 +457,7 @@ export async function getPublicBadgeData(input: {
       }),
       loadCurrentStreakDays({ userId: user.id, timezone, now }),
       prisma.usageSession.aggregate({
-        where: { userId: user.id },
+        where: { userId: user.id, source: officialSources },
         _sum: {
           activeSeconds: true,
           durationSeconds: true,

@@ -198,7 +198,7 @@ async function incrementBadgeCounts(
     (row) => Prisma.sql`(
       ${row.userId}::text,
       ${row.code}::text,
-      ${row.count}::integer,
+      ${countToPgInteger(row.count)}::integer,
       ${toUtcTimestampLiteral(row.awardedAt)}::timestamp(3)
     )`,
   );
@@ -248,7 +248,9 @@ async function addBadgePointsToSummaries(
   }
 
   const rows = summaries.map((summary) => {
-    const score = summary.score + (pointsByUser.get(summary.userId) ?? 0);
+    const score = countToPgInteger(
+      summary.score + (pointsByUser.get(summary.userId) ?? 0),
+    );
     return Prisma.sql`(
       ${summary.userId}::text,
       ${score}::integer,

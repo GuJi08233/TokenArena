@@ -1,15 +1,11 @@
 import { NextResponse } from "next/server";
 
-import { findUsageApiKeyByRaw } from "@/lib/usage/api-keys";
+import { extractBearerToken, findUsageApiKeyByRaw } from "@/lib/usage/api-keys";
 import { getUsagePreference } from "@/lib/usage/preferences";
 import { schemaVersion } from "@/lib/usage/types";
 
-function getBearerToken(request: Request) {
-  return request.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
-}
-
 export async function GET(request: Request) {
-  const rawKey = getBearerToken(request);
+  const rawKey = extractBearerToken(request);
 
   if (!rawKey) {
     return NextResponse.json({ error: "UNAUTHORIZED" }, { status: 401 });

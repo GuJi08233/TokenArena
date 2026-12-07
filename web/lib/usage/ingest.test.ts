@@ -33,8 +33,13 @@ vi.mock("@/lib/leaderboard/aggregates", () => ({
   recomputeLeaderboardUserDays: mocks.recomputeLeaderboardUserDays,
 }));
 
-import { ingestRequestSchema } from "./contracts";
+import {
+  INGEST_MAX_SESSION_ACTIVE_SECONDS,
+  INGEST_MAX_SESSION_DURATION_SECONDS,
+  ingestRequestSchema,
+} from "./contracts";
 import { deleteUsageDeviceSnapshot, ingestUsagePayload } from "./ingest";
+import { getOfficialToolSourceFilter } from "./sources";
 
 function buildPayload(syncAchievements?: boolean) {
   return ingestRequestSchema.parse({
@@ -124,6 +129,29 @@ describe("ingestUsagePayload", () => {
     expect(mocks.lockAdvisoryKeys.mock.invocationCallOrder[0]).toBeLessThan(
       tx.usageBucket.findMany.mock.invocationCallOrder[0] ?? 0,
     );
+    expect(tx.usageBucket.findMany).toHaveBeenCalledWith({
+      where: {
+        userId: "user-1",
+        deviceId: "dev-1",
+        source: getOfficialToolSourceFilter(),
+      },
+      select: { bucketStart: true },
+    });
+    expect(tx.usageSession.findMany).toHaveBeenCalledWith({
+      where: {
+        userId: "user-1",
+        deviceId: "dev-1",
+        source: getOfficialToolSourceFilter(),
+      },
+      select: { firstMessageAt: true },
+    });
+    // Deletion itself removes all sources (both official and custom) for the device.
+    expect(tx.usageBucket.deleteMany).toHaveBeenCalledWith({
+      where: { userId: "user-1", deviceId: "dev-1" },
+    });
+    expect(tx.usageSession.deleteMany).toHaveBeenCalledWith({
+      where: { userId: "user-1", deviceId: "dev-1" },
+    });
   });
 
   it("persists cache writes in buckets and derives session totals from model usage", async () => {
@@ -249,7 +277,7 @@ describe("ingestUsagePayload", () => {
       durationSeconds: 600,
       activeSeconds: 420,
       messageCount: 8,
-      userMessageCount: 3,
+      userMessageCount: 1,
     };
     const payload = ingestRequestSchema.parse({
       ...buildPayload(false),
@@ -466,6 +494,148 @@ describe("ingestUsagePayload", () => {
       sessionCount: 1,
       deviceId: "device-1234",
     });
+  });
+
+  it("unconditionally recomputes session totalTokens from component fields", async () => {
+    const tx = buildTransactionClient();
+    mocks.prisma.$transaction.mockImplementation(async (callback) =>
+      callback(tx),
+    );
+    const payload = ingestRequestSchema.parse({
+      ...buildPayload(false),
+      sessions: [
+        {
+          source: "codex",
+          projectKey: "project",
+          projectLabel: "Project",
+          sessionHash: "mismatched-total",
+          firstMessageAt: "2026-09-21T10:00:00.000Z",
+          lastMessageAt: "2026-09-21T10:05:00.000Z",
+          durationSeconds: 300,
+          activeSeconds: 120,
+          messageCount: 4,
+          userMessageCount: 2,
+          inputTokens: 100,
+          outputTokens: 50,
+          reasoningTokens: 10,
+          cachedTokens: 20,
+          cacheCreationTokens: 5,
+          totalTokens: 999_999,
+          primaryModel: "gpt-5.4",
+        },
+      ],
+    });
+
+    await ingestUsagePayload({ userId: "user-1", payload });
+    const values = boundValues(tx.$executeRaw);
+
+    expect(values).toContain(BigInt(185));
+    expect(values).not.toContain(BigInt(999_999));
+  });
+
+  it("clamps multi-year session duration and active seconds to server ceilings without failing the batch", async () => {
+    const tx = buildTransactionClient();
+    mocks.prisma.$transaction.mockImplementation(async (callback) =>
+      callback(tx),
+    );
+    const payload = ingestRequestSchema.parse({
+      ...buildPayload(false),
+      sessions: [
+        {
+          source: "qwenpaw",
+          projectKey: "project",
+          projectLabel: "Project",
+          sessionHash: "multi-year-session",
+          firstMessageAt: "2020-01-01T00:00:00.000Z",
+          lastMessageAt: "2026-01-01T00:00:00.000Z",
+          durationSeconds: 2_000_000_000,
+          activeSeconds: 2_000_000_000,
+          messageCount: 10,
+          userMessageCount: 5,
+        },
+      ],
+    });
+
+    await ingestUsagePayload({ userId: "user-1", payload });
+    const values = boundValues(tx.$executeRaw);
+
+    expect(values).toContain(INGEST_MAX_SESSION_DURATION_SECONDS);
+    expect(values).toContain(INGEST_MAX_SESSION_ACTIVE_SECONDS);
+    expect(values).not.toContain(2_000_000_000);
+  });
+
+  it("persists non-official custom sources for personal usage without updating leaderboards", async () => {
+    const tx = buildTransactionClient();
+    mocks.prisma.$transaction.mockImplementation(async (callback) =>
+      callback(tx),
+    );
+    const payload = ingestRequestSchema.parse({
+      ...buildPayload(false),
+      buckets: [
+        {
+          source: "my-custom-script",
+          model: "gpt-5.4",
+          projectKey: "proj-custom",
+          projectLabel: "Custom Project",
+          bucketStart: "2026-12-03T02:00:00.000Z",
+          inputTokens: 10_000,
+          outputTokens: 5_000,
+          reasoningTokens: 0,
+          cachedTokens: 0,
+          cacheCreationTokens: 0,
+          totalTokens: 15_000,
+        },
+      ],
+      sessions: [
+        {
+          source: "my-custom-script",
+          projectKey: "proj-custom",
+          projectLabel: "Custom Project",
+          sessionHash: "custom-session-1",
+          firstMessageAt: "2026-12-03T02:05:00.000Z",
+          lastMessageAt: "2026-12-03T02:10:00.000Z",
+          durationSeconds: 300,
+          activeSeconds: 120,
+          messageCount: 6,
+          userMessageCount: 2,
+          inputTokens: 10_000,
+          outputTokens: 5_000,
+          primaryModel: "gpt-5.4",
+        },
+      ],
+    });
+
+    const result = await ingestUsagePayload({
+      userId: "user-1",
+      apiKeyId: "key-1",
+      payload,
+    });
+
+    // Both bucket and session are persisted for the user's personal /usage view.
+    expect(tx.$executeRaw).toHaveBeenCalledTimes(2);
+    const values = boundValues(tx.$executeRaw);
+    expect(values).toContain("my-custom-script");
+    expect(values).toContain("custom-session-1");
+    expect(result).toEqual({
+      ok: true,
+      bucketCount: 1,
+      sessionCount: 1,
+      deviceId: "device-1234",
+    });
+
+    // Non-official sources do not trigger leaderboard recomputation or snapshot aging.
+    expect(mocks.findExistingSessionStartDates).toHaveBeenCalledWith(tx, {
+      userId: "user-1",
+      deviceId: "device-1234",
+      sessions: [],
+    });
+    expect(mocks.collectAffectedLeaderboardDates).toHaveBeenCalledWith({
+      bucketStarts: [],
+      sessionStarts: [],
+      existingSessionStarts: [],
+    });
+    expect(mocks.recomputeLeaderboardUserDays).not.toHaveBeenCalled();
+    expect(mocks.invalidateLeaderboardSnapshots).not.toHaveBeenCalled();
   });
 
   it("persists muse buckets while ignoring incoming muse sessions", async () => {

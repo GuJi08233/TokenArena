@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
+  usageApiKeyCount: vi.fn(),
   usageApiKeyCreate: vi.fn(),
   usageApiKeyFindMany: vi.fn(),
   usageApiKeyFindFirst: vi.fn(),
@@ -12,6 +13,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@/lib/prisma", () => ({
   prisma: {
     usageApiKey: {
+      count: mocks.usageApiKeyCount,
       create: mocks.usageApiKeyCreate,
       findMany: mocks.usageApiKeyFindMany,
       findFirst: mocks.usageApiKeyFindFirst,
@@ -25,11 +27,14 @@ vi.mock("@/lib/prisma", () => ({
 import {
   createUsageApiKey,
   deleteUsageApiKey,
+  extractBearerToken,
   findUsageApiKeyByRaw,
   generateUsageApiKey,
   hashUsageApiKey,
   listUsageApiKeys,
+  MAX_ACTIVE_USAGE_API_KEYS,
   splitApiKeyPrefix,
+  UsageApiKeyLimitError,
   updateUsageApiKey,
 } from "./api-keys";
 
@@ -61,6 +66,21 @@ describe("usage api keys", () => {
 
   it("extracts the display prefix", () => {
     expect(splitApiKeyPrefix("ta_1234567890abcdef")).toBe("ta_12345678");
+  });
+
+  it("extracts strict Bearer tokens only", () => {
+    const req = (authorization?: string) =>
+      new Request("https://example.com/api/usage/ingest", {
+        headers: authorization ? { authorization } : {},
+      });
+
+    expect(extractBearerToken(req("Bearer ta_abc"))).toBe("ta_abc");
+    expect(extractBearerToken(req("bearer   ta_abc  "))).toBe("ta_abc");
+    expect(extractBearerToken(req("ta_abc"))).toBeNull();
+    expect(extractBearerToken(req("Basic dXNlcjpwYXNz"))).toBeNull();
+    expect(extractBearerToken(req("Bearer "))).toBeNull();
+    expect(extractBearerToken(req("Bearer a b"))).toBeNull();
+    expect(extractBearerToken(req())).toBeNull();
   });
 });
 
@@ -106,6 +126,7 @@ describe("findUsageApiKeyByRaw", () => {
 describe("createUsageApiKey", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.usageApiKeyCount.mockResolvedValue(0);
   });
 
   it("creates a key with trimmed name and returns raw key and record", async () => {
@@ -114,6 +135,9 @@ describe("createUsageApiKey", () => {
 
     const result = await createUsageApiKey("user_123", "  My Key  ");
 
+    expect(mocks.usageApiKeyCount).toHaveBeenCalledWith({
+      where: { userId: "user_123", status: "active" },
+    });
     expect(mocks.usageApiKeyCreate).toHaveBeenCalledWith({
       data: {
         userId: "user_123",
@@ -124,6 +148,15 @@ describe("createUsageApiKey", () => {
     });
     expect(result.rawKey.startsWith("ta_")).toBe(true);
     expect(result.apiKey).toEqual(savedKey);
+  });
+
+  it("rejects creating more than MAX_ACTIVE_USAGE_API_KEYS active keys", async () => {
+    mocks.usageApiKeyCount.mockResolvedValueOnce(MAX_ACTIVE_USAGE_API_KEYS);
+
+    await expect(createUsageApiKey("user_123", "Extra Key")).rejects.toThrow(
+      UsageApiKeyLimitError,
+    );
+    expect(mocks.usageApiKeyCreate).not.toHaveBeenCalled();
   });
 });
 
@@ -177,6 +210,18 @@ describe("updateUsageApiKey", () => {
       data: { name: "Updated", status: undefined },
     });
     expect(result).toEqual(updated);
+  });
+
+  it("rejects re-enabling a disabled key when already at the active key cap", async () => {
+    mocks.usageApiKeyFindFirst.mockResolvedValueOnce(
+      createApiKey({ status: "disabled" }),
+    );
+    mocks.usageApiKeyCount.mockResolvedValueOnce(MAX_ACTIVE_USAGE_API_KEYS);
+
+    await expect(
+      updateUsageApiKey("user_123", "key_123", { status: "active" }),
+    ).rejects.toThrow(UsageApiKeyLimitError);
+    expect(mocks.usageApiKeyUpdate).not.toHaveBeenCalled();
   });
 });
 

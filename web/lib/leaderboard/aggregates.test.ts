@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { getOfficialToolSourceFilter } from "@/lib/usage/sources";
 import {
   ageAllLeaderboardSnapshots,
   collectAffectedLeaderboardDates,
@@ -355,10 +356,12 @@ describe("recomputeLeaderboardUserDays", () => {
     ];
     expect(db.usageBucket.findMany.mock.calls[0][0].where).toEqual({
       userId: "user-1",
+      source: getOfficialToolSourceFilter(),
       OR: ranges.map((range) => ({ bucketStart: range })),
     });
     expect(db.usageSession.findMany.mock.calls[0][0].where).toEqual({
       userId: "user-1",
+      source: getOfficialToolSourceFilter(),
       OR: ranges.map((range) => ({ firstMessageAt: range })),
     });
     expect(
@@ -422,5 +425,21 @@ describe("recomputeLeaderboardUserDays", () => {
     // day1 and day2 have data -> upsert; day3 has no data -> deleteMany
     expect(db.leaderboardUserDay.upsert).toHaveBeenCalledTimes(2);
     expect(db.leaderboardUserDay.deleteMany).toHaveBeenCalledTimes(1);
+    expect(db.usageBucket.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          userId: "user-1",
+          source: getOfficialToolSourceFilter(),
+        }),
+      }),
+    );
+    expect(db.usageSession.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          userId: "user-1",
+          source: getOfficialToolSourceFilter(),
+        }),
+      }),
+    );
   });
 });

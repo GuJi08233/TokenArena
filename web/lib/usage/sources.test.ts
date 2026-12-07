@@ -1,10 +1,14 @@
 import { describe, expect, it } from "vitest";
+import { SUPPORTED_TOOLS } from "@/lib/landing/supported-tools";
 import { dashboardQuerySchema, ingestRequestSchema } from "./contracts";
 import {
+  getOfficialToolSourceFilter,
   getUsageSourceFilter,
   getUsageSourceLabel,
+  isOfficialToolSource,
   isTokenOnlyUsageSource,
   normalizeUsageSource,
+  OFFICIAL_TOOL_SOURCES,
 } from "./sources";
 import { schemaVersion } from "./types";
 
@@ -62,5 +66,20 @@ describe("Snow read-side grouping", () => {
     expect(isTokenOnlyUsageSource("codex")).toBe(false);
     expect(isTokenOnlyUsageSource("claude-code")).toBe(false);
     expect(isTokenOnlyUsageSource("snow-app")).toBe(false);
+  });
+
+  it("derives OFFICIAL_TOOL_SOURCES directly from SUPPORTED_TOOLS", () => {
+    expect(OFFICIAL_TOOL_SOURCES).toEqual(
+      SUPPORTED_TOOLS.map((tool) => tool.id),
+    );
+    expect(getOfficialToolSourceFilter()).toEqual({
+      in: [...OFFICIAL_TOOL_SOURCES],
+    });
+    for (const tool of SUPPORTED_TOOLS) {
+      expect(isOfficialToolSource(tool.id)).toBe(true);
+    }
+    for (const custom of ["", "custom-bot", "my-script", "seed", "unknown"]) {
+      expect(isOfficialToolSource(custom)).toBe(false);
+    }
   });
 });

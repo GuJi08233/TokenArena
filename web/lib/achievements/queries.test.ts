@@ -43,7 +43,10 @@ vi.mock("@/lib/usage/preferences", () => ({
 }));
 vi.mock("@/lib/prisma", () => ({ prisma: mocks.prisma }));
 
+import { PG_INTEGER_MAX } from "@/lib/token-counts";
+import { getOfficialToolSourceFilter } from "@/lib/usage/sources";
 import {
+  buildAllTimeMetrics,
   getAchievementNotificationData,
   getAchievementsPageData,
   getArenaSummaryForProfile,
@@ -148,6 +151,19 @@ describe("getArenaSummaryForProfile", () => {
     });
     expect(mocks.prisma.userAchievement.findFirst).not.toHaveBeenCalled();
     expectReadOnlyProfile();
+  });
+
+  it("clamps overflowing arena score sums to PostgreSQL 32-bit integer range", async () => {
+    mocks.prisma.userArenaSummary.findUnique.mockResolvedValue(null);
+    mocks.prisma.userAchievement.findMany.mockResolvedValue([
+      { code: "leaderboard_all_time_first", awardCount: 100_000_000 },
+    ]);
+
+    expect(await getArenaSummaryForProfile("user-1")).toEqual({
+      score: PG_INTEGER_MAX,
+      level: 10,
+      totalActiveDays: null,
+    });
   });
 
   it("returns the initial level when no achievements have been awarded", async () => {
@@ -290,6 +306,7 @@ describe("achievement synchronization", () => {
 
     expect(rawStatements()).toHaveLength(1);
     expect(mocks.prisma.achievementAward.createMany).not.toHaveBeenCalled();
+    expect(mocks.tx.achievementAward.createMany).not.toHaveBeenCalled();
     expect(mocks.tx.userArenaSummary.upsert).toHaveBeenCalledOnce();
   });
 
@@ -304,47 +321,121 @@ describe("achievement synchronization", () => {
     );
   });
 
-  it("writes a long backlog of awards in chunks outside the transaction", async () => {
+  it("aggregates multi-step backlogs into one bounded award per code inside the locked transaction", async () => {
     // 2,500 steps of the 10M-token achievement, plus its larger siblings.
     useUsage(25_000_000_000);
 
     await synchronizeAchievementsForUser("user-1", "ingest");
 
-    const chunks: Array<{
-      data: Array<{ code: string }>;
-      skipDuplicates: boolean;
-    }> = mocks.prisma.achievementAward.createMany.mock.calls.map(
-      ([input]) => input,
+    // Awards must never be written outside the advisory-locked transaction,
+    // otherwise concurrent syncs can insert overlapping range keys.
+    expect(mocks.prisma.achievementAward.createMany).not.toHaveBeenCalled();
+    expect(mocks.tx.achievementAward.createMany).toHaveBeenCalledOnce();
+    expect(mocks.tx.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(
+      mocks.tx.achievementAward.createMany.mock.invocationCallOrder[0],
     );
-    expect(chunks.length).toBeGreaterThanOrEqual(3);
-    for (const chunk of chunks) {
-      expect(chunk.data.length).toBeLessThanOrEqual(1_000);
-      expect(chunk.skipDuplicates).toBe(true);
-    }
-    expect(
-      chunks.reduce(
-        (count, chunk) =>
-          count +
-          chunk.data.filter((award) => award.code === "tokens_100k").length,
-        0,
-      ),
-    ).toBe(2_500);
-    // The transaction only adds awards that became due after the draft.
-    expect(mocks.tx.achievementAward.createMany).not.toHaveBeenCalled();
+    const [call] = mocks.tx.achievementAward.createMany.mock.calls as Array<
+      [
+        {
+          data: Array<{
+            code: string;
+            pointsAwarded: number;
+            dedupeKey: string;
+          }>;
+          skipDuplicates: boolean;
+        },
+      ]
+    >;
+    expect(call[0].skipDuplicates).toBe(true);
+    const tokenAwards = call[0].data.filter(
+      (award) => award.code === "tokens_100k",
+    );
+    expect(tokenAwards).toEqual([
+      expect.objectContaining({
+        code: "tokens_100k",
+        dedupeKey: "user-1:tokens_100k:step:1-2500",
+        pointsAwarded: 25_000,
+      }),
+    ]);
   });
 
-  it("adds awards that became due between the draft and the lock", async () => {
-    // The draft saw `first_sync` as already awarded; under the lock it is not.
-    mocks.prisma.userAchievement.findMany.mockResolvedValueOnce([
-      storedRow("first_sync", 1),
-    ]);
-
+  it("loads only official tool sources when synchronizing achievements", async () => {
     await synchronizeAchievementsForUser("user-1", "ingest");
 
+    expect(mocks.prisma.usageBucket.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          userId: "user-1",
+          source: getOfficialToolSourceFilter(),
+        },
+      }),
+    );
+    expect(mocks.prisma.usageSession.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          userId: "user-1",
+          source: getOfficialToolSourceFilter(),
+        },
+      }),
+    );
+  });
+
+  it("excludes non-official bucket sources in buildAllTimeMetrics", () => {
+    const metrics = buildAllTimeMetrics({
+      timezone: "UTC",
+      buckets: [
+        {
+          bucketStart: FIRST_SYNC_AT,
+          totalTokens: BigInt(1_000),
+          inputTokens: BigInt(1_000),
+          outputTokens: BigInt(0),
+          reasoningTokens: BigInt(0),
+          cachedTokens: BigInt(0),
+          cacheCreationTokens: BigInt(0),
+          model: "gpt-5.4",
+          source: "codex",
+          projectKey: "project-a",
+          deviceId: "device-1",
+        },
+        {
+          bucketStart: FIRST_SYNC_AT,
+          totalTokens: BigInt(999_999_999),
+          inputTokens: BigInt(999_999_999),
+          outputTokens: BigInt(0),
+          reasoningTokens: BigInt(0),
+          cachedTokens: BigInt(0),
+          cacheCreationTokens: BigInt(0),
+          model: "gpt-5.4",
+          source: "my-custom-uploader",
+          projectKey: "project-b",
+          deviceId: "device-2",
+        },
+      ],
+      sessions: [],
+      following: [],
+      followers: [],
+      publicProfileEnabled: true,
+      publicProfileUpdatedAt: null,
+      catalog: null,
+    });
+
+    expect(metrics.totalTokens).toBe(1_000);
+    expect(metrics.toolTimeline).toEqual([
+      { key: "codex", at: FIRST_SYNC_AT.toISOString() },
+    ]);
+  });
+
+  it("writes newly due awards inside the locked transaction", async () => {
+    await synchronizeAchievementsForUser("user-1", "ingest");
+
+    expect(mocks.prisma.achievementAward.createMany).not.toHaveBeenCalled();
     expect(mocks.tx.achievementAward.createMany).toHaveBeenCalledWith({
       data: [expect.objectContaining({ code: "first_sync" })],
       skipDuplicates: true,
     });
+    expect(mocks.tx.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(
+      mocks.tx.achievementAward.createMany.mock.invocationCallOrder[0],
+    );
   });
 
   it("bounds the transaction with TRANSACTION_TIMEOUT", async () => {

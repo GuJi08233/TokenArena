@@ -1,13 +1,20 @@
+import { countToPgInteger } from "@/lib/token-counts";
 import type {
   AchievementAwardSource,
   Prisma,
 } from "../../generated/prisma/client";
 import type { AchievementCode, AchievementStatus } from "./types";
 
+/**
+ * Hard ceiling on cumulative steps awarded for any single `threshold_step`
+ * achievement. Keeps both `awardCount` and Arena score well within PostgreSQL
+ * 32-bit `integer` bounds while leaving room far beyond Lv.10.
+ */
+export const MAX_THRESHOLD_STEP_AWARDS = 10_000;
+
 type RepeatRule =
   | { mode: "once" }
   | { mode: "threshold_step" }
-  | { mode: "recross" }
   | { mode: "external" };
 
 type StoredAchievementState = {
@@ -37,27 +44,14 @@ export type PlannedAchievementAward = {
 /**
  * How often each achievement can be awarded.
  *
- * Social thresholds (`following_10`, `followers_10`, `mutual_*`) fall under
- * the default `once`. As `recross` awards, unfollowing and following again
- * re-issued them on demand: anyone could farm points, or farm them for
- * someone else from a few extra accounts.
+ * Social, streak, craft (`reasoning_*`, `cache_*`, `project_focus_*`), and
+ * all-time rank achievements all fall under the default `once`. As `recross`
+ * awards, repeating `POST` + `DELETE /api/usage/ingest`, toggling profile
+ * visibility, or unfollowing and following again re-issued them on demand to
+ * farm Arena points indefinitely.
  */
 function getRepeatRule(code: AchievementCode): RepeatRule {
   switch (code) {
-    case "streak_3":
-    case "streak_7":
-    case "streak_14":
-    case "streak_30":
-    case "reasoning_25":
-    case "reasoning_40":
-    case "cache_15":
-    case "cache_30":
-    case "project_focus_70":
-    case "project_focus_90":
-    case "leaderboard_all_time_top100":
-    case "leaderboard_all_time_top10":
-    case "leaderboard_all_time_first":
-      return { mode: "recross" };
     case "leaderboard_day_top50":
     case "leaderboard_week_top50":
     case "leaderboard_month_top50":
@@ -100,6 +94,8 @@ function createAward(input: {
   source: AchievementAwardSource;
   dedupeKey: string;
   status: AchievementStatus;
+  pointsAwarded?: number;
+  context?: Record<string, number | string>;
 }): PlannedAchievementAward {
   return {
     userId: input.userId,
@@ -107,13 +103,14 @@ function createAward(input: {
     awardedAt: input.awardedAt,
     source: input.source,
     dedupeKey: input.dedupeKey,
-    pointsAwarded: input.status.points,
+    pointsAwarded: countToPgInteger(input.pointsAwarded ?? input.status.points),
     progressValue: input.status.progress.current,
     thresholdValue: input.status.progress.target,
     context: {
       current: input.status.progress.current,
       target: input.status.progress.target,
       unit: input.status.progress.unit,
+      ...(input.context ?? {}),
     },
   };
 }
@@ -124,7 +121,7 @@ function cloneRecord(
 ): StoredAchievementRecord {
   return {
     code,
-    awardCount: record?.awardCount ?? 0,
+    awardCount: Math.max(0, countToPgInteger(record?.awardCount ?? 0)),
     firstAwardedAt: record?.firstAwardedAt ?? null,
     lastAwardedAt: record?.lastAwardedAt ?? null,
     state: record?.state ?? null,
@@ -171,64 +168,48 @@ export function buildAchievementAwardPlan(input: {
     }
 
     if (rule.mode === "threshold_step") {
-      const currentStep = Math.floor(
-        status.progress.current / status.progress.target,
-      );
+      const rawStep =
+        status.progress.target > 0 && Number.isFinite(status.progress.current)
+          ? Math.floor(
+              Math.max(0, status.progress.current) / status.progress.target,
+            )
+          : 0;
+      const currentStep = Math.min(MAX_THRESHOLD_STEP_AWARDS, rawStep);
 
       if (currentStep > record.awardCount) {
-        for (
-          let stepIndex = record.awardCount + 1;
-          stepIndex <= currentStep;
-          stepIndex += 1
-        ) {
-          const awardedAt =
-            stepIndex === 1 && status.unlockedAt
-              ? status.unlockedAt
-              : input.evaluatedAt;
-          awards.push(
-            createAward({
-              userId: input.userId,
-              code: status.code,
-              awardedAt,
-              source: input.source,
-              dedupeKey: `${input.userId}:${status.code}:step:${stepIndex}`,
-              status,
-            }),
-          );
-        }
-        record.awardCount = currentStep;
-        record.firstAwardedAt =
-          record.firstAwardedAt ?? status.unlockedAt ?? input.evaluatedAt;
-        record.lastAwardedAt = input.evaluatedAt;
-      }
-    }
+        const fromStep = record.awardCount + 1;
+        const stepsAwarded = currentStep - record.awardCount;
+        const awardedAt =
+          fromStep === 1 && stepsAwarded === 1 && status.unlockedAt
+            ? status.unlockedAt
+            : input.evaluatedAt;
+        // Emit one aggregated delta row per synchronization instead of one row
+        // per step so a large jump stays O(1) in heap and database writes.
+        const dedupeKey =
+          stepsAwarded === 1
+            ? `${input.userId}:${status.code}:step:${currentStep}`
+            : `${input.userId}:${status.code}:step:${fromStep}-${currentStep}`;
 
-    if (rule.mode === "recross") {
-      const lastQualified =
-        record.state?.lastQualified ??
-        (record.awardCount > 0 && status.isQualifiedNow);
-
-      if (status.isQualifiedNow && !lastQualified) {
-        const nextIndex = record.awardCount + 1;
-        const awardedAt = status.unlockedAt ?? input.evaluatedAt;
         awards.push(
           createAward({
             userId: input.userId,
             code: status.code,
             awardedAt,
             source: input.source,
-            dedupeKey: `${input.userId}:${status.code}:award:${nextIndex}`,
+            dedupeKey,
             status,
+            pointsAwarded: status.points * stepsAwarded,
+            context:
+              stepsAwarded > 1
+                ? { fromStep, toStep: currentStep, stepsAwarded }
+                : undefined,
           }),
         );
-        record.awardCount = nextIndex;
-        record.firstAwardedAt = record.firstAwardedAt ?? awardedAt;
-        record.lastAwardedAt = awardedAt;
+        record.awardCount = currentStep;
+        record.firstAwardedAt =
+          record.firstAwardedAt ?? status.unlockedAt ?? input.evaluatedAt;
+        record.lastAwardedAt = input.evaluatedAt;
       }
-
-      record.state = {
-        lastQualified: status.isQualifiedNow,
-      };
     }
 
     if (

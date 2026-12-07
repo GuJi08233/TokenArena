@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   buildAchievementAwardPlan,
+  MAX_THRESHOLD_STEP_AWARDS,
   mergeAchievementRecords,
   type StoredAchievementRecord,
 } from "./records";
@@ -79,67 +80,138 @@ describe("buildAchievementAwardPlan", () => {
     });
   });
 
-  it("re-awards recross badges only when the user qualifies again after dropping below the threshold", () => {
-    const dropped = buildAchievementAwardPlan({
+  it("emits a single bounded delta award for huge threshold_step jumps instead of looping per step", () => {
+    // 5e14 tokens / 1e7 target = 50,000,000 raw steps; must stay O(1) and cap at MAX_THRESHOLD_STEP_AWARDS.
+    const plan = buildAchievementAwardPlan({
       userId: "user_1",
       evaluatedAt: "2026-04-01T00:00:00.000Z",
       source: "ingest",
       statuses: [
         createStatus({
-          code: "streak_7",
-          unlocked: false,
-          isQualifiedNow: false,
-          unlockedAt: null,
+          code: "tokens_100k",
+          points: 10,
           progress: {
-            current: 2,
-            target: 7,
-            ratio: 2 / 7,
-            unit: "days",
+            current: 500_000_000_000_000,
+            target: 10_000_000,
+            ratio: 1,
+            unit: "tokens",
           },
         }),
       ],
-      records: [
-        createRecord({
-          code: "streak_7",
-          awardCount: 1,
-          state: { lastQualified: true },
-        }),
-      ],
+      records: [],
     });
 
-    expect(dropped.awards).toHaveLength(0);
-    expect(dropped.records.get("streak_7")?.state).toEqual({
-      lastQualified: false,
+    expect(plan.awards).toHaveLength(1);
+    expect(plan.awards[0]).toMatchObject({
+      code: "tokens_100k",
+      dedupeKey: `user_1:tokens_100k:step:1-${MAX_THRESHOLD_STEP_AWARDS}`,
+      pointsAwarded: 10 * MAX_THRESHOLD_STEP_AWARDS,
+      context: {
+        current: 500_000_000_000_000,
+        target: 10_000_000,
+        unit: "tokens",
+        fromStep: 1,
+        toStep: MAX_THRESHOLD_STEP_AWARDS,
+        stepsAwarded: MAX_THRESHOLD_STEP_AWARDS,
+      },
+    });
+    expect(plan.records.get("tokens_100k")).toMatchObject({
+      awardCount: MAX_THRESHOLD_STEP_AWARDS,
+      lastAwardedAt: "2026-04-01T00:00:00.000Z",
     });
 
-    const requalified = buildAchievementAwardPlan({
+    // Once capped, further uploads emit nothing.
+    const nextPlan = buildAchievementAwardPlan({
       userId: "user_1",
       evaluatedAt: "2026-04-02T00:00:00.000Z",
       source: "ingest",
       statuses: [
         createStatus({
-          code: "streak_7",
+          code: "tokens_100k",
+          points: 10,
           progress: {
-            current: 7,
-            target: 7,
+            current: 900_000_000_000_000,
+            target: 10_000_000,
             ratio: 1,
-            unit: "days",
+            unit: "tokens",
           },
-          unlockedAt: "2026-04-02T00:00:00.000Z",
         }),
       ],
       records: [
-        dropped.records.get("streak_7") ?? createRecord({ code: "streak_7" }),
+        plan.records.get("tokens_100k") ??
+          createRecord({ code: "tokens_100k" }),
       ],
     });
 
-    expect(requalified.awards.map((award) => award.dedupeKey)).toEqual([
-      "user_1:streak_7:award:2",
-    ]);
-    expect(requalified.records.get("streak_7")).toMatchObject({
-      awardCount: 2,
-      state: { lastQualified: true },
-    });
+    expect(nextPlan.awards).toHaveLength(0);
+    expect(nextPlan.records.get("tokens_100k")?.awardCount).toBe(
+      MAX_THRESHOLD_STEP_AWARDS,
+    );
+  });
+
+  it("awards streak, craft, and all-time rank badges once so POST+DELETE cannot farm score", () => {
+    for (const code of [
+      "streak_3",
+      "streak_7",
+      "streak_14",
+      "streak_30",
+      "reasoning_25",
+      "reasoning_40",
+      "cache_15",
+      "cache_30",
+      "project_focus_70",
+      "project_focus_90",
+      "leaderboard_all_time_top100",
+      "leaderboard_all_time_top10",
+      "leaderboard_all_time_first",
+    ] as const) {
+      const first = buildAchievementAwardPlan({
+        userId: "user_1",
+        evaluatedAt: "2026-04-01T00:00:00.000Z",
+        source: "ingest",
+        statuses: [createStatus({ code })],
+        records: [],
+      });
+
+      expect(first.awards.map((award) => award.dedupeKey)).toEqual([
+        `user_1:${code}:award:1`,
+      ]);
+      expect(first.records.get(code)).toMatchObject({ awardCount: 1 });
+
+      // Drop below threshold (e.g., DELETE /api/usage/ingest), then re-qualify.
+      const dropped = buildAchievementAwardPlan({
+        userId: "user_1",
+        evaluatedAt: "2026-04-02T00:00:00.000Z",
+        source: "ingest",
+        statuses: [
+          createStatus({
+            code,
+            unlocked: false,
+            isQualifiedNow: false,
+            unlockedAt: null,
+          }),
+        ],
+        records: [first.records.get(code) ?? createRecord({ code })],
+      });
+      expect(dropped.awards).toHaveLength(0);
+
+      const requalified = buildAchievementAwardPlan({
+        userId: "user_1",
+        evaluatedAt: "2026-04-03T00:00:00.000Z",
+        source: "ingest",
+        statuses: [createStatus({ code })],
+        records: [
+          createRecord({
+            code,
+            awardCount: 1,
+            state: { lastQualified: false },
+          }),
+        ],
+      });
+
+      expect(requalified.awards).toHaveLength(0);
+      expect(requalified.records.get(code)).toMatchObject({ awardCount: 1 });
+    }
   });
 
   it("awards a social threshold once, however often it is re-crossed", () => {

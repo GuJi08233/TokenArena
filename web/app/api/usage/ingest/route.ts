@@ -2,7 +2,12 @@ import { after, NextResponse } from "next/server";
 
 import { synchronizeAchievementsInBackground } from "@/lib/achievements/queries";
 import { readJsonBody } from "@/lib/json-body";
-import { findUsageApiKeyByRaw } from "@/lib/usage/api-keys";
+import {
+  createRateLimitResponse,
+  ingestDeleteRateLimiter,
+  ingestPostRateLimiter,
+} from "@/lib/rate-limit";
+import { extractBearerToken, findUsageApiKeyByRaw } from "@/lib/usage/api-keys";
 import {
   INGEST_MAX_PAYLOAD_BYTES,
   ingestRequestSchema,
@@ -13,12 +18,8 @@ import {
   ingestUsagePayload,
 } from "@/lib/usage/ingest";
 
-function getBearerToken(request: Request) {
-  return request.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
-}
-
 async function getAuthenticatedApiKey(request: Request) {
-  const rawKey = getBearerToken(request);
+  const rawKey = extractBearerToken(request);
 
   if (!rawKey) {
     return null;
@@ -32,6 +33,11 @@ export async function POST(request: Request) {
 
   if (!apiKey) {
     return NextResponse.json({ error: "UNAUTHORIZED" }, { status: 401 });
+  }
+
+  const rateLimit = ingestPostRateLimiter.check(apiKey.userId);
+  if (!rateLimit.allowed) {
+    return createRateLimitResponse(rateLimit);
   }
 
   const body = await readJsonBody(request, INGEST_MAX_PAYLOAD_BYTES);
@@ -77,6 +83,11 @@ export async function DELETE(request: Request) {
 
   if (!apiKey) {
     return NextResponse.json({ error: "UNAUTHORIZED" }, { status: 401 });
+  }
+
+  const rateLimit = ingestDeleteRateLimiter.check(apiKey.userId);
+  if (!rateLimit.allowed) {
+    return createRateLimitResponse(rateLimit);
   }
 
   const url = new URL(request.url);

@@ -83,6 +83,8 @@ describe("getActivityHeatmap365", () => {
     const [statement] = mocks.queryRaw.mock.calls[0];
     expect(statement.sql).toContain('JOIN "UsageSession"');
     expect(statement.sql).toContain('JOIN "UsageBucket"');
+    expect(statement.sql).toContain('s."source" IN');
+    expect(statement.sql).toContain('b."source" IN');
     expect(statement.sql).toContain("UNION ALL");
     expect(statement.sql).toContain('s."firstMessageAt" <=');
     expect(statement.sql).toContain('b."bucketStart" <=');

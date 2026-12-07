@@ -147,7 +147,7 @@ describe.skipIf(!VERIFY_URL)("achievements against a real database", () => {
       await prisma.achievementAward.count({
         where: { userId: USER_ID, code: "tokens_100k" },
       }),
-    ).toBe(2_500);
+    ).toBe(1);
 
     const summary = await prisma.userArenaSummary.findUnique({
       where: { userId: USER_ID },

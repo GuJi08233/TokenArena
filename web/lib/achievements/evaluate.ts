@@ -1,3 +1,4 @@
+import { countToPgInteger } from "@/lib/token-counts";
 import type { UsageShareCardPersona } from "@/lib/usage/share-card";
 import { getArenaLevelFromScore } from "./arena-level";
 import { achievementDefinitionMap } from "./catalog";
@@ -763,9 +764,11 @@ export function buildAchievementsPageDataFromStatuses(input: {
   const { metrics, achievements } = input;
   const unlocked = achievements.filter((achievement) => achievement.unlocked);
   const locked = achievements.filter((achievement) => !achievement.unlocked);
-  const score = unlocked.reduce(
-    (sum, achievement) => sum + achievement.points * achievement.awardCount,
-    0,
+  const score = countToPgInteger(
+    unlocked.reduce(
+      (sum, achievement) => sum + achievement.points * achievement.awardCount,
+      0,
+    ),
   );
   const level = getArenaLevelFromScore(score);
   const sections: AchievementCategorySection[] = achievementCategories.map(

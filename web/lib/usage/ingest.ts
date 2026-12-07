@@ -16,8 +16,16 @@ import { toUtcTimestampLiteral } from "@/lib/sql-timestamp";
 import { tokenCountToBigInt } from "@/lib/token-counts";
 import { getTransactionTimeoutMs } from "@/lib/transaction-timeout";
 import { Prisma } from "../../generated/prisma/client";
-import type { ingestRequestSchema } from "./contracts";
-import { isTokenOnlyUsageSource } from "./sources";
+import {
+  INGEST_MAX_SESSION_ACTIVE_SECONDS,
+  INGEST_MAX_SESSION_DURATION_SECONDS,
+  type ingestRequestSchema,
+} from "./contracts";
+import {
+  getOfficialToolSourceFilter,
+  isOfficialToolSource,
+  isTokenOnlyUsageSource,
+} from "./sources";
 
 type IngestPayload = ReturnType<typeof ingestRequestSchema.parse>;
 type UsageWriteClient = Pick<
@@ -161,15 +169,14 @@ function normalizeSessionUsage(
     },
   );
 
-  const hasExplicitUsage =
+  const hasExplicitComponentUsage =
     session.inputTokens !== undefined ||
     session.outputTokens !== undefined ||
     session.reasoningTokens !== undefined ||
     session.cachedTokens !== undefined ||
-    session.cacheCreationTokens !== undefined ||
-    session.totalTokens !== undefined;
+    session.cacheCreationTokens !== undefined;
 
-  if (!aggregatedFromModels && !hasExplicitUsage) {
+  if (!aggregatedFromModels && !hasExplicitComponentUsage) {
     return null;
   }
 
@@ -194,13 +201,13 @@ function normalizeSessionUsage(
   const reasoningTokens = session.reasoningTokens ?? 0;
   const cachedTokens = session.cachedTokens ?? 0;
   const cacheCreationTokens = session.cacheCreationTokens ?? 0;
+  // Never trust client-reported session.totalTokens: derive from components.
   const totalTokens =
-    session.totalTokens ??
     inputTokens +
-      outputTokens +
-      reasoningTokens +
-      cachedTokens +
-      cacheCreationTokens;
+    outputTokens +
+    reasoningTokens +
+    cachedTokens +
+    cacheCreationTokens;
   const primaryModel = session.primaryModel ?? "";
   const match =
     primaryModel && totalTokens > 0
@@ -244,11 +251,19 @@ function normalizeSessionTiming(session: IngestPayload["sessions"][number]) {
         1000,
     ),
   );
-  const durationSeconds = Math.min(session.durationSeconds, spanSeconds);
+  const durationSeconds = Math.min(
+    session.durationSeconds,
+    spanSeconds,
+    INGEST_MAX_SESSION_DURATION_SECONDS,
+  );
 
   return {
     durationSeconds,
-    activeSeconds: Math.min(session.activeSeconds, durationSeconds),
+    activeSeconds: Math.min(
+      session.activeSeconds,
+      durationSeconds,
+      INGEST_MAX_SESSION_ACTIVE_SECONDS,
+    ),
   };
 }
 
@@ -543,11 +558,13 @@ export async function deleteUsageDeviceSnapshot(
   return prisma.$transaction(
     async (tx) => {
       await lockUserUsage(tx, input.userId);
+      const officialSources = getOfficialToolSourceFilter();
       const [existingBuckets, existingSessions] = await Promise.all([
         tx.usageBucket.findMany({
           where: {
             userId: input.userId,
             deviceId: input.deviceId,
+            source: officialSources,
           },
           select: {
             bucketStart: true,
@@ -557,6 +574,7 @@ export async function deleteUsageDeviceSnapshot(
           where: {
             userId: input.userId,
             deviceId: input.deviceId,
+            source: officialSources,
           },
           select: {
             firstMessageAt: true,
@@ -635,10 +653,17 @@ export async function ingestUsagePayload(input: IngestUsagePayloadInput) {
         });
       }
 
+      const officialBuckets = input.payload.buckets.filter((bucket) =>
+        isOfficialToolSource(bucket.source),
+      );
+      const officialSessions = sessions.filter((session) =>
+        isOfficialToolSource(session.source),
+      );
+
       const existingSessionStarts = await findExistingSessionStartDates(tx, {
         userId: input.userId,
         deviceId: input.payload.device.deviceId,
-        sessions: sessions.map((session) => ({
+        sessions: officialSessions.map((session) => ({
           source: session.source,
           sessionHash: session.sessionHash,
         })),
@@ -648,8 +673,10 @@ export async function ingestUsagePayload(input: IngestUsagePayloadInput) {
       await upsertSessions(tx, input, sessions, catalog);
 
       const affectedDates = collectAffectedLeaderboardDates({
-        bucketStarts: input.payload.buckets.map((bucket) => bucket.bucketStart),
-        sessionStarts: sessions.map((session) => session.firstMessageAt),
+        bucketStarts: officialBuckets.map((bucket) => bucket.bucketStart),
+        sessionStarts: officialSessions.map(
+          (session) => session.firstMessageAt,
+        ),
         existingSessionStarts,
       });
 

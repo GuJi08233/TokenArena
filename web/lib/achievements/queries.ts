@@ -21,7 +21,11 @@ import { resolveDashboardRange } from "@/lib/usage/date-range";
 import { formatDateInput } from "@/lib/usage/format";
 import { getUsagePreference } from "@/lib/usage/preferences";
 import type { UsageShareCardPersona } from "@/lib/usage/share-card";
-import { normalizeUsageSource } from "@/lib/usage/sources";
+import {
+  getOfficialToolSourceFilter,
+  isOfficialToolSource,
+  normalizeUsageSource,
+} from "@/lib/usage/sources";
 import {
   type AchievementAwardSource,
   Prisma,
@@ -209,8 +213,11 @@ export function buildAllTimeMetrics(input: {
   let totalTokens = 0;
   let totalActiveSeconds = 0;
   let totalEstimatedCostUsd = 0;
+  const officialBuckets = input.buckets.filter((bucket) =>
+    isOfficialToolSource(bucket.source),
+  );
 
-  for (const bucket of input.buckets) {
+  for (const bucket of officialBuckets) {
     const at = bucket.bucketStart.toISOString();
     const normalized = {
       totalTokens: tokenCountToNumber(bucket.totalTokens),
@@ -322,7 +329,7 @@ export function buildAllTimeMetrics(input: {
   let lastRecentBucketAt: string | null = null;
   let lastRecentSessionAt: string | null = null;
 
-  for (const bucket of input.buckets) {
+  for (const bucket of officialBuckets) {
     const timestamp = bucket.bucketStart.getTime();
     if (
       timestamp < recentRange.from.getTime() ||
@@ -471,7 +478,10 @@ async function loadAchievementMetrics(userId: string) {
         },
       }),
       prisma.usageBucket.findMany({
-        where: { userId },
+        where: {
+          userId,
+          source: getOfficialToolSourceFilter(),
+        },
         select: {
           bucketStart: true,
           totalTokens: true,
@@ -488,7 +498,10 @@ async function loadAchievementMetrics(userId: string) {
         orderBy: { bucketStart: "asc" },
       }),
       prisma.usageSession.findMany({
-        where: { userId },
+        where: {
+          userId,
+          source: getOfficialToolSourceFilter(),
+        },
         select: {
           firstMessageAt: true,
           activeSeconds: true,
@@ -556,29 +569,6 @@ function toAchievementAwardRow(award: PlannedAchievementAward) {
   };
 }
 
-const AWARD_INSERT_CHUNK_SIZE = 1_000;
-
-/**
- * Write planned awards to the ledger ahead of the counter transaction.
- *
- * A first synchronization of a long history can plan thousands of awards.
- * Inside the transaction they could push it past its timeout, after which
- * nothing was recorded and every later attempt planned the same backlog. The
- * ledger is keyed by `dedupeKey`, so autocommit chunks are idempotent: a retry,
- * or a concurrent pass for the same user, only skips existing rows.
- */
-async function insertAchievementAwards(awards: PlannedAchievementAward[]) {
-  for (let start = 0; start < awards.length; start += AWARD_INSERT_CHUNK_SIZE) {
-    // react-doctor-disable-next-line react-doctor/async-await-in-loop -- one chunk at a time, so a backfill cannot take every pooled connection
-    await prisma.achievementAward.createMany({
-      data: awards
-        .slice(start, start + AWARD_INSERT_CHUNK_SIZE)
-        .map(toAchievementAwardRow),
-      skipDuplicates: true,
-    });
-  }
-}
-
 function isSameAchievementRecord(
   next: StoredAchievementRecord,
   stored: StoredAchievementRecord,
@@ -627,7 +617,7 @@ async function upsertAchievementRecords(
   const rows = records.map(
     (record) => Prisma.sql`(
       ${record.code}::text,
-      ${record.awardCount}::integer,
+      ${countToPgInteger(record.awardCount)}::integer,
       ${record.firstAwardedAt === null ? null : toUtcTimestampLiteral(record.firstAwardedAt)}::timestamp(3),
       ${record.lastAwardedAt === null ? null : toUtcTimestampLiteral(record.lastAwardedAt)}::timestamp(3),
       ${record.state === null ? null : JSON.stringify(record.state)}::jsonb
@@ -657,12 +647,14 @@ async function upsertAchievementRecords(
 }
 
 /**
- * Re-plan under the user's lock, then write counts and the summary together.
+ * Plan and persist awards, counts, and the summary atomically under the user's
+ * advisory lock.
  *
- * Leaderboard finalization increments the same counts and score while holding
- * the same lock, so neither side can write values computed before the other
- * committed. The summary shares the counts' timestamp, which tells a profile
- * view the stored score is current.
+ * `buildAchievementAwardPlan` emits at most one delta row per achievement code,
+ * so writing the ledger inside the locked transaction is always O(1) and keeps
+ * range-keyed `threshold_step` awards strictly atomic with `user_achievement`
+ * counts and `user_arena_summary` scores. Leaderboard finalization uses the
+ * same lock, so neither side can overwrite the other.
  */
 async function writeAchievementState(input: {
   userId: string;
@@ -670,7 +662,6 @@ async function writeAchievementState(input: {
   statuses: AchievementStatus[];
   source: AchievementAwardSource;
   evaluatedAt: string;
-  insertedAwardKeys: Set<string>;
 }) {
   const now = new Date();
 
@@ -689,14 +680,10 @@ async function writeAchievementState(input: {
         statuses: input.statuses,
         records: stored,
       });
-      // Usually empty: only awards a concurrent change made newly due.
-      const lateAwards = plan.awards.filter(
-        (award) => !input.insertedAwardKeys.has(award.dedupeKey),
-      );
 
-      if (lateAwards.length > 0) {
+      if (plan.awards.length > 0) {
         await tx.achievementAward.createMany({
-          data: lateAwards.map(toAchievementAwardRow),
+          data: plan.awards.map(toAchievementAwardRow),
           skipDuplicates: true,
         });
       }
@@ -711,7 +698,7 @@ async function writeAchievementState(input: {
         achievements: mergeAchievementRecords(input.statuses, plan.records),
       });
       const summary = {
-        score: pageData.summary.score,
+        score: countToPgInteger(pageData.summary.score),
         level: pageData.summary.level,
         totalTokens: tokenCountToBigInt(input.metrics.totalTokens),
         totalEstimatedCostUsd: input.metrics.totalEstimatedCostUsd,
@@ -740,19 +727,6 @@ async function synchronizeUserAchievements(input: {
 }) {
   const evaluatedAt = new Date().toISOString();
   const statuses = buildAchievementStatuses(input.metrics);
-  const draft = buildAchievementAwardPlan({
-    userId: input.userId,
-    evaluatedAt,
-    source: input.source,
-    statuses,
-    records: toStoredAchievementRecords(
-      await prisma.userAchievement.findMany({
-        where: { userId: input.userId },
-      }),
-    ),
-  });
-
-  await insertAchievementAwards(draft.awards);
 
   return writeAchievementState({
     userId: input.userId,
@@ -760,7 +734,6 @@ async function synchronizeUserAchievements(input: {
     statuses,
     source: input.source,
     evaluatedAt,
-    insertedAwardKeys: new Set(draft.awards.map((award) => award.dedupeKey)),
   });
 }
 
@@ -986,13 +959,15 @@ export async function getArenaSummaryForProfile(
       where: { userId },
       select: { code: true, awardCount: true },
     });
-    score = achievements.reduce(
-      (sum, achievement) =>
-        sum +
-        (achievementDefinitionMap.get(achievement.code as AchievementCode)
-          ?.points ?? 0) *
-          achievement.awardCount,
-      0,
+    score = countToPgInteger(
+      achievements.reduce(
+        (sum, achievement) =>
+          sum +
+          (achievementDefinitionMap.get(achievement.code as AchievementCode)
+            ?.points ?? 0) *
+            achievement.awardCount,
+        0,
+      ),
     );
     level = getArenaLevelFromScore(score);
   }

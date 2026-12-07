@@ -4,10 +4,14 @@ import {
   DASHBOARD_MAX_FILTER_VALUES,
   dashboardQuerySchema,
   filterOptionsQuerySchema,
+  INGEST_BUCKET_ALIGNMENT_MS,
   INGEST_FUTURE_TOLERANCE_MS,
   INGEST_MAX_BUCKETS,
+  INGEST_MAX_SESSION_MODEL_USAGES,
+  INGEST_MAX_SESSION_TOKEN_COUNT,
   INGEST_MAX_SESSIONS,
   INGEST_MAX_TOKEN_COUNT,
+  INGEST_MIN_TIMESTAMP_MS,
   ingestRequestSchema,
   isValidTimezone,
   normalizeTimezone,
@@ -72,9 +76,15 @@ function parseIngest(input: {
 
 describe("ingestRequestSchema bounds", () => {
   it("rejects token counts above the per-field ceiling", () => {
+    expect(INGEST_MAX_TOKEN_COUNT).toBe(200_000_000);
     expect(
       parseIngest({
-        buckets: [ingestBucket({ cachedTokens: INGEST_MAX_TOKEN_COUNT })],
+        buckets: [
+          ingestBucket({
+            cachedTokens: INGEST_MAX_TOKEN_COUNT,
+            totalTokens: INGEST_MAX_TOKEN_COUNT * 5,
+          }),
+        ],
       }).success,
     ).toBe(true);
     expect(
@@ -84,12 +94,19 @@ describe("ingestRequestSchema bounds", () => {
     ).toBe(false);
     expect(
       parseIngest({
+        buckets: [
+          ingestBucket({ totalTokens: INGEST_MAX_TOKEN_COUNT * 5 + 1 }),
+        ],
+      }).success,
+    ).toBe(false);
+    expect(
+      parseIngest({
         sessions: [
           ingestSession({
             modelUsages: [
               {
                 model: "gpt-5.4",
-                inputTokens: Number.MAX_SAFE_INTEGER,
+                inputTokens: INGEST_MAX_SESSION_TOKEN_COUNT + 1,
                 outputTokens: 0,
                 reasoningTokens: 0,
                 cachedTokens: 0,
@@ -102,10 +119,57 @@ describe("ingestRequestSchema bounds", () => {
     ).toBe(false);
   });
 
-  it("rejects seconds and counts that an integer column cannot hold", () => {
+  it("caps session modelUsages length", () => {
+    const modelUsage = {
+      model: "gpt-5.4",
+      inputTokens: 10,
+      outputTokens: 5,
+      reasoningTokens: 0,
+      cachedTokens: 0,
+      cacheCreationTokens: 0,
+      totalTokens: 15,
+    };
+
     expect(
       parseIngest({
-        sessions: [ingestSession({ activeSeconds: 2_147_483_647 })],
+        sessions: [
+          ingestSession({
+            modelUsages: Array.from(
+              { length: INGEST_MAX_SESSION_MODEL_USAGES },
+              () => modelUsage,
+            ),
+          }),
+        ],
+      }).success,
+    ).toBe(true);
+    expect(
+      parseIngest({
+        sessions: [
+          ingestSession({
+            modelUsages: Array.from(
+              { length: INGEST_MAX_SESSION_MODEL_USAGES + 1 },
+              () => modelUsage,
+            ),
+          }),
+        ],
+      }).success,
+    ).toBe(false);
+  });
+
+  it("rejects seconds and counts that an integer column cannot hold", () => {
+    // High duration/active values within PG integer range are accepted here
+    // and clamped server-side in `normalizeSessionTiming` so legitimate long
+    // resumed CLI sessions never brick a batch.
+    expect(
+      parseIngest({
+        sessions: [
+          ingestSession({
+            durationSeconds: 2_147_483_647,
+            activeSeconds: 2_147_483_647,
+            messageCount: 2_147_483_647,
+            userMessageCount: 2_147_483_647,
+          }),
+        ],
       }).success,
     ).toBe(true);
     for (const field of [
@@ -122,15 +186,86 @@ describe("ingestRequestSchema bounds", () => {
     }
   });
 
-  it("rejects timestamps more than a day ahead of the server clock", () => {
-    const soon = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+  it("rejects inverted session timestamps and userMessageCount > messageCount", () => {
+    expect(
+      parseIngest({
+        sessions: [
+          ingestSession({
+            firstMessageAt: "2026-03-26T10:10:00.000Z",
+            lastMessageAt: "2026-03-26T10:00:00.000Z",
+          }),
+        ],
+      }).success,
+    ).toBe(false);
+    expect(
+      parseIngest({
+        sessions: [
+          ingestSession({
+            firstMessageAt: "2026-03-26T10:00:00.000Z",
+            lastMessageAt: "2026-03-26T10:00:00.000Z",
+          }),
+        ],
+      }).success,
+    ).toBe(true);
+    expect(
+      parseIngest({
+        sessions: [
+          ingestSession({
+            messageCount: 3,
+            userMessageCount: 4,
+          }),
+        ],
+      }).success,
+    ).toBe(false);
+    expect(
+      parseIngest({
+        sessions: [
+          ingestSession({
+            messageCount: 3,
+            userMessageCount: 3,
+          }),
+        ],
+      }).success,
+    ).toBe(true);
+  });
+
+  it("rejects backdated, overly future, or unaligned bucket timestamps", () => {
+    const soonAligned = new Date(
+      Math.floor((Date.now() + 60 * 60 * 1000) / INGEST_BUCKET_ALIGNMENT_MS) *
+        INGEST_BUCKET_ALIGNMENT_MS,
+    ).toISOString();
     const tooFar = new Date(
-      Date.now() + INGEST_FUTURE_TOLERANCE_MS + 60 * 60 * 1000,
+      Math.floor(
+        (Date.now() + INGEST_FUTURE_TOLERANCE_MS + 60 * 60 * 1000) /
+          INGEST_BUCKET_ALIGNMENT_MS,
+      ) * INGEST_BUCKET_ALIGNMENT_MS,
     ).toISOString();
 
     expect(
-      parseIngest({ buckets: [ingestBucket({ bucketStart: soon })] }).success,
+      parseIngest({ buckets: [ingestBucket({ bucketStart: soonAligned })] })
+        .success,
     ).toBe(true);
+    expect(
+      parseIngest({
+        buckets: [
+          ingestBucket({
+            bucketStart: new Date(INGEST_MIN_TIMESTAMP_MS).toISOString(),
+          }),
+        ],
+      }).success,
+    ).toBe(true);
+    expect(
+      parseIngest({
+        buckets: [ingestBucket({ bucketStart: "2019-12-31T23:45:00.000Z" })],
+      }).success,
+    ).toBe(false);
+    expect(
+      parseIngest({
+        sessions: [
+          ingestSession({ firstMessageAt: "1970-01-01T00:00:00.000Z" }),
+        ],
+      }).success,
+    ).toBe(false);
     expect(
       parseIngest({ buckets: [ingestBucket({ bucketStart: tooFar })] }).success,
     ).toBe(false);
@@ -138,6 +273,29 @@ describe("ingestRequestSchema bounds", () => {
       parseIngest({ sessions: [ingestSession({ lastMessageAt: tooFar })] })
         .success,
     ).toBe(false);
+
+    // Every 15-minute boundary is accepted (supports UTC+5:45 / UTC+12:45).
+    for (const minute of ["00", "15", "30", "45"]) {
+      expect(
+        parseIngest({
+          buckets: [
+            ingestBucket({ bucketStart: `2026-03-26T10:${minute}:00.000Z` }),
+          ],
+        }).success,
+      ).toBe(true);
+    }
+    // Millisecond jitter or off-boundary minutes are rejected.
+    for (const unaligned of [
+      "2026-03-26T10:00:00.001Z",
+      "2026-03-26T10:00:01.000Z",
+      "2026-03-26T10:05:00.000Z",
+    ]) {
+      expect(
+        parseIngest({
+          buckets: [ingestBucket({ bucketStart: unaligned })],
+        }).success,
+      ).toBe(false);
+    }
   });
 
   it("shortens oversized names instead of failing the batch", () => {
@@ -165,7 +323,22 @@ describe("ingestRequestSchema bounds", () => {
     }
   });
 
-  it("rejects identifiers too long to be real", () => {
+  it("rejects empty or oversized identifiers", () => {
+    expect(
+      parseIngest({ buckets: [ingestBucket({ source: "" })] }).success,
+    ).toBe(false);
+    expect(
+      parseIngest({ buckets: [ingestBucket({ source: "   " })] }).success,
+    ).toBe(false);
+    expect(
+      parseIngest({ sessions: [ingestSession({ source: "" })] }).success,
+    ).toBe(false);
+    expect(
+      parseIngest({ sessions: [ingestSession({ sessionHash: "" })] }).success,
+    ).toBe(false);
+    expect(
+      parseIngest({ sessions: [ingestSession({ sessionHash: "  " })] }).success,
+    ).toBe(false);
     expect(
       parseIngest({ buckets: [ingestBucket({ source: "s".repeat(65) })] })
         .success,

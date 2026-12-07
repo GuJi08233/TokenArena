@@ -118,7 +118,7 @@ function buildRandomFollowEdges(
 }
 
 const SEED_DEVICE_ID = "mock_seed_device";
-const SEED_SOURCE = "seed";
+const SEED_SOURCE = "codex";
 const SEED_MODEL = "gpt-4o";
 const SEED_PROJECT_KEY = "seed-proj";
 const SEED_PROJECT_LABEL = "Seed project";

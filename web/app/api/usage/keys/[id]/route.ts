@@ -2,7 +2,11 @@ import { NextResponse } from "next/server";
 
 import { parseJsonBody } from "@/lib/json-body";
 import { getOptionalSession } from "@/lib/session";
-import { deleteUsageApiKey, updateUsageApiKey } from "@/lib/usage/api-keys";
+import {
+  deleteUsageApiKey,
+  UsageApiKeyLimitError,
+  updateUsageApiKey,
+} from "@/lib/usage/api-keys";
 import { usageKeyUpdateSchema } from "@/lib/usage/contracts";
 
 async function getSessionUserId() {
@@ -28,13 +32,27 @@ export async function PATCH(
   }
 
   const { id } = await context.params;
-  const key = await updateUsageApiKey(userId, id, body.data);
+  try {
+    const key = await updateUsageApiKey(userId, id, body.data);
 
-  if (!key) {
-    return NextResponse.json({ error: "NOT_FOUND" }, { status: 404 });
+    if (!key) {
+      return NextResponse.json({ error: "NOT_FOUND" }, { status: 404 });
+    }
+
+    return NextResponse.json({ key });
+  } catch (error) {
+    if (error instanceof UsageApiKeyLimitError) {
+      return NextResponse.json(
+        {
+          error: "API_KEY_LIMIT_REACHED",
+          maxActiveKeys: error.limit,
+        },
+        { status: 409 },
+      );
+    }
+
+    throw error;
   }
-
-  return NextResponse.json({ key });
 }
 
 export async function DELETE(
