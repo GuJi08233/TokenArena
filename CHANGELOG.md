@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.35.1](https://github.com/GuJi08233/TokenArena/compare/v0.35.0...v0.35.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* **web:** harden Docker runtime base to resolve Trivy HIGH/CRITICAL CVEs ([80e8edb](https://github.com/GuJi08233/TokenArena/commit/80e8edbebee270ff5a81b618ab5ca55273918ef3))
+
 ## [0.35.0](https://github.com/GuJi08233/TokenArena/compare/v0.34.0...v0.35.0) (2026-12-07)
 
 
