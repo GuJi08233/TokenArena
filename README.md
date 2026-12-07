@@ -1,6 +1,6 @@
 [![tokenarena](assets/banner.png)](https://token.yishiguji.com)
 
-[![Docker Image](https://img.shields.io/badge/Docker%20Image-tokenarena%3Alatest-blue?logo=docker&logoColor=white)](https://github.com/GuJi08233/TokenArena/pkgs/container/tokenarena) [![pnpm](https://img.shields.io/badge/pnpm-monorepo-blue?logo=pnpm)](https://pnpm.io/) [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg?style=flat-square)](https://github.com/GuJi08233/TokenArena/pulls) [![License](https://img.shields.io/github/license/GuJi08233/TokenArena)](LICENSE) [![React Doctor](https://www.react.doctor/share/badge?p=web&s=84&e=0&w=63&f=42)](https://www.react.doctor/share?p=web&s=84&e=0&w=63&f=42)
+[![Docker Image](https://img.shields.io/badge/Docker%20Image-tokenarena%3Alatest-blue?logo=docker&logoColor=white)](https://github.com/GuJi08233/TokenArena/pkgs/container/tokenarena) [![pnpm](https://img.shields.io/badge/pnpm-monorepo-blue?logo=pnpm)](https://pnpm.io/) [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg?style=flat-square)](https://github.com/GuJi08233/TokenArena/pulls) [![License](https://img.shields.io/github/license/GuJi08233/TokenArena)](LICENSE) [![React Doctor](https://www.react.doctor/share/badge?p=web&s=83&e=0&w=93&f=61)](https://www.react.doctor/share?p=web&s=83&e=0&w=93&f=61)
 
 你有没有好奇过：
 
@@ -73,19 +73,19 @@ Windows 用户无需常驻终端窗口，可直接从 [GitHub Releases](https://
 
 ```bash
 git clone https://github.com/GuJi08233/TokenArena.git
-cd tokenarena
+cd TokenArena
 chmod +x start.sh
 ./start.sh
 ```
 
 ```powershell
 git clone https://github.com/GuJi08233/TokenArena.git
-cd tokenarena
+cd TokenArena
 .\start.ps1
 # or: .\start.cmd
 ```
 
-启动脚本会自动创建配置文件、生成安全密钥和数据库密码并启动所有服务。Compose 只把 PostgreSQL 端口发布在本机回环地址 `127.0.0.1:5432` 上，供宿主机上的 `pnpm migrate` 等工具使用，不对外网开放。
+启动脚本会自动创建权限为仅当前用户可读写的 `.env` 配置文件、生成安全密钥和数据库密码并启动所有服务。Compose 默认仅把 Web（`WEB_BIND_HOST`，默认 `127.0.0.1:3000`）与 PostgreSQL（`127.0.0.1:5432`）发布在本机回环地址上，便于反向代理转发与宿主机执行 `pnpm migrate` 等工具，不直接对外网开放；如需直接暴露 Web 端口，可在 `.env` 中将 `WEB_BIND_HOST` 设为 `0.0.0.0`。
 
 **Docker 常用命令**
 
@@ -98,14 +98,14 @@ docker compose down -v           # 停止并删除数据
 
 > [!TIP]
 > 使用 `docker compose` / `./start.sh` 时，请修改仓库根目录的 `.env`。
-> 此时 `DATABASE_URL` 的主机名应为 `db`，不要写 `localhost`。
+> 此时 `DATABASE_URL` 的主机名应为 `db`，数据库名为 `token_arena`，不要写 `localhost`。
 
 ### 本地开发
 
 [![CI](https://github.com/GuJi08233/TokenArena/actions/workflows/ci.yml/badge.svg)](https://github.com/GuJi08233/TokenArena/actions/workflows/ci.yml) [![Release](https://github.com/GuJi08233/TokenArena/actions/workflows/release.yml/badge.svg)](https://github.com/GuJi08233/TokenArena/actions/workflows/release.yml) [![Coverage](https://codecov.io/gh/GuJi08233/TokenArena/branch/main/graph/badge.svg)](https://codecov.io/gh/GuJi08233/TokenArena) [![CodeQL](https://github.com/GuJi08233/TokenArena/actions/workflows/codeql.yml/badge.svg)](https://github.com/GuJi08233/TokenArena/actions/workflows/codeql.yml)
 
 ```bash
-pnpm install
+pnpm install      # 需要 Node 22+
 pnpm migrate      # 部署 Prisma 数据库迁移
 pnpm db:seed      # 生成一些 mock user 数据，用于开发
 pnpm dev:web      # 启动 Web 仪表盘
@@ -116,30 +116,31 @@ pnpm build:desktop # 构建 Windows 桌面端 NSIS 安装包
 TOKEN_ARENA_API_URL=http://localhost:3000 node cli/dist/index.js init
 ```
 
-常用工作区命令：
+常用工作区命令（仓库包含 `cli`、`desktop`、`web` 三个工作区）：
 
 ```bash
-pnpm build        # 构建 CLI 与 Web
-pnpm build:cli    # 仅构建 CLI
-pnpm build:web    # 仅构建 Web
-pnpm test:cli     # 运行 CLI 测试并生成覆盖率
-pnpm test:web     # 运行 Web 测试并生成覆盖率
-pnpm check        # 运行 lint 与 format 检查
-pnpm react-doctor       # 使用 React Doctor 检查 Web 端 React 代码健康度
+pnpm build             # 构建 CLI 与 Web
+pnpm build:cli         # 仅构建 CLI
+pnpm build:web         # 仅构建 Web
+pnpm build:desktop     # 构建 Windows 桌面端（worker sidecar + NSIS 安装包）
+pnpm typecheck:cli     # CLI 类型检查（含测试文件）
+pnpm typecheck:web     # Web 类型检查（next typegen && tsc --noEmit）
+pnpm typecheck:desktop # Desktop 前端类型检查
+pnpm test:cli          # 运行 CLI 测试并生成覆盖率
+pnpm test:web          # 运行 Web 测试并生成覆盖率
+pnpm check             # 运行三个工作区的 lint 与 format 只读检查
+pnpm react-doctor      # 使用 React Doctor 检查 Web 端 React 代码健康度
 ```
 
-发布由 release-please 管理。普通提交合入 `main` 后，Release workflow 会维护一个 Release PR；确认版本和 changelog 后合并该 PR，云端会创建 `vX.Y.Z` tag / GitHub Release，发布 CLI 到 npm，并用同一个 tag 构建 Web Docker 镜像。不要手动修改三个 `package.json` 版本或手动打 release tag。
+发布由 release-please 管理。普通提交合入 `main` 后，Release workflow 会维护一个 Release PR，同步更新全部 6 处版本清单（根 `package.json`、`cli/package.json`、`web/package.json`、`desktop/package.json`、`desktop/src-tauri/tauri.conf.json`、`desktop/src-tauri/Cargo.toml`）；确认版本和 changelog 后合并该 PR，云端会创建 `vX.Y.Z` tag / GitHub Release，发布带 npm provenance 的 CLI 包，在 Trivy 阻断扫描通过后推送带 provenance/SBOM 的 Web 与 migrate Docker 镜像，并构建上传 Windows 桌面端 NSIS 安装包。不要手动修改各工作区版本或手动打 release tag。
 
 Docker Compose 启动时，根目录 `.env` 里的 `DATABASE_URL` 应使用 `db` 作为主机名，例如：
- 
+
 ```bash
-DATABASE_URL=postgresql://postgres:postgres@db:5432/tokens_burned
+DATABASE_URL=postgresql://postgres:postgres@db:5432/token_arena
 ```
 
-Web 容器启动前会执行 `prisma migrate deploy`，迁移失败时不会启动应用；这同时覆盖
-直接更新 Web 镜像和旧的已完成 migrate 容器。Compose 中的 migrate 服务仍会先执行一次，
-Prisma 会安全地协调重复执行。更新镜像后使用 `docker compose pull && docker compose up -d`，
-再通过 `docker compose logs migrate web` 确认迁移和应用均已正常启动。
+Web 容器启动前默认会根据 `RUN_MIGRATIONS_ON_START=true` 执行 `prisma migrate deploy`，迁移失败时不会启动应用；这同时覆盖直接更新 Web 镜像和旧的已完成 migrate 容器。Compose 中的 `migrate` 服务仍会先执行一次，Prisma 会安全地协调重复执行；在多副本生产部署中可将 `RUN_MIGRATIONS_ON_START=false` 交由独立迁移任务执行。更新镜像后使用 `docker compose pull && docker compose up -d`，再通过 `docker compose logs migrate web` 确认迁移和应用均已正常启动。
 
 ### Windows 换行与提交说明
 
@@ -152,8 +153,10 @@ Prisma 会安全地协调重复执行。更新镜像后使用 `docker compose pu
 
 ```bash
 pnpm run format:cli
+pnpm run format:desktop
 pnpm run format:web
 pnpm run lint:cli
+pnpm run lint:desktop
 pnpm run lint:web
 pnpm run check
 ```
@@ -170,18 +173,32 @@ git add --renormalize .
 
 | 变量 | 说明 | 示例 |
 |------|------|------|
-| `BETTER_AUTH_SECRET` | 认证密钥 | `openssl rand -base64 32` 生成 |
+| `BETTER_AUTH_SECRET` | 认证密钥（Compose 强制要求非空） | `openssl rand -base64 32` 生成 |
 | `BETTER_AUTH_URL` | 应用对外访问 URL | `http://localhost:3000` |
-| `GA_SECRET` | Google Analytics 4 测量 ID（配置后才注入 GA 脚本） | `G-XXXXXXXXXX` |
+| `BETTER_AUTH_TRUSTED_PROXIES` | 可选。逗号分隔的可信代理 IP/CIDR | `127.0.0.1,10.0.0.0/8` |
+| `BETTER_AUTH_IP_ADDRESS_HEADERS` | 可选。逗号分隔的客户端真实 IP 请求头 | `cf-connecting-ip,x-real-ip` |
+| `APP_ORIGIN` | 可选。服务端对外站点 Origin（优先于 `NEXT_PUBLIC_APP_ORIGIN`，默认回退 `BETTER_AUTH_URL`） | `https://your-domain.com` |
+| `NEXT_PUBLIC_APP_ORIGIN` | 可选。构建期对外站点 Origin（仅需客户端构建时使用，默认建议留空/注释） | `https://your-domain.com` |
 | `AUTH_MODE` | 认证模式（`self-hosted` / `production`） | `self-hosted` |
 | `DATABASE_URL` | PostgreSQL 连接字符串 | `postgresql://postgres:postgres@db:5432/token_arena` |
+| `DB_POOL_MAX` | 可选。单实例 PostgreSQL 连接池上限（整数 `1-100`，默认 `10`） | `10` |
+| `TRANSACTION_TIMEOUT` | 可选。数据库交互式事务超时（毫秒），作用于上传、成就同步和榜单结算；默认 `5000` | `15000` |
+| `SHADOW_DATABASE_URL` | 可选。本地 `prisma migrate dev` 影子库连接串 | `postgresql://postgres:postgres@localhost:5432/token_arena_shadow` |
+| `VERIFY_DATABASE_URL` | 可选。运行 `*-db.test.ts` 集成测试的临时 PostgreSQL 连接串 | `postgresql://test:test@localhost:5432/tokenarena_test` |
+| `ALLOW_PRODUCTION_SEED` | 可选。设为 `1` 时才允许在 `NODE_ENV=production` 下执行 `pnpm db:seed` | `0` |
 | `POSTGRES_USER` | PostgreSQL 用户名 | `postgres` |
 | `POSTGRES_PASSWORD` | PostgreSQL 密码；`start.sh` / `start.ps1` 首次创建 `.env` 时会随机生成并同步写入 `DATABASE_URL` | `postgres` |
 | `POSTGRES_DB` | PostgreSQL 数据库名 | `token_arena` |
+| `WEB_BIND_HOST` | 可选。Docker Compose 绑定 Web 端口的宿主机地址（默认仅回环 `127.0.0.1`） | `127.0.0.1` |
+| `RUN_MIGRATIONS_ON_START` | 可选。Web 容器启动前是否执行 `prisma migrate deploy`（默认 `true`，多副本建议 `false`） | `true` |
+| `NEXT_PUBLIC_APP_VERSION` | 可选。构建期注入页脚展示的应用版本号 | `v0.34.0` |
+| `WECHAT_OPEN_APP_ID` | 可选。微信分享 AppID（留空则禁用） | `wx...` |
+| `WECHAT_OPEN_APP_SECRET` | 可选。微信分享 AppSecret（留空则禁用） | `secret` |
+| `GA_SECRET` | 可选。Google Analytics 4 测量 ID（配置后才注入 GA 脚本） | `G-XXXXXXXXXX` |
+| `CLARITY_ID` | 可选。Microsoft Clarity 项目 ID（配置后才注入脚本） | `your-project-id` |
 | `GITLAB_BASE_URL` | GitLab 实例地址，支持 `gitlab.com` 或自建实例 | `https://gitlab.example.com` |
 | `GITLAB_CLIENT_ID` | GitLab OAuth Application Client ID | `glapp-xxxxx` |
 | `GITLAB_CLIENT_SECRET` | GitLab OAuth Application Client Secret | `secret` |
-| `TRANSACTION_TIMEOUT` | 可选。数据库交互式事务的超时时间（毫秒），作用于上传、成就同步和榜单结算；未设置时为 5000。数据库延迟较高时可调大 | `15000` |
 
 当 `AUTH_MODE=production` 时，还需要按需配置以下 OAuth 变量：
 
@@ -203,6 +220,8 @@ git add --renormalize .
 用量由新输入、输出、推理、缓存读取、缓存写入五个不重叠的计数构成。
 本地日志的扫描范围、去重规则及与 CC Switch 的差异见 [用量对照说明](docs/usage-reconciliation.md)。
 
+CLI 与桌面端在宿主机运行，支持 `TOKEN_ARENA_DEV`（启用独立开发配置目录）、`TOKEN_ARENA_API_URL`（覆盖同步 API 地址）、`TOKEN_ARENA_SQLITE3`（指定 `sqlite3` CLI 回退路径）以及标准 `XDG_*_HOME` / `NO_COLOR` 变量；这些变量不需要注入 Web 服务容器。
+
 MiniMax Code（`mcode`）与 MiMoCode 是不同工具。CLI 默认读取 `~/.minimax/v2/sqlite/runtime-state.sqlite`；
 可在运行 CLI 的宿主机设置 `MINIMAX_DATA_DIR`，未设置时回退到 `MAVIS_DATA_DIR`，以覆盖数据根目录。
 这两个变量不需要配置到 Web 服务容器中。
@@ -222,10 +241,14 @@ ID 哈希、模型名规范化与原子写入。若宿主机能直达数据库 s
 环境变量 `PGHOST`、`PGPORT`、`PGUSER`、`PGDATABASE`）。可在运行 CLI 的
 宿主机设置 `MUSE_USAGE_DIR` 覆盖导出目录。该变量同样不需要配置到 Web 服务容器中。
 
-新增的本地用量来源支持以下宿主机目录覆盖；这些变量不需要注入 Web 服务容器：
+本地用量来源还支持以下宿主机目录/路径覆盖；这些变量同样不需要注入 Web 服务容器：
 
 | 变量 | 来源 | 默认行为 |
 |------|------|----------|
+| `CLAUDE_CONFIG_DIR` | Claude Code | `~/.claude` 与 `~/.config/claude`（多路径用系统路径分隔符分隔） |
+| `CODEX_HOME` | Codex | `~/.codex` |
+| `CURSOR_CONFIG_DIR` / `CURSOR_STATE_DB_PATH` / `CURSOR_WEB_BASE_URL` | Cursor | 系统配置目录下的 `Cursor` 状态库与接口 |
+| `KIRO_BASE_PATH` | Kiro | 系统配置目录下的 Kiro 数据目录 |
 | `QODERCN_CONFIG_DIR` | Qoder CN CLI | `~/.qoder-cn/projects` |
 | `SLOCK_HOME` | Raft | `~/.slock/agents/*/{.pi-sessions,.builtin-sessions}` |
 | `WORKBUDDY_CONFIG_DIR` | WorkBuddy | `~/.workbuddy/projects` |
@@ -234,6 +257,12 @@ ID 哈希、模型名规范化与原子写入。若宿主机能直达数据库 s
 | `OMB_DATA_DIR` | OpenMausBot | `~/.openmausbot` |
 | `LIVEAGENT_HOME` / `K_BRAIN_HOME` | LiveAgent | `~/.liveagent/data-dir.json`，再回退 `~/.liveagent` |
 | `T3CODE_HOME` | Antigravity CLI | `~/.t3` |
+| `ATOMCODE_HOME` / `TOKEN_ARENA_ATOMCODE_DIR` | AtomCode | 默认 AtomCode 本地目录 |
+| `TOKEN_ARENA_CHERRY_STUDIO_DB` | Cherry Studio | 系统配置目录下的 Cherry Studio 数据库 |
+| `DSH_HOME` / `TOKEN_ARENA_DSH_DIR` | DSH | 默认 DSH 本地目录 |
+| `TOKEN_ARENA_LETCODE_DIR` | LetCode | 系统配置目录下的 LetCode 目录 |
+| `TOKEN_ARENA_MIMOCODE_DB` | MiMoCode | 默认 `mimocode.db` 路径 |
+| `TOKEN_ARENA_OPENCODE_DIR` | OpenCode | 系统数据目录下的 OpenCode 目录 |
 | `TOKEN_ARENA_CRUSH_HOME` | Crush | `~/.local/share/crush`（读取其 `projects.json`） |
 | `TOKEN_ARENA_CRUSH_DATA_DIR` | Crush | 直接指定项目数据目录（读取其 `crush.db`） |
 
@@ -249,6 +278,7 @@ WorkBuddy AI 固定读取 `~/.workbuddy-ai/projects`；Alma 与 CatPaw 使用各
 | 层 | 技术 |
 |----|------|
 | CLI | TypeScript, Commander |
+| Desktop | Tauri 2, Rust, React, Vite, SQLite |
 | Web | Next.js (App Router), React, shadcn/ui |
 | 数据库 | PostgreSQL, Prisma |
 | 认证 | better-auth |

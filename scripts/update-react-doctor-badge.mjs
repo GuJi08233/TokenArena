@@ -1,11 +1,17 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
+const scriptDir = dirname(fileURLToPath(import.meta.url));
+const repoRoot = resolve(scriptDir, "..");
+const readmePath = join(repoRoot, "README.md");
 const shouldCheckStaged = process.argv.includes("--staged");
 
 function run(command, args, options = {}) {
   return spawnSync(command, args, {
+    cwd: options.cwd ?? repoRoot,
     encoding: "utf8",
     stdio: options.stdio ?? "pipe",
     // On Windows, executables like `pnpm` resolve to `pnpm.cmd`, which Node's
@@ -13,6 +19,42 @@ function run(command, args, options = {}) {
     shell: process.platform === "win32",
     env: { ...process.env, NO_COLOR: "1", ...options.env },
   });
+}
+
+function parseCountsFromDiagnosticsFile(output) {
+  const dirMatch = output.match(/Full diagnostics written to\s+(.+)/);
+  if (!dirMatch) return null;
+
+  const diagnosticsPath = join(dirMatch[1].trim(), "diagnostics.json");
+  if (!existsSync(diagnosticsPath)) return null;
+
+  try {
+    const diagnostics = JSON.parse(readFileSync(diagnosticsPath, "utf8"));
+    if (!Array.isArray(diagnostics)) return null;
+
+    let errorCount = 0;
+    let warningCount = 0;
+    const affectedFiles = new Set();
+
+    for (const diagnostic of diagnostics) {
+      if (diagnostic?.severity === "error") {
+        errorCount += 1;
+      } else {
+        warningCount += 1;
+      }
+      if (typeof diagnostic?.filePath === "string" && diagnostic.filePath) {
+        affectedFiles.add(diagnostic.filePath);
+      }
+    }
+
+    return {
+      errors: String(errorCount),
+      warnings: String(warningCount),
+      files: String(affectedFiles.size),
+    };
+  } catch {
+    return null;
+  }
 }
 
 if (shouldCheckStaged) {
@@ -52,7 +94,11 @@ if (/lint checks failed/i.test(output)) {
 }
 
 const scoreMatch = output.match(/\b(\d{1,3})\s*\/\s*100\b/);
-const issuesMatch = output.match(/\b(\d+)\s+issues\s+across\s+(\d+)\/\d+\s+files\b/);
+const issuesMatch = output.match(
+  /\b(\d+)\s+issues?\s+across\s+(\d+)(?:\/\d+)?\s+files?\b/i,
+);
+const errorsMatch = output.match(/\b(\d+)\s+errors?\b/i);
+const warningsMatch = output.match(/\b(\d+)\s+warnings?\b/i);
 
 if (!scoreMatch) {
   console.error("React Doctor score was not found in output.");
@@ -65,13 +111,19 @@ if (!Number.isInteger(score) || score < 0 || score > 100) {
   process.exit(1);
 }
 
-const warnings = issuesMatch?.[1] ?? "0";
-const files = issuesMatch?.[2] ?? "0";
-const errors = "0";
+const parsedDiagnostics = parseCountsFromDiagnosticsFile(output);
+const totalIssues = Number(issuesMatch?.[1] ?? 0);
+const parsedErrors = errorsMatch ? Number(errorsMatch[1]) : 0;
+const parsedWarnings = warningsMatch
+  ? Number(warningsMatch[1])
+  : Math.max(0, totalIssues - parsedErrors);
+
+const errors = parsedDiagnostics?.errors ?? String(parsedErrors);
+const warnings = parsedDiagnostics?.warnings ?? String(parsedWarnings);
+const files = parsedDiagnostics?.files ?? issuesMatch?.[2] ?? "0";
 const badge = `[![React Doctor](https://www.react.doctor/share/badge?p=web&s=${score}&e=${errors}&w=${warnings}&f=${files})](https://www.react.doctor/share?p=web&s=${score}&e=${errors}&w=${warnings}&f=${files})`;
 const badgePattern = /\s*\[!\[React Doctor\]\(https:\/\/www\.react\.doctor\/share\/badge\?[^\)]*\)\]\(https:\/\/www\.react\.doctor\/share\?[^\)]*\)/;
 
-const readmePath = "README.md";
 const original = readFileSync(readmePath, "utf8");
 let next;
 
@@ -90,7 +142,9 @@ if (badgePattern.test(original)) {
 
 if (next !== original) {
   writeFileSync(readmePath, next);
-  console.log(`React Doctor badge updated: ${score}/100 (${warnings} warnings across ${files} files).`);
+  console.log(
+    `React Doctor badge updated: ${score}/100 (${errors} errors, ${warnings} warnings across ${files} files).`,
+  );
 } else {
   console.log(`React Doctor badge already current: ${score}/100.`);
 }

@@ -6,18 +6,22 @@ coverage:
         threshold: 2%
         paths:
           - "cli/src/"
-          - "web/lib/"
+          - "web/app/"
           - "web/components/"
-    cli:
-      flags:
-        - cli
-      target: auto
-      threshold: 2%
-    web:
-      flags:
-        - web
-      target: auto
-      threshold: 2%
+          - "web/hooks/"
+          - "web/i18n/"
+          - "web/lib/"
+          - "web/proxy.ts"
+      cli:
+        flags:
+          - cli
+        target: auto
+        threshold: 2%
+      web:
+        flags:
+          - web
+        target: auto
+        threshold: 2%
     patch:
       default:
         target: auto
@@ -30,8 +34,12 @@ flags:
     carryforward: true
   web:
     paths:
-      - web/lib/
+      - web/app/
       - web/components/
+      - web/hooks/
+      - web/i18n/
+      - web/lib/
+      - web/proxy.ts
     carryforward: true
 
 component_management:
@@ -43,8 +51,12 @@ component_management:
     - component_id: web
       name: Web
       paths:
-        - web/lib/
+        - web/app/
         - web/components/
+        - web/hooks/
+        - web/i18n/
+        - web/lib/
+        - web/proxy.ts
 
 comment:
   layout: header, flags, components, files

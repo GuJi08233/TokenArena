@@ -3,6 +3,14 @@ packages:
   - "desktop"
   - "web"
 
+onlyBuiltDependencies:
+  - "@parcel/watcher"
+  - "@prisma/engines"
+  - "@swc/core"
+  - esbuild
+  - msw
+  - prisma
+
 ignoredBuiltDependencies:
   - sharp
   - unrs-resolver

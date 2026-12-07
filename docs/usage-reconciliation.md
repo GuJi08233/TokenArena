@@ -130,15 +130,23 @@ TokenArena 分享卡/部分成就中的缓存占比是缓存读取除以全部 t
 见 [copilot-cli.ts](../cli/src/parsers/copilot-cli.ts)。该修复不表示已对所有
 Copilot 版本或实际供应商账单完成验证。
 
+- **Qwen Code**：兼容 Gemini 风格 `usageMetadata` 与通用 `usage` 字段。当日志报告
+  `candidatesTokenCount` 时，与 Gemini CLI 相同将其与 `thoughtsTokenCount` 视为互不重叠的独立计数，
+  不再从输出中重复扣除 `thoughtsTokenCount`；仅在回退到通用 `output_tokens` 字段时才扣除
+  `reasoningTokens`。`inputTokens` 扣除 `cachedContentTokenCount`，保留缓存创建与纯缓存/纯推理记录。
+  见 [qwen-code.ts](../cli/src/parsers/qwen-code.ts)。
+
 其他工具中能够从现有格式明确确认的缓存写入字段，也接入统一字段。
 CC Switch 没有相应本地解析器、或缺少可信字段样本的工具，不据此宣称已完成
 一对一对账，更不为凑齐数字推测未知计数语义。
 
-## Snow App（底层独立，展示合并为 Snow）
+## Snow App（底层独立，Web 展示合并为 Snow）
 
 Web 只读统计将 `snow` 与 `snow-app` 汇总为 **Snow**，工具筛选同时匹配两种来源，
 旧的 `source=snow-app` 链接仍有效。相同时间、设备、模型和项目的桶按分项相加，
 会话保持独立；公开资料工具排行及成就工具种类按同一口径归一。
+Windows 桌面端基于本地 SQLite 请求明细展示原始来源，因此会分别展示 `snow` 与
+`snow-app`，不做展示层合并。
 采集、上传、数据库唯一键与会话 API 的原始 source 不变，不迁移、重放或删除历史。
 现有已颁发成就不会因展示归一而在此处撤销。
 
@@ -224,6 +232,10 @@ Web 只读统计将 `snow` 与 `snow-app` 汇总为 **Snow**，工具筛选同�
   （含 `total_tokens`、`estimated_cost` 与 `LeaderboardUserDay`）、成就统计、
   首页全站统计及公开资料/徽章汇总；仅包含 `muse` 的上传或设备删除不会触发
   排行榜日汇总重算与快照失效。
+- **同口径排除的官方来源（`qodercli`）**：`qodercli` 记录的是额度/积分口径而非真实模型
+  token，因此在 [sources.ts](../web/lib/usage/sources.ts) 中与 `muse` 一并列入
+  `LEADERBOARD_EXCLUDED_TOOL_SOURCES`：数据仍正常接收并展示在个人 `/usage` 面板，
+  但与 `muse` 一样不计入排行榜、成就统计、首页全站统计及公开资料/徽章汇总。
 
 ## 新增本地来源（cc-switch / magpie 参考）
 
@@ -406,7 +418,8 @@ Grok 更以附近任意代理活动为守卫，并等待约 10 分钟沉降，�
 
 1. **先部署 Web 和数据库迁移**，添加缓存创建字段并更新服务端协议、查询与展示。
    自托管按既有流程运行 `pnpm migrate`；Docker Compose 会先执行 migrate 服务，
-   Web runner 启动时还会再次执行 `prisma migrate deploy`，迁移失败则不会启动应用。
+   Web runner 默认（`RUN_MIGRATIONS_ON_START=true`）启动时还会再次执行 `prisma migrate deploy`，
+   迁移失败则不会启动应用（多副本部署可设 `RUN_MIGRATIONS_ON_START=false` 交由独立迁移任务执行）。
    新数据库列默认 0，只能保留旧记录，不能自动找回漏采量。
 2. **再升级 CLI，但先审查同步范围，不要立即同步**。确认解析目录、工具启用范围、
    账户、设备以及上传清单的项目隐私身份和快照协议 scope 均符合预期。

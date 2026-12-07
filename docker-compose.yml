@@ -1,9 +1,9 @@
 # CLI 采集在宿主机运行：MiniMax Code 支持 MINIMAX_DATA_DIR / MAVIS_DATA_DIR，
 # StepCode 支持 STEP_CODING_AGENT_SESSION_DIR / STEP_CODING_AGENT_DIR，
 # Muse 用量导出目录支持 MUSE_USAGE_DIR。
-# Qoder CN CLI、Raft、WorkBuddy、CodeBuddy、Devin CLI、OpenMausBot、LiveAgent
-# 和 Antigravity CLI 的目录覆盖见 .env.example；这些变量都只在宿主机 CLI 使用。
-# 这些本地目录变量无需注入 Web 容器；详见 .env.example 和 README。
+# Qoder CN CLI、Raft、WorkBuddy、CodeBuddy、Devin CLI、OpenMausBot、LiveAgent、
+# Antigravity CLI、Claude Code、Codex、Cursor、Kiro、Crush 等本地目录覆盖见 .env.example；
+# 这些变量都只在宿主机 CLI / 桌面端使用，无需注入 Web 容器；详见 .env.example 和 README。
 # PGHOST / PGPORT / PGUSER / PGDATABASE 同理：只供宿主机 CLI 的
 # `tokenarena muse export --db` 通过 libpq 连接 Muse 运行时数据库，
 # 不要注入 Web 容器，以免影响容器内 Postgres 客户端的默认连接行为。
@@ -15,18 +15,30 @@ services:
     depends_on:
       db:
         condition: service_healthy
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
     restart: "no"
 
   web:
     image: ghcr.io/guji08233/tokenarena:latest
+    # Loopback only by default; set WEB_BIND_HOST=0.0.0.0 in .env only when
+    # exposing directly without a local reverse proxy.
     ports:
-      - "3000:3000"
+      - "${WEB_BIND_HOST:-127.0.0.1}:3000:3000"
     environment:
       - NODE_ENV=production
       - DATABASE_URL=${DATABASE_URL:-postgresql://postgres:postgres@db:5432/token_arena}
+      - DB_POOL_MAX=${DB_POOL_MAX:-}
       - TRANSACTION_TIMEOUT=${TRANSACTION_TIMEOUT:-}
-      - BETTER_AUTH_SECRET=${BETTER_AUTH_SECRET}
+      - RUN_MIGRATIONS_ON_START=${RUN_MIGRATIONS_ON_START:-true}
+      - BETTER_AUTH_SECRET=${BETTER_AUTH_SECRET:?Set BETTER_AUTH_SECRET in .env}
       - BETTER_AUTH_URL=${BETTER_AUTH_URL:-http://localhost:3000}
+      - BETTER_AUTH_TRUSTED_PROXIES=${BETTER_AUTH_TRUSTED_PROXIES:-}
+      - BETTER_AUTH_IP_ADDRESS_HEADERS=${BETTER_AUTH_IP_ADDRESS_HEADERS:-}
+      - APP_ORIGIN=${APP_ORIGIN:-}
       - AUTH_MODE=${AUTH_MODE:-self-hosted}
       - GITHUB_CLIENT_ID=${GITHUB_CLIENT_ID:-}
       - GITHUB_CLIENT_SECRET=${GITHUB_CLIENT_SECRET:-}
@@ -41,6 +53,8 @@ services:
       - WATCHA_CLIENT_SECRET=${WATCHA_CLIENT_SECRET:-}
       - DISCORD_CLIENT_ID=${DISCORD_CLIENT_ID:-}
       - DISCORD_CLIENT_SECRET=${DISCORD_CLIENT_SECRET:-}
+      - WECHAT_OPEN_APP_ID=${WECHAT_OPEN_APP_ID:-}
+      - WECHAT_OPEN_APP_SECRET=${WECHAT_OPEN_APP_SECRET:-}
       - CLARITY_ID=${CLARITY_ID:-}
       - GA_SECRET=${GA_SECRET:-}
     depends_on:
@@ -48,6 +62,23 @@ services:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/', { redirect: 'manual' }).then((r) => process.exit(r.status >= 200 && r.status < 500 ? 0 : 1)).catch(() => process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1g
     restart: unless-stopped
 
   db:
@@ -64,10 +95,21 @@ services:
     ports:
       - "127.0.0.1:5432:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres}"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-token_arena}"]
       interval: 5s
       timeout: 5s
       retries: 5
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1g
     restart: unless-stopped
 
 volumes:

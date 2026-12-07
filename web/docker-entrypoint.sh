@@ -2,9 +2,12 @@
 
 set -eu
 
-echo "Running Prisma migrations..."
-cd /app/web
-npx --no-install prisma migrate deploy
-cd /app
+if [ "${RUN_MIGRATIONS_ON_START:-true}" = "true" ]; then
+  echo "Running Prisma migrations..."
+  (
+    cd /opt/prisma-migrate
+    ./node_modules/.bin/prisma migrate deploy
+  )
+fi
 
-exec node web/server.js
+exec node /app/web/server.js

@@ -10,23 +10,49 @@ Next.js 16 App Router Web 应用，负责：
 
 ## 必需环境变量
 
-在 `web/.env` 中配置：
+在 `web/.env`（或使用 Docker Compose 时的仓库根目录 `.env`）中配置：
 
 ```bash
 DATABASE_URL=postgresql://postgres:postgres@localhost:5432/token_arena
 BETTER_AUTH_SECRET=your-secret
 BETTER_AUTH_URL=http://localhost:3000
-GA_SECRET=G-XXXXXXXXXX
 AUTH_MODE=self-hosted
 ```
 
-`GA_SECRET` 用于注入 Google Analytics 4（`gtag`）脚本；未配置时不会注入。
-
-可选：
+## 可选环境变量
 
 ```bash
+# 数据库连接池与事务超时
+DB_POOL_MAX=10
+TRANSACTION_TIMEOUT=15000
+
+# 本地 Prisma migrate dev / 数据库集成测试（仅开发与测试使用）
 SHADOW_DATABASE_URL=postgresql://postgres:postgres@localhost:5432/token_arena_shadow
+VERIFY_DATABASE_URL=postgresql://test:test@localhost:5432/tokenarena_test
+ALLOW_PRODUCTION_SEED=0
+
+# 反向代理真实客户端 IP 解析（仅在可信代理后按需配置）
+BETTER_AUTH_TRUSTED_PROXIES=
+BETTER_AUTH_IP_ADDRESS_HEADERS=cf-connecting-ip,x-real-ip
+
+# 对外站点 Origin（默认回退到 BETTER_AUTH_URL；优先使用服务端 APP_ORIGIN）
+APP_ORIGIN=https://your-domain.com
+NEXT_PUBLIC_APP_ORIGIN=https://your-domain.com
+
+# 容器运行时与构建信息
+RUN_MIGRATIONS_ON_START=true
+NEXT_PUBLIC_APP_VERSION=dev
+
+# 分析统计（留空或省略则不注入脚本）
+GA_SECRET=G-XXXXXXXXXX
+CLARITY_ID=your-project-id
+
+# 微信分享（留空或省略则禁用）
+WECHAT_OPEN_APP_ID=
+WECHAT_OPEN_APP_SECRET=
 ```
+
+`GA_SECRET` 用于注入 Google Analytics 4（`gtag`）脚本；未配置时不会注入。
 
 当 `AUTH_MODE=production` 时，还需要按需配置 OAuth 提供商环境变量：
 
@@ -82,6 +108,7 @@ pnpm --filter ./cli dev -- sync
 
 ```bash
 pnpm --filter ./web lint
+pnpm --filter ./web typecheck
 pnpm --filter ./web test
 pnpm --filter ./web build
 pnpm --filter ./web exec prisma validate

@@ -13,6 +13,8 @@ on:
         default: false
         type: boolean
 
+permissions: {}
+
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: guji08233/tokenarena
@@ -22,15 +24,17 @@ jobs:
     runs-on: ubuntu-latest
 
     permissions:
-      packages: write
       contents: read
+      packages: write
       security-events: write
+      id-token: write
 
     steps:
       - name: Check out
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ inputs.tag }}
+          persist-credentials: false
 
       - name: Resolve checked-out source
         id: source
@@ -39,12 +43,18 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [[ ! "$REQUESTED_REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$ ]]; then
+          if [[ ! "$REQUESTED_REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$ ]] \
+            || [[ "$REQUESTED_REF" == *".."* ]] \
+            || [[ "$REQUESTED_REF" == *"//"* ]] \
+            || [[ "$REQUESTED_REF" == *"/" ]]; then
             echo "Invalid Git ref for an image tag: $REQUESTED_REF" >&2
             exit 1
           fi
 
-          case "$REQUESTED_REF" in
+          # OCI tags cannot contain '/', so sanitize branch refs like feat/foo -> feat-foo.
+          image_tag="${REQUESTED_REF//\//-}"
+
+          case "$image_tag" in
             latest|migrate|buildcache)
               echo "Reserved container image tag: $REQUESTED_REF" >&2
               exit 1
@@ -55,13 +65,24 @@ jobs:
             EXPECTED_VERSION="${BASH_REMATCH[1]}" node <<'NODE'
           const fs = require("node:fs");
           const expected = process.env.EXPECTED_VERSION;
-          const packages = ["package.json", "cli/package.json", "web/package.json"];
+          const packages = [
+            "package.json",
+            "cli/package.json",
+            "web/package.json",
+            "desktop/package.json",
+            "desktop/src-tauri/tauri.conf.json",
+          ];
 
           for (const file of packages) {
             const version = JSON.parse(fs.readFileSync(file, "utf8")).version;
             if (version !== expected) {
               throw new Error(`${file} version ${version} does not match requested ref v${expected}`);
             }
+          }
+          const cargoToml = fs.readFileSync("desktop/src-tauri/Cargo.toml", "utf8");
+          const cargoVersion = cargoToml.match(/^version\s*=\s*"([^"]+)"/m)?.[1];
+          if (cargoVersion !== expected) {
+            throw new Error(`desktop/src-tauri/Cargo.toml version ${cargoVersion} does not match requested ref v${expected}`);
           }
           NODE
           fi
@@ -70,17 +91,18 @@ jobs:
           short_sha="${source_sha:0:7}"
           {
             echo "version=$REQUESTED_REF"
+            echo "image_tag=$image_tag"
             echo "sha=$source_sha"
             echo "short_sha=$short_sha"
           } >> "$GITHUB_OUTPUT"
 
-          echo "Building $REQUESTED_REF at $source_sha"
+          echo "Building $REQUESTED_REF (tag: $image_tag) at $source_sha"
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
       - name: Log in to Container Registry
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -88,13 +110,13 @@ jobs:
 
       - name: Extract metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           context: git
           flavor: latest=false
           tags: |
-            type=raw,value=${{ steps.source.outputs.version }}
+            type=raw,value=${{ steps.source.outputs.image_tag }}
             type=raw,value=${{ steps.source.outputs.short_sha }}
             type=raw,value=latest,enable=${{ inputs.publish_latest }}
           labels: |
@@ -103,60 +125,131 @@ jobs:
 
       - name: Extract migrate metadata
         id: meta-migrate
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           context: git
           flavor: latest=false
           tags: |
-            type=raw,value=${{ steps.source.outputs.version }}-migrate
+            type=raw,value=${{ steps.source.outputs.image_tag }}-migrate
             type=raw,value=${{ steps.source.outputs.short_sha }}-migrate
             type=raw,value=migrate,enable=${{ inputs.publish_latest }}
           labels: |
             org.opencontainers.image.revision=${{ steps.source.outputs.sha }}
             org.opencontainers.image.version=${{ steps.source.outputs.version }}-migrate
 
-      - name: Build and push Docker image (migrate)
+      - name: Build local Docker image for scan (migrate)
+        id: build-migrate-local
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: ./web/Dockerfile
+          target: migrate
+          platforms: linux/amd64
+          load: true
+          push: false
+          provenance: false
+          sbom: false
+          tags: tokenarena-scan:migrate
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache
+          cache-to: type=local,dest=/tmp/.buildx-cache-migrate,mode=max
+
+      - name: Build local Docker image for scan (web)
+        id: build-web-local
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: ./web/Dockerfile
+          target: runner
+          platforms: linux/amd64
+          load: true
+          push: false
+          provenance: false
+          sbom: false
+          tags: tokenarena-scan:runner
+          build-args: |
+            NEXT_PUBLIC_APP_VERSION=${{ steps.source.outputs.version }}
+          cache-from: |
+            type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache
+            type=local,src=/tmp/.buildx-cache-migrate
+          cache-to: type=local,dest=/tmp/.buildx-cache-web,mode=max
+
+      - name: Run Trivy vulnerability scan (migrate)
+        id: trivy-migrate
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: tokenarena-scan:migrate
+          severity: HIGH,CRITICAL
+          exit-code: 1
+          format: sarif
+          output: trivy-migrate-results.sarif
+
+      - name: Upload migrate Trivy scan results to GitHub Security tab
+        if: ${{ always() && hashFiles('trivy-migrate-results.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          sarif_file: trivy-migrate-results.sarif
+          category: trivy-migrate
+
+      - name: Run Trivy vulnerability scan (web)
+        id: trivy-web
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: tokenarena-scan:runner
+          severity: HIGH,CRITICAL
+          exit-code: 1
+          format: sarif
+          output: trivy-results.sarif
+
+      - name: Upload web Trivy scan results to GitHub Security tab
+        if: ${{ always() && hashFiles('trivy-results.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          sarif_file: trivy-results.sarif
+          category: trivy-web
+
+      - name: Fail if Trivy detected HIGH or CRITICAL vulnerabilities
+        if: ${{ steps.trivy-migrate.outcome == 'failure' || steps.trivy-web.outcome == 'failure' }}
+        run: |
+          echo "Blocking push: Trivy detected HIGH or CRITICAL vulnerabilities in migrate or runner image." >&2
+          exit 1
+
+      - name: Push Docker image (migrate)
         id: build-migrate
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: ./web/Dockerfile
           target: migrate
           platforms: linux/amd64
           push: true
+          provenance: true
+          sbom: true
           tags: ${{ steps.meta-migrate.outputs.tags }}
           labels: ${{ steps.meta-migrate.outputs.labels }}
-          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache
+          cache-from: |
+            type=local,src=/tmp/.buildx-cache-migrate
+            type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache
           cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache,mode=max,compression=zstd,oci-mediatypes=true
 
-      - name: Build and push Docker image (web)
+      - name: Push Docker image (web)
         id: build-web
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: ./web/Dockerfile
           target: runner
           platforms: linux/amd64
           push: true
+          provenance: true
+          sbom: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             NEXT_PUBLIC_APP_VERSION=${{ steps.source.outputs.version }}
-          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache
+          cache-from: |
+            type=local,src=/tmp/.buildx-cache-web
+            type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache
           cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache,mode=max,compression=zstd,oci-mediatypes=true
-
-      - name: Run Trivy vulnerability scan
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build-web.outputs.digest }}
-          severity: CRITICAL
-          exit-code: 0
-          format: sarif
-          output: trivy-results.sarif
-
-      - name: Upload Trivy scan results to GitHub Security tab
-        if: ${{ always() }}
-        uses: github/codeql-action/upload-sarif@v4
-        with:
-          sarif_file: trivy-results.sarif

@@ -1,60 +1,68 @@
 #!/bin/bash
 
-set -e
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
 
 echo "🚀 tokenarena Quick Start"
 echo ""
 
-# Check if .env exists
+# Verify required tools before creating or modifying .env
+for cmd in openssl curl docker; do
+    if ! command -v "$cmd" > /dev/null 2>&1; then
+        echo "❌ Required tool '$cmd' is not installed. Please install it first." >&2
+        exit 1
+    fi
+done
+
+if ! docker compose version > /dev/null 2>&1; then
+    echo "❌ Docker Compose is not available. Please install Docker Compose." >&2
+    exit 1
+fi
+
+write_env_atomically() {
+    local src_file="$1"
+    shift
+    local tmp_env
+    tmp_env="$(umask 077 && mktemp "${SCRIPT_DIR}/.env.tmp.XXXXXX")"
+    trap 'rm -f "$tmp_env"' RETURN
+    sed "$@" "$src_file" > "$tmp_env"
+    chmod 600 "$tmp_env"
+    mv "$tmp_env" .env
+    trap - RETURN
+}
+
+# Create .env atomically with owner-only permissions if missing
 if [ ! -f .env ]; then
     echo "📝 Creating .env file from .env.example..."
-    cp .env.example .env
+    # Generate a secure secret and hex database password (safe in DATABASE_URL without escaping)
+    SECRET="$(openssl rand -base64 32)"
+    DB_PASSWORD="$(openssl rand -hex 24)"
 
-    # Generate a secure secret
-    SECRET=$(openssl rand -base64 32)
-    # Hex keeps the password safe inside DATABASE_URL without escaping.
-    DB_PASSWORD=$(openssl rand -hex 24)
-    if [[ "$OSTYPE" == "darwin"* ]]; then
-        sed -i '' "s|your-secret-key-here|$SECRET|g" .env
-        sed -i '' -e "s|^POSTGRES_PASSWORD=postgres$|POSTGRES_PASSWORD=$DB_PASSWORD|" \
-            -e "s|postgresql://postgres:postgres@|postgresql://postgres:$DB_PASSWORD@|" .env
-    else
-        sed -i "s|your-secret-key-here|$SECRET|g" .env
-        sed -i -e "s|^POSTGRES_PASSWORD=postgres$|POSTGRES_PASSWORD=$DB_PASSWORD|" \
-            -e "s|postgresql://postgres:postgres@|postgresql://postgres:$DB_PASSWORD@|" .env
-    fi
+    write_env_atomically .env.example \
+        -e "s|your-secret-key-here|$SECRET|g" \
+        -e "s|^POSTGRES_PASSWORD=postgres$|POSTGRES_PASSWORD=$DB_PASSWORD|" \
+        -e "s|postgresql://postgres:postgres@|postgresql://postgres:$DB_PASSWORD@|"
+
     echo "✅ Generated BETTER_AUTH_SECRET"
-    echo "✅ Generated POSTGRES_PASSWORD (also written into DATABASE_URL)"
+    echo "✅ Generated POSTGRES_PASSWORD (also written into DATABASE_URL for token_arena)"
     echo "   Reusing an existing database volume? Set both back to its password."
     echo ""
     echo "⚠️  Please edit .env to configure:"
     echo "   - BETTER_AUTH_URL: Your public URL (default: http://localhost:3000)"
-    echo "   - DATABASE_URL: Your database connection (for docker compose use host: db)"
+    echo "   - DATABASE_URL: Your database connection (for docker compose use host: db, db: token_arena)"
     echo "   - AUTH_MODE: self-hosted or production"
     echo "   - OAuth provider credentials (only if AUTH_MODE=production)"
     echo ""
-fi
-
-if grep -q "postgresql://postgres:postgres@localhost:5432/tokens_burned" .env; then
-    if [[ "$OSTYPE" == "darwin"* ]]; then
-        sed -i '' "s|postgresql://postgres:postgres@localhost:5432/tokens_burned|postgresql://postgres:postgres@db:5432/tokens_burned|g" .env
-    else
-        sed -i "s|postgresql://postgres:postgres@localhost:5432/tokens_burned|postgresql://postgres:postgres@db:5432/tokens_burned|g" .env
+else
+    chmod 600 .env
+    if grep -q "your-secret-key-here" .env; then
+        SECRET="$(openssl rand -base64 32)"
+        write_env_atomically .env -e "s|your-secret-key-here|$SECRET|g"
+        echo "✅ Replaced placeholder BETTER_AUTH_SECRET in existing .env"
+        echo ""
     fi
-    echo "✅ Updated DATABASE_URL to use the docker-compose db service"
-    echo ""
-fi
-
-# Check if Docker is installed
-if ! command -v docker &> /dev/null; then
-    echo "❌ Docker is not installed. Please install Docker first."
-    exit 1
-fi
-
-# Check if docker compose is available
-if ! docker compose version &> /dev/null; then
-    echo "❌ Docker Compose is not available. Please install Docker Compose."
-    exit 1
 fi
 
 echo "🐳 Starting services with Docker Compose..."
@@ -66,11 +74,11 @@ sleep 5
 
 # Check if web is healthy
 for i in {1..30}; do
-    if curl -s http://localhost:3000 > /dev/null 2>&1; then
+    if curl -fsS http://127.0.0.1:3000 > /dev/null 2>&1; then
         echo "✅ Web service is ready!"
         break
     fi
-    if [ $i -eq 30 ]; then
+    if [ "$i" -eq 30 ]; then
         echo "⚠️  Web service might still be starting. Check logs: docker compose logs web"
     fi
     sleep 2

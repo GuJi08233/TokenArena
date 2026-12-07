@@ -4,10 +4,22 @@ updates:
   - package-ecosystem: "npm"
     directory: "/"
     schedule:
-      interval: "weekly"           # 每周检查
-    open-pull-requests-limit: 4    # 最多同时开 4 个 PR
+      interval: "weekly" # 每周检查
+    open-pull-requests-limit: 4 # 最多同时开 4 个 PR
     groups:
       minor-and-patch:
+        update-types:
+          - minor
+          - patch
+
+  # ========== Cargo (Desktop Tauri backend) ==========
+  - package-ecosystem: "cargo"
+    directory: "/desktop/src-tauri"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 3
+    groups:
+      cargo-minor-patch:
         update-types:
           - minor
           - patch
@@ -24,7 +36,13 @@ updates:
           - minor
           - patch
 
-  # ========== Docker（可选）==========
+  # ========== Docker ==========
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 2
+
   - package-ecosystem: "docker"
     directory: "/web"
     schedule:

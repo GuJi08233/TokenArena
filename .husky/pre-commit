@@ -1,6 +1,17 @@
+#!/bin/sh
+set -eu
+
 if git diff --cached --name-only --diff-filter=ACMR | grep -q '^web/'; then
+  readme_had_unstaged=0
+  if ! git diff --quiet -- README.md; then
+    readme_had_unstaged=1
+  fi
+
   pnpm run react-doctor:badge
-  git add README.md
+
+  if [ "$readme_had_unstaged" -eq 0 ] && ! git diff --quiet -- README.md; then
+    git add README.md
+  fi
 fi
 
-pnpm run lint:cli && pnpm run lint:desktop && pnpm run lint:web && pnpm run format:cli && pnpm run format:desktop && pnpm run format:web
+pnpm run check
