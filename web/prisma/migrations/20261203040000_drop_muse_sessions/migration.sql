@@ -2,7 +2,7 @@
 -- Remove historical Muse rows from "UsageSession" and resync cached session
 -- aggregates without modifying any "UsageBucket" token counts.
 
-CREATE TEMP TABLE "_deleted_muse_days" ON COMMIT DROP AS
+CREATE TEMP TABLE "_deleted_muse_days" AS
 SELECT DISTINCT
   "userId",
   date_trunc('day', "firstMessageAt" + INTERVAL '8 hours') - INTERVAL '8 hours' AS "statDate"
@@ -71,3 +71,5 @@ WHERE u."userId" = affected."userId";
 
 DELETE FROM "leaderboard_snapshot"
 WHERE EXISTS (SELECT 1 FROM "_deleted_muse_days");
+
+DROP TABLE IF EXISTS "_deleted_muse_days";
