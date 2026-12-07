@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { requireAdminApiSession } from "@/lib/admin-auth";
+import { testDecisionModelConnection } from "@/lib/moderation/decision-client";
 import { getRuntimeSettings } from "@/lib/system-settings";
 
 const NO_STORE_HEADERS = {
@@ -19,14 +20,6 @@ const testRequestSchema = z
   })
   .optional();
 
-type ModelTestResult = {
-  model: string;
-  ok: boolean;
-  status: number | null;
-  latencyMs: number;
-  error?: string;
-};
-
 function normalizeModels(
   input: string[] | string | undefined,
   fallback: string[],
@@ -43,67 +36,6 @@ function normalizeModels(
     return cleaned.length > 0 ? cleaned : fallback;
   }
   return fallback;
-}
-
-async function pingDecisionModel(
-  endpoint: string,
-  apiKey: string,
-  model: string,
-): Promise<ModelTestResult> {
-  const startedAt = Date.now();
-  try {
-    const response = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model,
-        question: "Is 2 + 2 equal to 4?",
-        response_format: "noul",
-      }),
-      signal: AbortSignal.timeout(HEALTH_CHECK_TIMEOUT_MS),
-    });
-
-    const latencyMs = Date.now() - startedAt;
-    if (!response.ok) {
-      let errorText = `HTTP ${response.status}`;
-      try {
-        const text = (await response.text()).trim();
-        if (text) {
-          errorText = `${errorText}: ${text.slice(0, 200)}`;
-        }
-      } catch {
-        // Ignore response body read failures.
-      }
-      return {
-        model,
-        ok: false,
-        status: response.status,
-        latencyMs,
-        error: errorText,
-      };
-    }
-
-    return {
-      model,
-      ok: true,
-      status: response.status,
-      latencyMs,
-    };
-  } catch (error) {
-    const latencyMs = Date.now() - startedAt;
-    const message =
-      error instanceof Error ? error.message : "Connection failed";
-    return {
-      model,
-      ok: false,
-      status: null,
-      latencyMs,
-      error: message,
-    };
-  }
 }
 
 export async function POST(request: Request) {
@@ -155,7 +87,6 @@ export async function POST(request: Request) {
     );
   }
 
-  let endpoint: string;
   try {
     const parsedUrl = new URL(baseUrl);
     if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
@@ -164,7 +95,6 @@ export async function POST(request: Request) {
         { status: 400, headers: NO_STORE_HEADERS },
       );
     }
-    endpoint = `${baseUrl.replace(/\/+$/, "")}/v1/systemone`;
   } catch {
     return NextResponse.json(
       { error: "INVALID_API_BASE_URL" },
@@ -172,9 +102,12 @@ export async function POST(request: Request) {
     );
   }
 
-  const results = await Promise.all(
-    models.map((model) => pingDecisionModel(endpoint, apiKey, model)),
-  );
+  const results = await testDecisionModelConnection({
+    apiBaseUrl: baseUrl,
+    apiKey,
+    models,
+    timeoutMs: HEALTH_CHECK_TIMEOUT_MS,
+  });
 
   return NextResponse.json({ results }, { headers: NO_STORE_HEADERS });
 }

@@ -29,16 +29,19 @@ describe("decision-client", () => {
     expect(DOMAIN_BASELINES).toContain("Prompt injection");
     expect(DOMAIN_BASELINES).toContain("INT32");
 
-    expect(MODERATION_QUESTIONS.map((q) => q.name)).toEqual([
+    expect(Object.keys(MODERATION_QUESTIONS)).toEqual([
       "verdict",
       "should_quarantine",
       "is_malicious_spoofing",
       "risk_severity",
     ]);
-    expect(MODERATION_QUESTIONS[0].type).toBe("choice");
-    expect(MODERATION_QUESTIONS[1].type).toBe("noul");
-    expect(MODERATION_QUESTIONS[2].type).toBe("noul");
-    expect(MODERATION_QUESTIONS[3].type).toBe("score");
+    expect(MODERATION_QUESTIONS.verdict.type).toBe("choice");
+    expect(MODERATION_QUESTIONS.should_quarantine.type).toBe("noul");
+    expect(MODERATION_QUESTIONS.is_malicious_spoofing.type).toBe("noul");
+    expect(MODERATION_QUESTIONS.risk_severity.type).toBe("score");
+    expect(MODERATION_QUESTIONS.should_quarantine.instructions).toContain(
+      "5–500 tok/s",
+    );
   });
 
   it("evaluates all configured models in parallel and aggregates consensus", async () => {
@@ -46,20 +49,17 @@ describe("decision-client", () => {
       .mockResolvedValueOnce(
         new Response(
           JSON.stringify({
-            answers: [
-              { name: "verdict", value: "suspected_fraud" },
-              {
-                name: "should_quarantine",
-                value: true,
-                probabilities: { true: 0.94, false: 0.06 },
+            model: "drex-max-v1.2",
+            answers: {
+              verdict: {
+                type: "choice",
+                choice: "suspected_fraud",
+                confidence: 0.96,
               },
-              {
-                name: "is_malicious_spoofing",
-                value: true,
-                probabilities: { true: 0.91, false: 0.09 },
-              },
-              { name: "risk_severity", expected_score: 3.8 },
-            ],
+              should_quarantine: { type: "noul", noul: 0.94 },
+              is_malicious_spoofing: { type: "noul", noul: 0.91 },
+              risk_severity: { type: "score", score: 3.8 },
+            },
           }),
           { status: 200 },
         ),
@@ -109,6 +109,16 @@ describe("decision-client", () => {
       Authorization: "Bearer secret-key",
       "Content-Type": "application/json",
     });
+    const parsedReqBody = JSON.parse(String(init.body)) as {
+      model: string;
+      state: string;
+      questions: Record<string, { type: string; instructions: string }>;
+    };
+    expect(parsedReqBody.model).toBe("drex-max-v1.2");
+    expect(typeof parsedReqBody.state).toBe("string");
+    expect(Array.isArray(parsedReqBody.questions)).toBe(false);
+    expect(parsedReqBody.questions.verdict.type).toBe("choice");
+    expect(parsedReqBody.questions.should_quarantine.type).toBe("noul");
 
     expect(consensus.modelCount).toBe(3);
     expect(consensus.votesQuarantine).toBe(2);
@@ -191,7 +201,11 @@ describe("decision-client", () => {
     });
 
     const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-    const body = JSON.parse(String(init.body)) as { questions: unknown[] };
-    expect(body.questions).toHaveLength(1);
+    const body = JSON.parse(String(init.body)) as {
+      state: string;
+      questions: Record<string, unknown>;
+    };
+    expect(typeof body.state).toBe("string");
+    expect(Object.keys(body.questions)).toEqual(["ping"]);
   });
 });
