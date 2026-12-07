@@ -414,4 +414,28 @@ describe("UsagePage", () => {
     expect(markup).toContain('href="/usage?preset=30d"');
     expect(mocks.EmptyState).not.toHaveBeenCalled();
   });
+
+  it("redirects to default usage route when custom range resolves as inverted", async () => {
+    const { InvalidDateRangeError } = await import("@/lib/usage/date-range");
+    mocks.getUsageDashboardData.mockRejectedValueOnce(
+      new InvalidDateRangeError(),
+    );
+    mocks.redirect.mockImplementationOnce(() => {
+      throw new Error("NEXT_REDIRECT");
+    });
+    const { default: UsagePage } = await import("@/app/[locale]/usage/page");
+
+    await expect(
+      UsagePage({
+        params: Promise.resolve({ locale: "zh" }),
+        searchParams: Promise.resolve({
+          preset: "custom",
+          from: "2026-03-25",
+          to: "2026-03-24T10:00:00Z",
+        }),
+      }),
+    ).rejects.toThrow("NEXT_REDIRECT");
+
+    expect(mocks.redirect).toHaveBeenCalledWith("/zh/usage");
+  });
 });

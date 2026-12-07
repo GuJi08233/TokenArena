@@ -28,6 +28,7 @@ import { buildActivitySvgUrl } from "@/lib/social/heatmap-svg";
 import { getActivityHeatmap365 } from "@/lib/social/queries";
 import { dashboardQuerySchema } from "@/lib/usage/contracts";
 import { getUsageDashboardData } from "@/lib/usage/dashboard.server";
+import { InvalidDateRangeError } from "@/lib/usage/date-range";
 import { formatDateTime } from "@/lib/usage/format";
 import { getFilterOptions } from "@/lib/usage/queries";
 import {
@@ -106,7 +107,7 @@ export default async function UsagePage({
   const session = await getSessionOrRedirect(locale);
   redirectIfUsernameSetupNeeded(locale, session.user);
   const query = resolveQueryParams(resolvedSearchParams, locale);
-  const [t, tProfile, { dashboard, preference }] = await Promise.all([
+  const [t, tProfile, dashboardResult] = await Promise.all([
     getTranslations({ locale, namespace: "usage" }),
     getTranslations({
       locale,
@@ -115,8 +116,17 @@ export default async function UsagePage({
     getUsageDashboardData({
       userId: session.user.id,
       query,
+    }).catch((error: unknown) => {
+      if (error instanceof InvalidDateRangeError) {
+        return null;
+      }
+      throw error;
     }),
   ]);
+  if (!dashboardResult) {
+    redirect(`/${locale}/usage`);
+  }
+  const { dashboard, preference } = dashboardResult;
   // Run the secondary queries after the dashboard snapshot has been reduced.
   // Keeping these phases separate avoids retaining several large Prisma result
   // sets in memory at the same time.

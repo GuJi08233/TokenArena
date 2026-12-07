@@ -987,6 +987,90 @@ describe("getUsageDashboardSnapshot", () => {
       totalSeconds: 0,
     });
   });
+
+  it("emits RSC-serializable plain objects in dimension trends without polluting Object.prototype", async () => {
+    const assertRscPlainObjects = (value: unknown, path = "root") => {
+      if (value === null || typeof value !== "object") {
+        return;
+      }
+      if (Array.isArray(value)) {
+        value.forEach((item, index) => {
+          assertRscPlainObjects(item, `${path}[${index}]`);
+        });
+        return;
+      }
+      if (value instanceof Date) {
+        return;
+      }
+      expect(
+        Object.getPrototypeOf(value),
+        `${path} must have Object.prototype for RSC Flight serialization`,
+      ).toBe(Object.prototype);
+      for (const [key, nested] of Object.entries(value)) {
+        assertRscPlainObjects(nested, `${path}.${key}`);
+      }
+    };
+
+    mocks.usageBucketFindMany
+      .mockResolvedValueOnce([
+        {
+          id: "b1",
+          deviceId: "dev_1",
+          source: "codex",
+          model: "__proto__",
+          projectKey: "proj",
+          projectLabel: "Project",
+          bucketStart: new Date("2026-03-25T04:00:00.000Z"),
+          totalTokens: 500,
+          inputTokens: 300,
+          outputTokens: 200,
+          reasoningTokens: 0,
+          cachedTokens: 0,
+          cacheCreationTokens: 0,
+        },
+        {
+          id: "b2",
+          deviceId: "dev_1",
+          source: "codex",
+          model: "constructor",
+          projectKey: "proj",
+          projectLabel: "Project",
+          bucketStart: new Date("2026-03-25T04:00:00.000Z"),
+          totalTokens: 250,
+          inputTokens: 150,
+          outputTokens: 100,
+          reasoningTokens: 0,
+          cachedTokens: 0,
+          cacheCreationTokens: 0,
+        },
+      ])
+      .mockResolvedValueOnce([]);
+
+    const snapshot = await getUsageDashboardSnapshot({
+      userId: "user_123",
+      range,
+      filters: {},
+    });
+
+    assertRscPlainObjects(snapshot);
+    expect("totalTokens" in Object.prototype).toBe(false);
+
+    const lastModelByKey = snapshot.modelTrend.points.at(-1)?.byKey;
+    expect(lastModelByKey).toBeDefined();
+    expect(Object.getPrototypeOf(lastModelByKey)).toBe(Object.prototype);
+    expect(
+      Object.getOwnPropertyDescriptor(lastModelByKey, "__proto__")?.value,
+    ).toEqual({
+      totalTokens: 500,
+      estimatedCostUsd: 0,
+      totalSeconds: 0,
+    });
+    expect(lastModelByKey?.constructor).toEqual({
+      totalTokens: 250,
+      estimatedCostUsd: 0,
+      totalSeconds: 0,
+    });
+  });
 });
 
 describe("getTokenTrend", () => {

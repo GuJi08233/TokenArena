@@ -781,7 +781,10 @@ function buildDimensionTrend(input: {
 
   const points: DimensionTrendPoint[] = Array.from(seeded.values()).map(
     (point) => {
-      const byKey = Object.create(null) as Record<string, DimensionTrendValue>;
+      // Must stay a plain object (`Object.prototype`) so Next.js RSC Flight
+      // can serialize `toolTrend` / `modelTrend` into Client Components; using
+      // `Object.defineProperty` avoids invoking `Object.prototype.__proto__`.
+      const byKey: Record<string, DimensionTrendValue> = {};
       for (const [entryKey, value] of point.byKey.entries()) {
         Object.defineProperty(byKey, entryKey, {
           value,
