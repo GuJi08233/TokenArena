@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.35.2](https://github.com/GuJi08233/TokenArena/compare/v0.35.1...v0.35.2) (2026-12-07)
+
+
+### Bug Fixes
+
+* **web:** return plain objects from buildDimensionTrend for RSC serialization ([3dc00ba](https://github.com/GuJi08233/TokenArena/commit/3dc00baecbc2363692d814a08986e3d07f2305c7))
+
 ## [0.35.1](https://github.com/GuJi08233/TokenArena/compare/v0.35.0...v0.35.1) (2026-12-07)
 
 
