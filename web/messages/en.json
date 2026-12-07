@@ -782,7 +782,8 @@
       "register": "Register",
       "leaderboard": "Leaderboard",
       "openSourceGitHub": "View source on GitHub",
-      "achievements": "Achievements"
+      "achievements": "Achievements",
+      "admin": "Admin"
     },
     "profile": {
       "activityTitle": "AI Coding Activity",
@@ -1343,6 +1344,135 @@
       "title": "See where you rank",
       "description": "Setup takes a few minutes; after that your usage syncs on its own.",
       "button": "Get started"
+    }
+  },
+  "admin": {
+    "page": {
+      "title": "Admin Panel",
+      "description": "Manage authentication providers, AI anti-fraud moderation, review queue, and user roles."
+    },
+    "tabs": {
+      "auth": "Auth & Integrations",
+      "moderationSettings": "AI Anti-Fraud",
+      "moderationQueue": "Moderation Queue",
+      "users": "Users"
+    },
+    "sources": {
+      "db": "DB",
+      "env": "ENV",
+      "default": "Default",
+      "none": "Not configured"
+    },
+    "common": {
+      "save": "Save changes",
+      "saving": "Saving...",
+      "saved": "Settings saved.",
+      "saveFailed": "Failed to save settings.",
+      "copy": "Copy",
+      "copied": "Copied",
+      "clear": "Clear",
+      "clearPending": "Will clear on save",
+      "undoClear": "Undo",
+      "refresh": "Refresh",
+      "loading": "Loading...",
+      "loadFailed": "Failed to load data.",
+      "leaveBlankToKeep": "Leave blank to keep existing",
+      "enterSecret": "Enter secret"
+    },
+    "auth": {
+      "modeTitle": "Authentication Mode",
+      "modeDescription": "Switch between self-hosted email/password sign-in and production OAuth providers.",
+      "modeSelfHosted": "Self-hosted",
+      "modeSelfHostedDesc": "Email & password registration plus passkeys.",
+      "modeProduction": "Production",
+      "modeProductionDesc": "OAuth sign-in providers plus passkeys.",
+      "oauthTitle": "OAuth Providers",
+      "oauthDescription": "Configure client credentials for each provider. Register the callback URL shown on each card with the provider.",
+      "clientId": "Client ID",
+      "clientSecret": "Client Secret",
+      "baseUrl": "GitLab Base URL",
+      "baseUrlPlaceholder": "https://gitlab.example.com",
+      "callbackUrl": "Callback URL",
+      "integrationsTitle": "Analytics & Third-Party Integrations",
+      "integrationsDescription": "Optional analytics and WeChat Open Platform credentials.",
+      "gaSecret": "Google Analytics ID / Secret",
+      "clarityId": "Microsoft Clarity Project ID",
+      "wechatOpenAppId": "WeChat Open App ID",
+      "wechatOpenAppSecret": "WeChat Open App Secret"
+    },
+    "moderationSettings": {
+      "title": "AI Anti-Fraud Moderation",
+      "description": "Configure the SystemOne multi-model decision ensemble used to detect anomalous usage submissions.",
+      "enabled": "Enable AI Moderation",
+      "enabledDesc": "Evaluate suspicious usage ingest bursts with the configured decision models.",
+      "mode": "Enforcement Mode",
+      "modeShadow": "Shadow",
+      "modeShadowDesc": "Log verdicts to the review queue without excluding users from leaderboards.",
+      "modeEnforce": "Enforce",
+      "modeEnforceDesc": "Automatically quarantine flagged usage windows from leaderboards.",
+      "apiBaseUrl": "SystemOne API Base URL",
+      "apiBaseUrlPlaceholder": "https://api.systemone.example",
+      "apiKey": "SystemOne API Key",
+      "models": "Decision Models (comma-separated)",
+      "modelsPlaceholder": "drex-max-v1.2,subq-snap-1.3,jev-1.14.0",
+      "quarantineThreshold": "Quarantine Threshold (0.50 - 0.99)",
+      "minVotes": "Minimum Quarantine Votes (1 - 5)",
+      "testConnection": "Test Connection",
+      "testingConnection": "Testing...",
+      "testSuccess": "OK",
+      "testFailed": "Failed",
+      "testLatency": "{ms} ms",
+      "testError": "Connection test failed."
+    },
+    "moderationQueue": {
+      "title": "Moderation Queue",
+      "description": "Review flagged usage anomaly submissions and quarantine or restore them on the leaderboard.",
+      "filters": {
+        "all": "All",
+        "pending_review": "Pending",
+        "shadow": "Shadow",
+        "quarantined": "Quarantined",
+        "approved": "Approved"
+      },
+      "empty": "No moderation reviews match this filter.",
+      "votes": "{votes}/{total} quarantine votes",
+      "maxProb": "Max prob: {prob}",
+      "reason": "Trigger",
+      "source": "Source",
+      "window": "Window",
+      "modelBreakdown": "Model Verdicts",
+      "featuresSummary": "Inspect extracted features JSON",
+      "quarantineAction": "Quarantine from Leaderboard",
+      "approveAction": "Approve & Restore",
+      "actionSuccess": "Review updated.",
+      "actionFailed": "Failed to update review."
+    },
+    "users": {
+      "title": "Users",
+      "description": "Search accounts, manage admin privileges, and exclude or restore users on leaderboards.",
+      "searchPlaceholder": "Search by name, @username, or email...",
+      "searchButton": "Search",
+      "empty": "No users found.",
+      "columns": {
+        "user": "User",
+        "role": "Role",
+        "leaderboard": "Leaderboard",
+        "reviews": "Reviews",
+        "actions": "Actions"
+      },
+      "roleAdmin": "Admin",
+      "roleUser": "User",
+      "envAdminBadge": "ENV",
+      "leaderboardActive": "Active",
+      "leaderboardExcluded": "Excluded",
+      "partialExclusions": "{count} window(s)",
+      "promoteAdmin": "Make Admin",
+      "demoteUser": "Revoke Admin",
+      "excludeLeaderboard": "Exclude",
+      "restoreLeaderboard": "Restore",
+      "cannotDemoteSelf": "You cannot demote your own admin role.",
+      "updateSuccess": "User updated.",
+      "updateFailed": "Failed to update user."
     }
   }
 }
