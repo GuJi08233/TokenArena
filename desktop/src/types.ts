@@ -256,6 +256,7 @@ export interface DesktopSettings {
   paused: boolean;
   autoRefreshIntervalMs: number;
   dismissedRebuildHintAt?: string | null;
+  dismissedUpdateVersion?: string | null;
 }
 
 export interface PendingRebuildHint {
@@ -289,6 +290,7 @@ export interface BootstrapState {
   todayTokens: number | null;
   syncRunning: boolean;
   scanRunning: boolean;
+  updateInProgress?: boolean;
 }
 
 export type SyncProgressEvent =
@@ -304,3 +306,35 @@ export type SyncProgressEvent =
       batch: number;
       totalBatches: number;
     };
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  tagName: string;
+  hasUpdate: boolean;
+  releaseUrl: string;
+  publishedAt?: string | null;
+  releaseNotes?: string | null;
+  installerName?: string | null;
+  installerUrl?: string | null;
+  installerSize?: number | null;
+  checksumUrl?: string | null;
+  expectedSha256?: string | null;
+  canAutoInstall: boolean;
+  unavailableReason?: string | null;
+}
+
+export type UpdateProgressPhase =
+  | "fetching_checksum"
+  | "downloading"
+  | "verifying"
+  | "launching"
+  | "error";
+
+export interface UpdateProgressEvent {
+  phase: UpdateProgressPhase;
+  downloadedBytes: number;
+  totalBytes?: number | null;
+  percent?: number | null;
+  message: string;
+}

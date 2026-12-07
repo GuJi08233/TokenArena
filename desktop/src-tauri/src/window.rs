@@ -17,6 +17,9 @@ pub fn ensure_main_window(app: &AppHandle) -> Result<(), String> {
     return Ok(());
   }
 
+  let state = app.state::<AppState>();
+  state.main_window_ready.store(false, Ordering::SeqCst);
+
   let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
     .title("TokenArena")
     .inner_size(940.0, 640.0)
@@ -30,8 +33,12 @@ pub fn ensure_main_window(app: &AppHandle) -> Result<(), String> {
     .map_err(|e| format!("Failed to build main window: {e}"))?;
 
   let app_handle = app.clone();
-  window.on_window_event(move |event| {
-    if let WindowEvent::CloseRequested { .. } = event {
+  window.on_window_event(move |event| match event {
+    WindowEvent::Destroyed => {
+      let state = app_handle.state::<AppState>();
+      state.main_window_ready.store(false, Ordering::SeqCst);
+    }
+    WindowEvent::CloseRequested { .. } => {
       let state = app_handle.state::<AppState>();
       if state.is_quitting.load(Ordering::SeqCst) {
         return;
@@ -52,6 +59,7 @@ pub fn ensure_main_window(app: &AppHandle) -> Result<(), String> {
       state.is_quitting.store(true, Ordering::SeqCst);
       app_handle.exit(0);
     }
+    _ => {}
   });
 
   // Safety fallback in case the frontend misses `show_main_window` on startup.

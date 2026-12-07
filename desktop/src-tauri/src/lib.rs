@@ -3,6 +3,7 @@ mod config;
 mod paths;
 mod scheduler;
 mod tray;
+mod updater;
 mod window;
 mod worker;
 
@@ -21,6 +22,9 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::sync::atomic::Ordering;
 use tray::{init_tray, refresh_tray};
+use updater::{
+  check_for_update_impl, download_and_install_update_impl, strip_leading_v, UpdateCheckResult,
+};
 use window::{ensure_main_window, spawn_ensure_main_window};
 use worker::run_verify;
 
@@ -55,10 +59,14 @@ fn get_bootstrap_state(app: AppHandle, state: tauri::State<'_, AppState>) -> Boo
 }
 
 #[tauri::command]
-fn show_main_window(app: AppHandle) {
+fn show_main_window(app: AppHandle, state: tauri::State<'_, AppState>) {
   if let Some(window) = app.get_webview_window("main") {
     let _ = window.show();
     let _ = window.set_focus();
+  }
+  state.main_window_ready.store(true, Ordering::SeqCst);
+  if state.pending_tray_check_update.swap(false, Ordering::SeqCst) {
+    let _ = app.emit("tray-check-update", ());
   }
 }
 
@@ -168,6 +176,7 @@ fn save_desktop_settings(
       paused: input.paused,
       auto_refresh_interval_ms,
       dismissed_rebuild_hint_at: rt.desktop_settings.dismissed_rebuild_hint_at.clone(),
+      dismissed_update_version: rt.desktop_settings.dismissed_update_version.clone(),
     };
     rt.desktop_settings.clone()
   };
@@ -189,6 +198,46 @@ fn dismiss_rebuild_hint(
   let next_desktop = {
     let mut rt = state.runtime.lock().unwrap();
     rt.desktop_settings.dismissed_rebuild_hint_at = Some(detected_at);
+    rt.desktop_settings.clone()
+  };
+  state.mark_self_write();
+  save_desktop_settings_to(&get_desktop_config_path(), &next_desktop)?;
+  let _ = app.emit("state-changed", ());
+  Ok(state.bootstrap_state(&app.package_info().version.to_string()))
+}
+
+#[tauri::command]
+async fn check_for_update(
+  app: AppHandle,
+  state: tauri::State<'_, AppState>,
+) -> Result<UpdateCheckResult, String> {
+  check_for_update_impl(&app, &state).await
+}
+
+#[tauri::command]
+async fn download_and_install_update(
+  app: AppHandle,
+  state: tauri::State<'_, AppState>,
+  expected_version: Option<String>,
+) -> Result<(), String> {
+  download_and_install_update_impl(&app, &state, expected_version).await
+}
+
+#[tauri::command]
+fn dismiss_update_version(
+  app: AppHandle,
+  state: tauri::State<'_, AppState>,
+  version: String,
+) -> Result<BootstrapState, String> {
+  let normalized = strip_leading_v(&version);
+  let next_val = if normalized.is_empty() {
+    None
+  } else {
+    Some(normalized.to_string())
+  };
+  let next_desktop = {
+    let mut rt = state.runtime.lock().unwrap();
+    rt.desktop_settings.dismissed_update_version = next_val;
     rt.desktop_settings.clone()
   };
   state.mark_self_write();
@@ -326,6 +375,9 @@ pub fn run() {
       save_upload_config,
       save_desktop_settings,
       dismiss_rebuild_hint,
+      check_for_update,
+      download_and_install_update,
+      dismiss_update_version,
       open_external_url,
       open_config_dir,
       query_usage_overview,

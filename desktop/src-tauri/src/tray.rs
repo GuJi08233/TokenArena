@@ -1,7 +1,7 @@
 use crate::config::{can_upload, save_desktop_settings_to, AppState, DEFAULT_API_URL};
 use crate::paths::get_desktop_config_path;
 use crate::scheduler::{perform_scan, perform_sync};
-use crate::window::spawn_ensure_main_window;
+use crate::window::{ensure_main_window, spawn_ensure_main_window};
 use chrono::{DateTime, Local};
 use std::sync::atomic::Ordering;
 use tauri::menu::{CheckMenuItemBuilder, Menu, MenuItemBuilder};
@@ -77,6 +77,8 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     .enabled(!(sync_running || scan_running))
     .build(app)?;
 
+  let check_update_item = MenuItemBuilder::with_id("check_update", "检查更新").build(app)?;
+
   let autostart_item = CheckMenuItemBuilder::with_id("toggle_autostart", "开机自启")
     .checked(auto_start)
     .build(app)?;
@@ -103,6 +105,7 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
 
   builder
     .separator()
+    .item(&check_update_item)
     .item(&autostart_item)
     .separator()
     .item(&quit_item)
@@ -234,6 +237,28 @@ pub fn init_tray(app: &AppHandle) -> tauri::Result<()> {
           };
           let target = format!("{api_url}/leaderboard");
           let _ = app.opener().open_url(target, None::<&str>);
+        }
+        "check_update" => {
+          let app_handle = app.clone();
+          tauri::async_runtime::spawn(async move {
+            let state = app_handle.state::<AppState>();
+            state
+              .pending_tray_check_update
+              .store(true, Ordering::SeqCst);
+            if ensure_main_window(&app_handle).is_ok() {
+              if state.main_window_ready.load(Ordering::SeqCst)
+                && state
+                  .pending_tray_check_update
+                  .swap(false, Ordering::SeqCst)
+              {
+                let _ = app_handle.emit("tray-check-update", ());
+              }
+            } else {
+              state
+                .pending_tray_check_update
+                .store(false, Ordering::SeqCst);
+            }
+          });
         }
         "quit" => {
           let state = app.state::<AppState>();

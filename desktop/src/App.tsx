@@ -1,28 +1,46 @@
-import { AlertTriangle, BarChart3, RotateCcw, Settings, X } from "lucide-react";
+import {
+  AlertTriangle,
+  BarChart3,
+  Download,
+  ExternalLink,
+  RefreshCw,
+  RotateCcw,
+  Settings,
+  X,
+} from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  checkForUpdate,
   dismissRebuildHint,
+  dismissUpdateVersion,
+  downloadAndInstallUpdate,
   getBootstrapState,
   onStateChanged,
   onSyncProgress,
+  onTrayCheckUpdate,
+  onUpdateProgress,
   onUsageUpdated,
+  openExternalUrl,
   refreshUsage,
   saveDesktopSettings,
   showMainWindow,
   triggerSync,
 } from "./lib/api";
-import { formatCompactTokens } from "./lib/format";
+import { formatBytes, formatCompactTokens } from "./lib/format";
 import { SettingsPage } from "./pages/SettingsPage";
 import { UsageAnalyticsPage } from "./pages/UsageAnalyticsPage";
 import type {
   BootstrapState,
   SyncProgressEvent,
   ThemePreference,
+  UpdateCheckResult,
+  UpdateProgressEvent,
 } from "./types";
 
 type NavTab = "analytics" | "settings";
 
 const MIN_FOCUS_REFRESH_GAP_MS = 15_000;
+const STARTUP_UPDATE_CHECK_DELAY_MS = 3_000;
 
 function applyThemeClass(pref: ThemePreference): void {
   const root = document.documentElement;
@@ -41,9 +59,22 @@ export function App() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [confirmBannerRebuild, setConfirmBannerRebuild] = useState(false);
 
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(
+    null,
+  );
+  const [updateCheckedAt, setUpdateCheckedAt] = useState<string | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [updateDownloading, setUpdateDownloading] = useState(false);
+  const [updateProgress, setUpdateProgress] =
+    useState<UpdateProgressEvent | null>(null);
+
   const bootstrapRef = useRef<BootstrapState | null>(null);
   bootstrapRef.current = bootstrap;
   const silentRefreshInFlightRef = useRef(false);
+  const updateCheckingRef = useRef(false);
+  const updateDownloadingRef = useRef(false);
+  const startupUpdateCheckedRef = useRef(false);
 
   const reloadBootstrap = useCallback(async () => {
     const next = await getBootstrapState();
@@ -131,15 +162,142 @@ export function App() {
     }
   }, []);
 
+  const handleCheckForUpdate = useCallback(async (silent = false) => {
+    if (updateCheckingRef.current || updateDownloadingRef.current) {
+      return;
+    }
+    startupUpdateCheckedRef.current = true;
+    updateCheckingRef.current = true;
+    setUpdateChecking(true);
+    if (!silent) {
+      setUpdateError(null);
+    }
+    try {
+      const result = await checkForUpdate();
+      setUpdateResult(result);
+      setUpdateCheckedAt(new Date().toISOString());
+      setUpdateError(null);
+    } catch (error) {
+      if (!silent) {
+        setUpdateError(error instanceof Error ? error.message : String(error));
+      }
+    } finally {
+      updateCheckingRef.current = false;
+      setUpdateChecking(false);
+    }
+  }, []);
+
+  const handleInstallUpdate = useCallback(
+    async (target?: UpdateCheckResult | null) => {
+      if (updateDownloadingRef.current) {
+        return;
+      }
+      const info = target ?? updateResult;
+      updateDownloadingRef.current = true;
+      setUpdateDownloading(true);
+      setUpdateError(null);
+      setUpdateProgress({
+        phase: "fetching_checksum",
+        downloadedBytes: 0,
+        totalBytes: info?.installerSize ?? null,
+        percent: null,
+        message: "正在准备下载更新...",
+      });
+      try {
+        await downloadAndInstallUpdate(info ?? undefined);
+      } catch (error) {
+        updateDownloadingRef.current = false;
+        setUpdateDownloading(false);
+        const message = error instanceof Error ? error.message : String(error);
+        setUpdateError(message);
+        setUpdateProgress({
+          phase: "error",
+          downloadedBytes: 0,
+          totalBytes: info?.installerSize ?? null,
+          percent: null,
+          message,
+        });
+      }
+    },
+    [updateResult],
+  );
+
+  const handleDismissUpdateVersion = useCallback(async (version: string) => {
+    try {
+      const next = await dismissUpdateVersion(version);
+      setBootstrap(next);
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : String(error));
+    }
+  }, []);
+
   useEffect(() => {
     let mounted = true;
     let initialRefreshTriggered = false;
+    const unlisteners: Array<() => void> = [];
+
+    const registerListener = async (promise: Promise<() => void>) => {
+      const unlisten = await promise;
+      if (!mounted) {
+        unlisten();
+      } else {
+        unlisteners.push(unlisten);
+      }
+    };
 
     async function init() {
       try {
+        await Promise.all([
+          registerListener(
+            onStateChanged(() => {
+              void reloadBootstrap();
+            }),
+          ),
+          registerListener(
+            onUsageUpdated(() => {
+              void reloadBootstrap();
+              setRefreshToken((n) => n + 1);
+            }),
+          ),
+          registerListener(
+            onSyncProgress((ev) => {
+              setSyncProgress(ev);
+            }),
+          ),
+          registerListener(
+            onUpdateProgress((ev) => {
+              setUpdateProgress(ev);
+              if (ev.phase === "error") {
+                updateDownloadingRef.current = false;
+                setUpdateDownloading(false);
+                setUpdateError(ev.message);
+              } else {
+                startupUpdateCheckedRef.current = true;
+                updateDownloadingRef.current = true;
+                setUpdateDownloading(true);
+                setUpdateError(null);
+              }
+            }),
+          ),
+          registerListener(
+            onTrayCheckUpdate(() => {
+              startupUpdateCheckedRef.current = true;
+              setTab("settings");
+              if (!updateDownloadingRef.current) {
+                void handleCheckForUpdate(false);
+              }
+            }),
+          ),
+        ]);
+
         const state = await getBootstrapState();
         if (!mounted) return;
         setBootstrap(state);
+        if (state.updateInProgress) {
+          startupUpdateCheckedRef.current = true;
+          updateDownloadingRef.current = true;
+          setUpdateDownloading(true);
+        }
         applyThemeClass(state.desktopSettings.theme);
         await showMainWindow();
 
@@ -166,25 +324,13 @@ export function App() {
             .catch(() => {});
         }
       } catch {
-        await showMainWindow();
+        if (mounted) {
+          await showMainWindow();
+        }
       }
     }
 
     void init();
-
-    const unlisteners: Array<() => void> = [];
-    void onStateChanged(() => {
-      void reloadBootstrap();
-    }).then((unlisten) => unlisteners.push(unlisten));
-
-    void onUsageUpdated(() => {
-      void reloadBootstrap();
-      setRefreshToken((n) => n + 1);
-    }).then((unlisten) => unlisteners.push(unlisten));
-
-    void onSyncProgress((ev) => {
-      setSyncProgress(ev);
-    }).then((unlisten) => unlisteners.push(unlisten));
 
     return () => {
       mounted = false;
@@ -192,7 +338,19 @@ export function App() {
         unlisten();
       }
     };
-  }, [reloadBootstrap]);
+  }, [reloadBootstrap, handleCheckForUpdate]);
+
+  // Perform one silent, non-blocking update check shortly after startup.
+  const bootstrapLoaded = bootstrap !== null;
+  useEffect(() => {
+    if (!bootstrapLoaded || startupUpdateCheckedRef.current) return;
+    const timer = window.setTimeout(() => {
+      if (startupUpdateCheckedRef.current) return;
+      startupUpdateCheckedRef.current = true;
+      void handleCheckForUpdate(true);
+    }, STARTUP_UPDATE_CHECK_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [bootstrapLoaded, handleCheckForUpdate]);
 
   // Foreground-only auto-refresh: stops automatically when window closes to tray
   // (WebView2 is destroyed), and catches up cleanly on window focus/visibility return.
@@ -259,6 +417,14 @@ export function App() {
       ? bootstrap.syncState.pendingRebuildHint
       : null;
 
+  const activeUpdateBanner =
+    updateResult?.hasUpdate &&
+    (updateDownloading ||
+      updateResult.latestVersion !==
+        bootstrap.desktopSettings.dismissedUpdateVersion)
+      ? updateResult
+      : null;
+
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
       <header className="sticky top-0 z-20 border-b border-slate-200 bg-white/95 px-5 py-2.5 backdrop-blur-sm dark:border-slate-800 dark:bg-slate-900/95">
@@ -277,20 +443,60 @@ export function App() {
             </div>
           </div>
 
-          <nav className="flex items-center gap-1 rounded-lg bg-slate-100 p-0.5 dark:bg-slate-800/80">
-            <TabButton
-              active={tab === "analytics"}
-              onClick={() => setTab("analytics")}
-              icon={<BarChart3 className="h-3.5 w-3.5" />}
-              label="本地用量"
-            />
-            <TabButton
-              active={tab === "settings"}
-              onClick={() => setTab("settings")}
-              icon={<Settings className="h-3.5 w-3.5" />}
-              label="设置与上报"
-            />
-          </nav>
+          <div className="flex items-center gap-2">
+            {updateDownloading ? (
+              <button
+                type="button"
+                onClick={() => setTab("settings")}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-700 hover:bg-emerald-100 dark:border-emerald-800/80 dark:bg-emerald-950/60 dark:text-emerald-300 dark:hover:bg-emerald-900/50"
+              >
+                <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                {updateProgress?.percent != null
+                  ? `更新中 ${updateProgress.percent}%`
+                  : "更新中..."}
+              </button>
+            ) : updateResult?.hasUpdate ? (
+              <button
+                type="button"
+                onClick={() => setTab("settings")}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-700 hover:bg-emerald-100 dark:border-emerald-800/80 dark:bg-emerald-950/60 dark:text-emerald-300 dark:hover:bg-emerald-900/50"
+              >
+                <Download className="h-3.5 w-3.5" />
+                发现 v{updateResult.latestVersion}
+              </button>
+            ) : (
+              <button
+                type="button"
+                title="检查更新"
+                disabled={updateChecking}
+                onClick={() => {
+                  setTab("settings");
+                  void handleCheckForUpdate(false);
+                }}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2 py-1 text-[11px] text-slate-500 hover:bg-slate-100 hover:text-slate-800 disabled:opacity-60 dark:border-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+              >
+                <RefreshCw
+                  className={`h-3 w-3 ${updateChecking ? "animate-spin" : ""}`}
+                />
+                v{bootstrap.appVersion}
+              </button>
+            )}
+
+            <nav className="flex items-center gap-1 rounded-lg bg-slate-100 p-0.5 dark:bg-slate-800/80">
+              <TabButton
+                active={tab === "analytics"}
+                onClick={() => setTab("analytics")}
+                icon={<BarChart3 className="h-3.5 w-3.5" />}
+                label="本地用量"
+              />
+              <TabButton
+                active={tab === "settings"}
+                onClick={() => setTab("settings")}
+                icon={<Settings className="h-3.5 w-3.5" />}
+                label="设置与上报"
+              />
+            </nav>
+          </div>
         </div>
       </header>
 
@@ -298,6 +504,104 @@ export function App() {
         {actionError && (
           <div className="mb-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/50 dark:text-rose-300">
             {actionError}
+          </div>
+        )}
+
+        {activeUpdateBanner && (
+          <div className="mb-3 rounded-xl border border-emerald-200 bg-emerald-50/90 px-3.5 py-2.5 text-xs text-emerald-950 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="flex min-w-0 flex-1 items-start gap-2">
+                <Download className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                <div className="min-w-0 leading-relaxed">
+                  <span className="font-semibold">
+                    发现新版本 {activeUpdateBanner.tagName}
+                  </span>
+                  <span className="ml-1.5 text-emerald-800/80 dark:text-emerald-300/80">
+                    （当前 v{bootstrap.appVersion}
+                    {activeUpdateBanner.installerSize
+                      ? ` · 安装包约 ${formatBytes(activeUpdateBanner.installerSize)}`
+                      : ""}
+                    ）
+                  </span>
+                  {!activeUpdateBanner.canAutoInstall &&
+                    activeUpdateBanner.unavailableReason && (
+                      <div className="mt-0.5 text-[11px] text-amber-800 dark:text-amber-300">
+                        {activeUpdateBanner.unavailableReason}
+                      </div>
+                    )}
+                </div>
+              </div>
+
+              <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                {activeUpdateBanner.canAutoInstall && (
+                  <button
+                    type="button"
+                    disabled={updateDownloading}
+                    onClick={() => void handleInstallUpdate(activeUpdateBanner)}
+                    className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    {updateDownloading ? "更新中..." : "立即更新"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() =>
+                    void openExternalUrl(activeUpdateBanner.releaseUrl)
+                  }
+                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-white/70 px-2.5 py-1 text-xs text-emerald-900 hover:bg-emerald-100/80 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-200 dark:hover:bg-emerald-900/50"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  查看发布页
+                </button>
+                <button
+                  type="button"
+                  disabled={updateDownloading}
+                  onClick={() =>
+                    void handleDismissUpdateVersion(
+                      activeUpdateBanner.latestVersion,
+                    )
+                  }
+                  className="rounded-lg border border-emerald-300/80 px-2 py-1 text-xs text-emerald-800 hover:bg-emerald-100/80 disabled:opacity-50 dark:border-emerald-800/80 dark:text-emerald-300 dark:hover:bg-emerald-900/40"
+                >
+                  忽略此版本
+                </button>
+              </div>
+            </div>
+
+            {updateDownloading && updateProgress && (
+              <div className="mt-2 space-y-1 border-t border-emerald-200/70 pt-2 dark:border-emerald-900/60">
+                <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums text-emerald-800 dark:text-emerald-300">
+                  <span>{updateProgress.message}</span>
+                  <span>
+                    {updateProgress.totalBytes
+                      ? `${formatBytes(updateProgress.downloadedBytes)} / ${formatBytes(updateProgress.totalBytes)}`
+                      : updateProgress.downloadedBytes > 0
+                        ? formatBytes(updateProgress.downloadedBytes)
+                        : ""}
+                    {updateProgress.percent != null
+                      ? ` · ${updateProgress.percent}%`
+                      : ""}
+                  </span>
+                </div>
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-emerald-200/80 dark:bg-emerald-900/70">
+                  <div
+                    style={{
+                      width: `${updateProgress.percent ?? 35}%`,
+                    }}
+                    className={`h-full bg-emerald-600 transition-all dark:bg-emerald-400 ${
+                      updateProgress.percent == null ? "animate-pulse" : ""
+                    }`}
+                  />
+                </div>
+              </div>
+            )}
+
+            {updateError && !updateDownloading && (
+              <div className="mt-2 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/60 dark:text-rose-300">
+                {updateError}
+              </div>
+            )}
           </div>
         )}
 
@@ -382,8 +686,16 @@ export function App() {
           <SettingsPage
             bootstrap={bootstrap}
             syncProgress={syncProgress}
+            updateResult={updateResult}
+            updateCheckedAt={updateCheckedAt}
+            updateChecking={updateChecking}
+            updateDownloading={updateDownloading}
+            updateProgress={updateProgress}
+            updateError={updateError}
             onStateUpdated={(next) => setBootstrap(next)}
             onSyncNow={handleSyncNow}
+            onCheckForUpdate={() => handleCheckForUpdate(false)}
+            onInstallUpdate={() => handleInstallUpdate(updateResult)}
           />
         )}
       </main>

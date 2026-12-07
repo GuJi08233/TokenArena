@@ -9,6 +9,8 @@ import type {
   SessionsResponse,
   SyncProgressEvent,
   ToolStatusRow,
+  UpdateCheckResult,
+  UpdateProgressEvent,
   UsageFilter,
   UsageHeatmapResponse,
   UsageOverviewResponse,
@@ -50,7 +52,10 @@ export async function saveUploadConfig(input: {
 }
 
 export async function saveDesktopSettings(
-  input: Omit<DesktopSettings, "uploadEnabled" | "dismissedRebuildHintAt">,
+  input: Omit<
+    DesktopSettings,
+    "uploadEnabled" | "dismissedRebuildHintAt" | "dismissedUpdateVersion"
+  >,
 ): Promise<BootstrapState> {
   return invoke<BootstrapState>("save_desktop_settings", { input });
 }
@@ -59,6 +64,26 @@ export async function dismissRebuildHint(
   detectedAt: string,
 ): Promise<BootstrapState> {
   return invoke<BootstrapState>("dismiss_rebuild_hint", { detectedAt });
+}
+
+export async function checkForUpdate(): Promise<UpdateCheckResult> {
+  return invoke<UpdateCheckResult>("check_for_update");
+}
+
+export async function downloadAndInstallUpdate(
+  infoOrVersion?: string | UpdateCheckResult,
+): Promise<void> {
+  const expectedVersion =
+    typeof infoOrVersion === "string"
+      ? infoOrVersion
+      : (infoOrVersion?.latestVersion ?? null);
+  return invoke("download_and_install_update", { expectedVersion });
+}
+
+export async function dismissUpdateVersion(
+  version: string,
+): Promise<BootstrapState> {
+  return invoke<BootstrapState>("dismiss_update_version", { version });
 }
 
 export async function openExternalUrl(url: string): Promise<void> {
@@ -133,4 +158,14 @@ export function onSyncProgress(
   cb: (event: SyncProgressEvent) => void,
 ): Promise<UnlistenFn> {
   return listen<SyncProgressEvent>("sync-progress", (ev) => cb(ev.payload));
+}
+
+export function onUpdateProgress(
+  cb: (event: UpdateProgressEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<UpdateProgressEvent>("update-progress", (ev) => cb(ev.payload));
+}
+
+export function onTrayCheckUpdate(cb: () => void): Promise<UnlistenFn> {
+  return listen("tray-check-update", () => cb());
 }

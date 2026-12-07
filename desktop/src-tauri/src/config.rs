@@ -80,6 +80,8 @@ pub struct DesktopSettings {
   pub auto_refresh_interval_ms: u64,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub dismissed_rebuild_hint_at: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub dismissed_update_version: Option<String>,
 }
 
 impl Default for DesktopSettings {
@@ -93,6 +95,7 @@ impl Default for DesktopSettings {
       paused: false,
       auto_refresh_interval_ms: DEFAULT_AUTO_REFRESH_INTERVAL_MS,
       dismissed_rebuild_hint_at: None,
+      dismissed_update_version: None,
     }
   }
 }
@@ -178,6 +181,7 @@ pub struct BootstrapState {
   pub today_tokens: Option<u64>,
   pub sync_running: bool,
   pub scan_running: bool,
+  pub update_in_progress: bool,
 }
 
 pub struct RuntimeCache {
@@ -196,6 +200,10 @@ pub struct RuntimeCache {
 pub struct AppState {
   pub runtime: Mutex<RuntimeCache>,
   pub is_quitting: AtomicBool,
+  pub main_window_ready: AtomicBool,
+  pub update_in_progress: AtomicBool,
+  pub pending_tray_check_update: AtomicBool,
+  pub latest_update_check: Mutex<Option<crate::updater::UpdateCheckResult>>,
   pub worker_lock: tokio::sync::Mutex<()>,
 }
 
@@ -219,6 +227,10 @@ impl AppState {
         recent_stderr: VecDeque::with_capacity(MAX_STDERR_LINES),
       }),
       is_quitting: AtomicBool::new(false),
+      main_window_ready: AtomicBool::new(false),
+      update_in_progress: AtomicBool::new(false),
+      pending_tray_check_update: AtomicBool::new(false),
+      latest_update_check: Mutex::new(None),
       worker_lock: tokio::sync::Mutex::new(()),
     }
   }
@@ -261,6 +273,9 @@ impl AppState {
       today_tokens: rt.today_tokens,
       sync_running: rt.sync_running,
       scan_running: rt.scan_running,
+      update_in_progress: self
+        .update_in_progress
+        .load(std::sync::atomic::Ordering::SeqCst),
     }
   }
 }
@@ -453,10 +468,28 @@ mod tests {
       paused: true,
       auto_refresh_interval_ms: 30_000,
       dismissed_rebuild_hint_at: Some("2026-12-05T12:00:00.000Z".to_string()),
+      dismissed_update_version: Some("0.34.0".to_string()),
     };
     save_desktop_settings_to(&path, &settings).unwrap();
     let loaded = load_desktop_settings_from(&path);
     assert_eq!(loaded, settings);
     let _ = fs::remove_dir_all(dir);
+  }
+
+  #[test]
+  fn desktop_settings_defaults_missing_dismissed_update_version() {
+    let parsed: DesktopSettings = serde_json::from_str(
+      r#"{
+        "uploadEnabled": false,
+        "autoStart": false,
+        "startMinimized": true,
+        "closeToTray": true,
+        "theme": "system",
+        "paused": false,
+        "autoRefreshIntervalMs": 60000
+      }"#,
+    )
+    .unwrap();
+    assert_eq!(parsed.dismissed_update_version, None);
   }
 }

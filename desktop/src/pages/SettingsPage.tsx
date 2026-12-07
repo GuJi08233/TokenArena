@@ -1,11 +1,14 @@
 import {
+  AlertCircle,
   CheckCircle2,
   CloudUpload,
+  Download,
   ExternalLink,
   Eye,
   EyeOff,
   FolderOpen,
   KeyRound,
+  RefreshCw,
   RotateCcw,
   ShieldCheck,
 } from "lucide-react";
@@ -22,13 +25,27 @@ import type {
   BootstrapState,
   SyncProgressEvent,
   ThemePreference,
+  UpdateCheckResult,
+  UpdateProgressEvent,
 } from "../types";
+
+const RELEASES_FALLBACK_URL =
+  "https://github.com/GuJi08233/TokenArena/releases/latest";
+const RELEASE_NOTES_PREVIEW_CHARS = 280;
 
 interface SettingsPageProps {
   bootstrap: BootstrapState;
   syncProgress: SyncProgressEvent | null;
+  updateResult: UpdateCheckResult | null;
+  updateCheckedAt: string | null;
+  updateChecking: boolean;
+  updateDownloading: boolean;
+  updateProgress: UpdateProgressEvent | null;
+  updateError: string | null;
   onStateUpdated: (next: BootstrapState) => void;
   onSyncNow: (rebuild?: boolean) => Promise<void>;
+  onCheckForUpdate: () => Promise<void>;
+  onInstallUpdate: () => Promise<void>;
 }
 
 const INTERVAL_OPTIONS = [
@@ -41,8 +58,16 @@ const INTERVAL_OPTIONS = [
 export function SettingsPage({
   bootstrap,
   syncProgress,
+  updateResult,
+  updateCheckedAt,
+  updateChecking,
+  updateDownloading,
+  updateProgress,
+  updateError,
   onStateUpdated,
   onSyncNow,
+  onCheckForUpdate,
+  onInstallUpdate,
 }: SettingsPageProps) {
   const [uploadEnabled, setUploadEnabled] = useState(
     bootstrap.desktopSettings.uploadEnabled,
@@ -57,6 +82,7 @@ export function SettingsPage({
   const [verifying, setVerifying] = useState(false);
   const [savingDesktop, setSavingDesktop] = useState(false);
   const [confirmRebuild, setConfirmRebuild] = useState(false);
+  const [expandedNotesTag, setExpandedNotesTag] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{
     kind: "success" | "error";
     text: string;
@@ -569,8 +595,7 @@ export function SettingsPage({
 
         <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 text-[11px] text-slate-400 dark:border-slate-800">
           <div className="truncate">
-            共享配置文件：{bootstrap.sharedConfig.configPath} · v
-            {bootstrap.appVersion}
+            共享配置文件：{bootstrap.sharedConfig.configPath}
           </div>
           <button
             type="button"
@@ -581,6 +606,248 @@ export function SettingsPage({
             打开配置目录
           </button>
         </div>
+      </section>
+
+      <section className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h3 className="flex items-center gap-1.5 text-sm font-semibold text-slate-900 dark:text-slate-100">
+              <Download className="h-4 w-4 text-emerald-500" />
+              版本与更新
+            </h3>
+            <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
+              <span>
+                当前版本{" "}
+                <code className="font-mono font-medium text-slate-700 dark:text-slate-200">
+                  v{bootstrap.appVersion}
+                </code>
+              </span>
+              <span>·</span>
+              {updateDownloading ? (
+                <span className="text-emerald-600 dark:text-emerald-400">
+                  {updateProgress?.message ?? "正在下载并安装更新..."}
+                </span>
+              ) : updateChecking ? (
+                <span className="text-slate-600 dark:text-slate-300">
+                  正在检查更新...
+                </span>
+              ) : updateError ? (
+                <span className="text-rose-600 dark:text-rose-400">
+                  检查或更新失败
+                </span>
+              ) : updateResult?.hasUpdate ? (
+                <span className="inline-flex items-center rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-medium text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300">
+                  发现新版本 v{updateResult.latestVersion}
+                </span>
+              ) : updateResult ? (
+                <span className="text-emerald-600 dark:text-emerald-400">
+                  当前已是最新版本
+                  {updateCheckedAt
+                    ? `（检查于 ${formatDateTime(updateCheckedAt)}）`
+                    : ""}
+                </span>
+              ) : (
+                <span>尚未检查</span>
+              )}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={updateChecking || updateDownloading}
+              onClick={() => void onCheckForUpdate()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${updateChecking ? "animate-spin" : ""}`}
+              />
+              {updateChecking ? "检查中..." : "检查更新"}
+            </button>
+            {!updateResult?.hasUpdate && (
+              <button
+                type="button"
+                onClick={() =>
+                  void openExternalUrl(
+                    updateResult?.releaseUrl ?? RELEASES_FALLBACK_URL,
+                  )
+                }
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                打开 GitHub Releases
+              </button>
+            )}
+          </div>
+        </div>
+
+        {updateError && (
+          <div className="mt-3 flex flex-wrap items-start justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2.5 text-xs text-rose-800 dark:border-rose-900/70 dark:bg-rose-950/40 dark:text-rose-300">
+            <div className="flex min-w-0 flex-1 items-start gap-2">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+              <span className="leading-relaxed">{updateError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() =>
+                void openExternalUrl(
+                  updateResult?.releaseUrl ?? RELEASES_FALLBACK_URL,
+                )
+              }
+              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-rose-300 bg-white/80 px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-100 dark:border-rose-800 dark:bg-rose-950/60 dark:text-rose-200 dark:hover:bg-rose-900/60"
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+              打开 GitHub Releases
+            </button>
+          </div>
+        )}
+
+        {updateDownloading && !updateResult?.hasUpdate && (
+          <div className="mt-3 space-y-1.5 rounded-lg border border-emerald-200/80 bg-emerald-50/50 p-3 text-xs dark:border-emerald-900/60 dark:bg-emerald-950/30">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums text-emerald-900 dark:text-emerald-200">
+              <span>{updateProgress?.message ?? "正在后台下载更新..."}</span>
+              <span>
+                {updateProgress?.totalBytes
+                  ? `${formatBytes(updateProgress.downloadedBytes)} / ${formatBytes(updateProgress.totalBytes)}`
+                  : updateProgress && updateProgress.downloadedBytes > 0
+                    ? formatBytes(updateProgress.downloadedBytes)
+                    : ""}
+                {updateProgress?.percent != null
+                  ? ` · ${updateProgress.percent}%`
+                  : ""}
+              </span>
+            </div>
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-emerald-200/80 dark:bg-emerald-900/70">
+              <div
+                style={{
+                  width: `${updateProgress?.percent ?? 35}%`,
+                }}
+                className={`h-full bg-emerald-500 transition-all ${
+                  updateProgress?.percent == null ? "animate-pulse" : ""
+                }`}
+              />
+            </div>
+          </div>
+        )}
+
+        {updateResult?.hasUpdate && (
+          <div className="mt-3 space-y-3 rounded-lg border border-emerald-200/80 bg-emerald-50/50 p-3 dark:border-emerald-900/60 dark:bg-emerald-950/30">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-mono font-semibold text-emerald-900 dark:text-emerald-200">
+                  {updateResult.tagName}
+                </span>
+                {updateResult.publishedAt && (
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    发布于 {formatDateTime(updateResult.publishedAt)}
+                  </span>
+                )}
+                {updateResult.installerSize && (
+                  <span className="text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+                    · {formatBytes(updateResult.installerSize)}
+                  </span>
+                )}
+              </div>
+              {bootstrap.desktopSettings.dismissedUpdateVersion ===
+                updateResult.latestVersion && (
+                <span className="text-[11px] text-slate-400">
+                  已忽略顶部横幅提示
+                </span>
+              )}
+            </div>
+
+            {updateResult.releaseNotes && (
+              <div className="rounded-md border border-slate-200/80 bg-white/80 px-3 py-2 text-[11px] leading-relaxed text-slate-700 dark:border-slate-800 dark:bg-slate-950/70 dark:text-slate-300">
+                <div className="whitespace-pre-wrap break-words">
+                  {expandedNotesTag === updateResult.tagName ||
+                  updateResult.releaseNotes.length <=
+                    RELEASE_NOTES_PREVIEW_CHARS
+                    ? updateResult.releaseNotes
+                    : `${updateResult.releaseNotes.slice(0, RELEASE_NOTES_PREVIEW_CHARS).trimEnd()}...`}
+                </div>
+                {updateResult.releaseNotes.length >
+                  RELEASE_NOTES_PREVIEW_CHARS && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setExpandedNotesTag((prev) =>
+                        prev === updateResult.tagName
+                          ? null
+                          : updateResult.tagName,
+                      )
+                    }
+                    className="mt-1.5 text-[11px] font-medium text-emerald-700 hover:underline dark:text-emerald-400"
+                  >
+                    {expandedNotesTag === updateResult.tagName
+                      ? "收起更新说明"
+                      : "展开完整更新说明"}
+                  </button>
+                )}
+              </div>
+            )}
+
+            {!updateResult.canAutoInstall && updateResult.unavailableReason && (
+              <div className="rounded-md border border-amber-200 bg-amber-50/90 px-2.5 py-2 text-[11px] text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
+                {updateResult.unavailableReason}
+              </div>
+            )}
+
+            {updateDownloading && updateProgress && (
+              <div className="space-y-1.5 rounded-md bg-white/90 p-2.5 text-xs dark:bg-slate-950/80">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums text-slate-600 dark:text-slate-300">
+                  <span>{updateProgress.message}</span>
+                  <span>
+                    {updateProgress.totalBytes
+                      ? `${formatBytes(updateProgress.downloadedBytes)} / ${formatBytes(updateProgress.totalBytes)}`
+                      : updateProgress.downloadedBytes > 0
+                        ? formatBytes(updateProgress.downloadedBytes)
+                        : ""}
+                    {updateProgress.percent != null
+                      ? ` · ${updateProgress.percent}%`
+                      : ""}
+                  </span>
+                </div>
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                  <div
+                    style={{
+                      width: `${updateProgress.percent ?? 35}%`,
+                    }}
+                    className={`h-full bg-emerald-500 transition-all ${
+                      updateProgress.percent == null ? "animate-pulse" : ""
+                    }`}
+                  />
+                </div>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2">
+              {updateResult.canAutoInstall && (
+                <button
+                  type="button"
+                  disabled={updateDownloading || updateChecking}
+                  onClick={() => void onInstallUpdate()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  {updateDownloading ? "正在下载并安装..." : "下载并安装"}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void openExternalUrl(updateResult.releaseUrl)}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                打开 GitHub Releases
+              </button>
+            </div>
+
+            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+              内置更新仅从 GitHub 官方发布源下载并执行 SHA-256
+              完整性校验，校验通过后自动启动安装向导并优雅退出当前应用。
+            </div>
+          </div>
+        )}
       </section>
     </div>
   );
