@@ -1,5 +1,5 @@
-import { Check, Copy, Filter, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { AlertCircle, Check, Copy, Filter, X } from "lucide-react";
+import { useEffect, useId, useRef, useState } from "react";
 import { queryRequestDetail } from "../lib/api";
 import {
   formatCompactTokens,
@@ -15,7 +15,7 @@ import type { RequestDetailResponse, RequestLogItem } from "../types";
 interface RequestDetailDrawerProps {
   requestId: number | null;
   onClose: () => void;
-  onFilterSession: (sessionId: string) => void;
+  onFilterSession: (sessionId: string, source: string) => void;
 }
 
 function formatMsWithDetail(ms: number | null, estimated: boolean): string {
@@ -32,20 +32,58 @@ export function RequestDetailDrawer({
   onClose,
   onFilterSession,
 }: RequestDetailDrawerProps) {
+  const titleId = useId();
   const [detail, setDetail] = useState<RequestDetailResponse | null>(null);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (requestId == null) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [requestId, onClose]);
+
+  useEffect(() => {
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+    setCopiedKey(null);
     if (requestId == null) {
       setDetail(null);
+      setError(null);
       return;
     }
     let active = true;
     setLoading(true);
+    setError(null);
     void queryRequestDetail(requestId)
       .then((res) => {
-        if (active) setDetail(res);
+        if (active) {
+          setDetail(res);
+          setError(null);
+        }
+      })
+      .catch((err) => {
+        if (active) {
+          setDetail(null);
+          setError(err instanceof Error ? err.message : String(err));
+        }
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -61,7 +99,13 @@ export function RequestDetailDrawer({
     try {
       await navigator.clipboard.writeText(text);
       setCopiedKey(key);
-      window.setTimeout(() => setCopiedKey(null), 1500);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedKey(null);
+        copyTimerRef.current = null;
+      }, 1500);
     } catch {
       // Clipboard unavailable.
     }
@@ -75,10 +119,18 @@ export function RequestDetailDrawer({
         onClick={onClose}
         className="flex-1 cursor-default border-0 bg-transparent p-0"
       />
-      <aside className="flex h-full w-full max-w-md flex-col border-l border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900">
+      <aside
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        className="flex h-full w-full max-w-md flex-col border-l border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900"
+      >
         <header className="flex items-center justify-between border-b border-slate-200 px-4 py-3 dark:border-slate-800">
           <div>
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            <h3
+              id={titleId}
+              className="text-sm font-semibold text-slate-900 dark:text-slate-100"
+            >
               请求明细详情
             </h3>
             <p className="text-[11px] text-slate-400">
@@ -96,9 +148,18 @@ export function RequestDetailDrawer({
         </header>
 
         <div className="flex-1 space-y-4 overflow-y-auto p-4 text-xs">
-          {loading || !detail ? (
+          {loading ? (
             <div className="py-12 text-center text-slate-400">
-              {loading ? "加载请求详情..." : "未找到该请求记录"}
+              加载请求详情...
+            </div>
+          ) : error ? (
+            <div className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2.5 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/50 dark:text-rose-300">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+              <span className="select-text">加载请求详情失败：{error}</span>
+            </div>
+          ) : !detail ? (
+            <div className="py-12 text-center text-slate-400">
+              未找到该请求记录
             </div>
           ) : (
             <>
@@ -207,7 +268,10 @@ export function RequestDetailDrawer({
                         <button
                           type="button"
                           onClick={() => {
-                            onFilterSession(summary.sessionId);
+                            onFilterSession(
+                              summary.sessionId,
+                              detail.request.source,
+                            );
                             onClose();
                           }}
                           className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-500"
@@ -237,7 +301,10 @@ export function RequestDetailDrawer({
                         />
                         <DetailRow
                           label="会话中位首字"
-                          value={formatLatencyMs(summary.medianTtftMs)}
+                          value={formatLatencyMs(
+                            summary.medianTtftMs,
+                            summary.ttftIsEstimated,
+                          )}
                           mono
                         />
                         <DetailRow

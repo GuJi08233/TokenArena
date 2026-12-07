@@ -146,11 +146,24 @@ export function App() {
         setRefreshToken((n) => n + 1);
       } catch (error) {
         setActionError(error instanceof Error ? error.message : String(error));
-        await reloadBootstrap();
+        try {
+          await reloadBootstrap();
+        } catch {
+          // Ignore follow-up bootstrap reload failure after surfacing the sync error.
+        }
       }
     },
     [reloadBootstrap],
   );
+
+  const handleOpenExternalUrl = useCallback(async (url: string) => {
+    setActionError(null);
+    try {
+      await openExternalUrl(url);
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : String(error));
+    }
+  }, []);
 
   const handleDismissRebuildHint = useCallback(async (detectedAt: string) => {
     try {
@@ -250,12 +263,12 @@ export function App() {
         await Promise.all([
           registerListener(
             onStateChanged(() => {
-              void reloadBootstrap();
+              void reloadBootstrap().catch(() => {});
             }),
           ),
           registerListener(
             onUsageUpdated(() => {
-              void reloadBootstrap();
+              void reloadBootstrap().catch(() => {});
               setRefreshToken((n) => n + 1);
             }),
           ),
@@ -318,7 +331,7 @@ export function App() {
           void refreshUsage()
             .then(() => {
               if (!mounted) return;
-              void reloadBootstrap();
+              void reloadBootstrap().catch(() => {});
               setRefreshToken((n) => n + 1);
             })
             .catch(() => {});
@@ -502,7 +515,7 @@ export function App() {
 
       <main className="mx-auto max-w-6xl px-5 py-4">
         {actionError && (
-          <div className="mb-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/50 dark:text-rose-300">
+          <div className="mb-3 select-text rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/50 dark:text-rose-300">
             {actionError}
           </div>
         )}
@@ -547,7 +560,7 @@ export function App() {
                 <button
                   type="button"
                   onClick={() =>
-                    void openExternalUrl(activeUpdateBanner.releaseUrl)
+                    void handleOpenExternalUrl(activeUpdateBanner.releaseUrl)
                   }
                   className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-white/70 px-2.5 py-1 text-xs text-emerald-900 hover:bg-emerald-100/80 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-200 dark:hover:bg-emerald-900/50"
                 >
@@ -598,7 +611,7 @@ export function App() {
             )}
 
             {updateError && !updateDownloading && (
-              <div className="mt-2 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/60 dark:text-rose-300">
+              <div className="mt-2 select-text rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/60 dark:text-rose-300">
                 {updateError}
               </div>
             )}

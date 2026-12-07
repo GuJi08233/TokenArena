@@ -2,6 +2,7 @@ use std::env;
 use std::path::PathBuf;
 
 const APP_NAME: &str = "tokenarena";
+const DEV_APP_NAME: &str = "tokenarena-dev";
 
 fn non_empty_env(key: &str) -> Option<PathBuf> {
   env::var_os(key).and_then(|val| {
@@ -18,6 +19,13 @@ pub fn get_home_dir() -> PathBuf {
   {
     if let Some(dir) = non_empty_env("USERPROFILE") {
       return dir;
+    }
+    if let (Some(drive), Some(path)) = (env::var_os("HOMEDRIVE"), env::var_os("HOMEPATH")) {
+      if !drive.is_empty() && !path.is_empty() {
+        let mut combined = drive;
+        combined.push(path);
+        return PathBuf::from(combined);
+      }
     }
   }
   if let Some(dir) = non_empty_env("HOME") {
@@ -46,14 +54,16 @@ pub fn get_state_home() -> PathBuf {
   })
 }
 
-/// Mirrors `cli/src/infrastructure/xdg.ts` (`XDG_RUNTIME_DIR` or `getStateHome()`).
-#[allow(dead_code)]
-pub fn get_runtime_dir() -> PathBuf {
-  non_empty_env("XDG_RUNTIME_DIR").unwrap_or_else(get_state_home)
-}
-
 pub fn is_dev_mode() -> bool {
   env::var("TOKEN_ARENA_DEV").ok().as_deref() == Some("1")
+}
+
+fn state_app_dir_name() -> &'static str {
+  if is_dev_mode() {
+    DEV_APP_NAME
+  } else {
+    APP_NAME
+  }
 }
 
 pub fn get_config_dir() -> PathBuf {
@@ -78,8 +88,9 @@ pub fn get_desktop_config_path() -> PathBuf {
   get_config_dir().join(file_name)
 }
 
+/// Mirrors `cli/src/infrastructure/runtime/paths.ts` (`tokenarena-dev` when `TOKEN_ARENA_DEV=1`).
 pub fn get_state_dir() -> PathBuf {
-  get_state_home().join(APP_NAME)
+  get_state_home().join(state_app_dir_name())
 }
 
 pub fn get_status_path() -> PathBuf {
@@ -88,16 +99,6 @@ pub fn get_status_path() -> PathBuf {
 
 pub fn get_analytics_db_path() -> PathBuf {
   get_state_dir().join("desktop-analytics.sqlite")
-}
-
-#[allow(dead_code)]
-pub fn get_runtime_dir_path() -> PathBuf {
-  get_runtime_dir().join(APP_NAME)
-}
-
-#[allow(dead_code)]
-pub fn get_sync_lock_path() -> PathBuf {
-  get_runtime_dir_path().join("sync.lock")
 }
 
 #[cfg(test)]
@@ -144,7 +145,6 @@ mod tests {
       ("HOME", Some("/home/alice")),
       ("XDG_CONFIG_HOME", None),
       ("XDG_STATE_HOME", None),
-      ("XDG_RUNTIME_DIR", None),
       ("TOKEN_ARENA_DEV", None),
     ]);
 
@@ -176,12 +176,12 @@ mod tests {
         .join("status.json")
     );
     assert_eq!(
-      get_sync_lock_path(),
+      get_analytics_db_path(),
       expected_home
         .join(".local")
         .join("state")
         .join("tokenarena")
-        .join("sync.lock")
+        .join("desktop-analytics.sqlite")
     );
   }
 
@@ -191,7 +191,6 @@ mod tests {
     let _env = EnvGuard::set(&[
       ("XDG_CONFIG_HOME", Some("D:\\custom-cfg")),
       ("XDG_STATE_HOME", Some("D:\\custom-state")),
-      ("XDG_RUNTIME_DIR", Some("D:\\custom-runtime")),
       ("TOKEN_ARENA_DEV", Some("1")),
     ]);
 
@@ -210,14 +209,14 @@ mod tests {
     assert_eq!(
       get_status_path(),
       PathBuf::from("D:\\custom-state")
-        .join("tokenarena")
+        .join("tokenarena-dev")
         .join("status.json")
     );
     assert_eq!(
-      get_sync_lock_path(),
-      PathBuf::from("D:\\custom-runtime")
-        .join("tokenarena")
-        .join("sync.lock")
+      get_analytics_db_path(),
+      PathBuf::from("D:\\custom-state")
+        .join("tokenarena-dev")
+        .join("desktop-analytics.sqlite")
     );
   }
 }

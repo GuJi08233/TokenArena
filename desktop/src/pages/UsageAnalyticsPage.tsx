@@ -1,5 +1,6 @@
 import {
   Activity,
+  AlertCircle,
   Cpu,
   FolderGit2,
   ListFilter,
@@ -87,6 +88,8 @@ export function UsageAnalyticsPage({
     useState<UsageOverviewResponse>(EMPTY_OVERVIEW);
   const [heatmap, setHeatmap] = useState<UsageHeatmapResponse | null>(null);
   const [loadingOverview, setLoadingOverview] = useState(true);
+  const [overviewError, setOverviewError] = useState<string | null>(null);
+  const [heatmapError, setHeatmapError] = useState<string | null>(null);
 
   const uploadReady =
     bootstrap.desktopSettings.uploadEnabled && bootstrap.sharedConfig.hasApiKey;
@@ -95,9 +98,20 @@ export function UsageAnalyticsPage({
     if (refreshToken < 0) return;
     let active = true;
     setLoadingOverview(true);
+    setOverviewError(null);
     void queryUsageOverview(filter)
       .then((res) => {
-        if (active) setOverview(res);
+        if (active) {
+          setOverview(res);
+          setOverviewError(null);
+        }
+      })
+      .catch((error) => {
+        if (active) {
+          setOverviewError(
+            error instanceof Error ? error.message : String(error),
+          );
+        }
       })
       .finally(() => {
         if (active) setLoadingOverview(false);
@@ -110,13 +124,37 @@ export function UsageAnalyticsPage({
   useEffect(() => {
     if (refreshToken < 0) return;
     let active = true;
-    void queryUsageHeatmap(filter).then((res) => {
-      if (active) setHeatmap(res);
-    });
+    setHeatmapError(null);
+    void queryUsageHeatmap({
+      preset: "all",
+      source: filter.source,
+      model: filter.model,
+      project: filter.project,
+      sessionId: filter.sessionId,
+    })
+      .then((res) => {
+        if (active) {
+          setHeatmap(res);
+          setHeatmapError(null);
+        }
+      })
+      .catch((error) => {
+        if (active) {
+          setHeatmapError(
+            error instanceof Error ? error.message : String(error),
+          );
+        }
+      });
     return () => {
       active = false;
     };
-  }, [filter, refreshToken]);
+  }, [
+    filter.source,
+    filter.model,
+    filter.project,
+    filter.sessionId,
+    refreshToken,
+  ]);
 
   return (
     <div className="space-y-3.5">
@@ -134,7 +172,16 @@ export function UsageAnalyticsPage({
         onSyncNow={onSyncNow}
       />
 
-      {!overview.hasData && !loadingOverview ? (
+      {overviewError && (
+        <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/50 dark:text-rose-300">
+          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+          <span className="select-text">
+            读取本地用量概览失败：{overviewError}
+          </span>
+        </div>
+      )}
+
+      {!overview.hasData && !loadingOverview && !overviewError ? (
         <div className="flex h-48 flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-slate-200 bg-white text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
           <Activity className="h-5 w-5 text-emerald-500" />
           <span>
@@ -143,7 +190,7 @@ export function UsageAnalyticsPage({
               : "尚未生成本地分析索引，点击右上角「刷新数据」开始扫描"}
           </span>
         </div>
-      ) : (
+      ) : !overview.hasData && overviewError ? null : (
         <>
           <UsageHero
             summary={overview.summary}
@@ -155,6 +202,8 @@ export function UsageAnalyticsPage({
           <UsageHeatmap
             data={heatmap}
             metric={metric}
+            error={heatmapError}
+            isCustomRange={filter.preset === "custom"}
             onApplyDateRange={(startDate, endDate) =>
               setFilter((prev) => ({
                 ...prev,
@@ -277,8 +326,8 @@ export function UsageAnalyticsPage({
       <RequestDetailDrawer
         requestId={selectedRequestId}
         onClose={() => setSelectedRequestId(null)}
-        onFilterSession={(sessionId) => {
-          setFilter((prev) => ({ ...prev, sessionId }));
+        onFilterSession={(sessionId, source) => {
+          setFilter((prev) => ({ ...prev, source, sessionId }));
           setDetailTab("requests");
         }}
       />

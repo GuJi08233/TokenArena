@@ -10,6 +10,12 @@ pub fn spawn_ensure_main_window(app: AppHandle) {
 }
 
 pub fn ensure_main_window(app: &AppHandle) -> Result<(), String> {
+  let state = app.state::<AppState>();
+  let _create_guard = state
+    .window_create_lock
+    .lock()
+    .unwrap_or_else(|e| e.into_inner());
+
   if let Some(window) = app.get_webview_window("main") {
     let _ = window.unminimize();
     let _ = window.show();
@@ -17,7 +23,6 @@ pub fn ensure_main_window(app: &AppHandle) -> Result<(), String> {
     return Ok(());
   }
 
-  let state = app.state::<AppState>();
   state.main_window_ready.store(false, Ordering::SeqCst);
 
   let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
@@ -44,11 +49,7 @@ pub fn ensure_main_window(app: &AppHandle) -> Result<(), String> {
         return;
       }
 
-      let close_to_tray = state
-        .runtime
-        .lock()
-        .map(|rt| rt.desktop_settings.close_to_tray)
-        .unwrap_or(true);
+      let close_to_tray = state.lock_runtime().desktop_settings.close_to_tray;
 
       if close_to_tray {
         // Let the window close naturally so WebView2 is destroyed and memory is freed.

@@ -148,6 +148,7 @@ export interface RequestSessionSummary {
   medianTps: number | null;
   speedIsEstimated: boolean;
   medianTtftMs: number | null;
+  ttftIsEstimated: boolean;
   totalDurationMs: number;
 }
 
@@ -238,8 +239,7 @@ export interface ToolStatusRow {
 
 export interface SharedConfigView {
   hasApiKey: boolean;
-  apiKey: string;
-  maskedApiKey: string;
+  maskedApiKey: string | null;
   apiUrl: string;
   syncIntervalMs: number;
   configPath: string;

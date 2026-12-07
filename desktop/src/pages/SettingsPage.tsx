@@ -69,15 +69,19 @@ export function SettingsPage({
   onCheckForUpdate,
   onInstallUpdate,
 }: SettingsPageProps) {
-  const [uploadEnabled, setUploadEnabled] = useState(
-    bootstrap.desktopSettings.uploadEnabled,
-  );
-  const [apiKey, setApiKey] = useState(bootstrap.sharedConfig.apiKey);
+  const savedUploadEnabled = bootstrap.desktopSettings.uploadEnabled;
+  const savedApiUrl = bootstrap.sharedConfig.apiUrl;
+  const savedSyncIntervalMs = bootstrap.sharedConfig.syncIntervalMs;
+  const savedHasApiKey = bootstrap.sharedConfig.hasApiKey;
+  const savedMaskedApiKey = bootstrap.sharedConfig.maskedApiKey;
+
+  const [uploadEnabled, setUploadEnabled] = useState(savedUploadEnabled);
+  const [apiKey, setApiKey] = useState("");
+  const [clearApiKey, setClearApiKey] = useState(false);
   const [showKey, setShowKey] = useState(false);
-  const [apiUrl, setApiUrl] = useState(bootstrap.sharedConfig.apiUrl);
-  const [syncIntervalMs, setSyncIntervalMs] = useState(
-    bootstrap.sharedConfig.syncIntervalMs,
-  );
+  const [apiUrl, setApiUrl] = useState(savedApiUrl);
+  const [syncIntervalMs, setSyncIntervalMs] = useState(savedSyncIntervalMs);
+  const [dirty, setDirty] = useState(false);
 
   const [verifying, setVerifying] = useState(false);
   const [savingDesktop, setSavingDesktop] = useState(false);
@@ -89,68 +93,116 @@ export function SettingsPage({
   } | null>(null);
 
   useEffect(() => {
-    setUploadEnabled(bootstrap.desktopSettings.uploadEnabled);
-    setApiKey(bootstrap.sharedConfig.apiKey);
-    setApiUrl(bootstrap.sharedConfig.apiUrl);
-    setSyncIntervalMs(bootstrap.sharedConfig.syncIntervalMs);
-  }, [bootstrap]);
+    if (dirty) return;
+    setUploadEnabled(savedUploadEnabled);
+    setApiUrl(savedApiUrl);
+    setSyncIntervalMs(savedSyncIntervalMs);
+    setApiKey("");
+    setClearApiKey(false);
+  }, [dirty, savedUploadEnabled, savedApiUrl, savedSyncIntervalMs]);
 
   const trimmedUrl =
     apiUrl.trim().replace(/\/+$/, "") || "https://token.yishiguji.com";
-  const uploadReady =
-    bootstrap.desktopSettings.uploadEnabled && bootstrap.sharedConfig.hasApiKey;
+  const uploadReady = savedUploadEnabled && savedHasApiKey;
 
-  async function handleSaveUpload(nextUploadEnabled = uploadEnabled) {
+  async function handleOpenExternalUrl(url: string) {
+    try {
+      await openExternalUrl(url);
+    } catch (error) {
+      setFeedback({
+        kind: "error",
+        text: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  async function handleOpenConfigDir() {
+    try {
+      await openConfigDir();
+    } catch (error) {
+      setFeedback({
+        kind: "error",
+        text: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  async function handleSaveUpload(
+    nextUploadEnabled = uploadEnabled,
+  ): Promise<boolean> {
     setFeedback(null);
     const trimmedKey = apiKey.trim();
+    const willHaveKey = Boolean(trimmedKey) || (savedHasApiKey && !clearApiKey);
 
-    if (nextUploadEnabled && !trimmedKey) {
+    if (nextUploadEnabled && !willHaveKey) {
       setFeedback({
         kind: "error",
         text: "开启定时上报前，请先填入有效的 API Key（ta_ 开头）。",
       });
-      return;
+      return false;
     }
 
     setVerifying(true);
     try {
       if (trimmedKey) {
         await verifyApiKey(trimmedKey, trimmedUrl);
+      } else if (
+        savedHasApiKey &&
+        !clearApiKey &&
+        (nextUploadEnabled || trimmedUrl !== savedApiUrl)
+      ) {
+        await verifyApiKey(null, trimmedUrl);
       }
       const next = await saveUploadConfig({
         uploadEnabled: nextUploadEnabled,
-        apiKey: trimmedKey,
+        apiKey: trimmedKey || null,
         apiUrl: trimmedUrl,
         syncIntervalMs,
+        clearApiKey: !trimmedKey && clearApiKey,
       });
       onStateUpdated(next);
+      setUploadEnabled(next.desktopSettings.uploadEnabled);
+      setApiUrl(next.sharedConfig.apiUrl);
+      setSyncIntervalMs(next.sharedConfig.syncIntervalMs);
+      setApiKey("");
+      setClearApiKey(false);
+      setDirty(false);
       setFeedback({
         kind: "success",
         text: trimmedKey
           ? "API Key 校验通过并已保存到共享配置。"
-          : "已保存配置（当前为纯本地模式）。",
+          : next.sharedConfig.hasApiKey
+            ? "配置已保存（已沿用当前保存的 API Key）。"
+            : "已保存配置（当前为纯本地模式）。",
       });
+      return true;
     } catch (error) {
       setFeedback({
         kind: "error",
         text: error instanceof Error ? error.message : String(error),
       });
+      return false;
     } finally {
       setVerifying(false);
     }
   }
 
   async function handleToggleUpload(checked: boolean) {
+    const prevUploadEnabled = uploadEnabled;
     setUploadEnabled(checked);
     if (!checked) {
       setVerifying(true);
       setFeedback(null);
       try {
-        const next = await saveUploadConfig({
+        const next = await saveDesktopSettings({
           uploadEnabled: false,
-          apiKey: apiKey.trim(),
-          apiUrl: trimmedUrl,
-          syncIntervalMs,
+          autoStart: bootstrap.desktopSettings.autoStart,
+          startMinimized: bootstrap.desktopSettings.startMinimized,
+          closeToTray: bootstrap.desktopSettings.closeToTray,
+          theme: bootstrap.desktopSettings.theme,
+          paused: bootstrap.desktopSettings.paused,
+          autoRefreshIntervalMs:
+            bootstrap.desktopSettings.autoRefreshIntervalMs,
         });
         onStateUpdated(next);
         setFeedback({
@@ -158,6 +210,7 @@ export function SettingsPage({
           text: "已切换为纯本地模式，后台不再定时上报。",
         });
       } catch (error) {
+        setUploadEnabled(prevUploadEnabled);
         setFeedback({
           kind: "error",
           text: error instanceof Error ? error.message : String(error),
@@ -165,8 +218,13 @@ export function SettingsPage({
       } finally {
         setVerifying(false);
       }
-    } else if (apiKey.trim()) {
-      await handleSaveUpload(true);
+    } else if (apiKey.trim() || (savedHasApiKey && !clearApiKey)) {
+      const ok = await handleSaveUpload(true);
+      if (!ok) {
+        setUploadEnabled(prevUploadEnabled);
+      }
+    } else {
+      setDirty(true);
     }
   }
 
@@ -215,8 +273,12 @@ export function SettingsPage({
               : "border-rose-200 bg-rose-50 text-rose-800 dark:border-rose-900/70 dark:bg-rose-950/50 dark:text-rose-300"
           }`}
         >
-          <CheckCircle2 className="h-4 w-4 shrink-0" />
-          <span>{feedback.text}</span>
+          {feedback.kind === "success" ? (
+            <CheckCircle2 className="h-4 w-4 shrink-0" />
+          ) : (
+            <AlertCircle className="h-4 w-4 shrink-0" />
+          )}
+          <span className="select-text">{feedback.text}</span>
         </div>
       )}
 
@@ -256,12 +318,46 @@ export function SettingsPage({
 
         <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div className="sm:col-span-2">
-            <label
-              htmlFor="desktop-api-key"
-              className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300"
-            >
-              API Key
-            </label>
+            <div className="mb-1 flex items-center justify-between gap-2">
+              <label
+                htmlFor="desktop-api-key"
+                className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+              >
+                API Key
+              </label>
+              {savedHasApiKey && !clearApiKey && !apiKey.trim() && (
+                <div className="flex items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                  <span className="font-mono">
+                    已保存 {savedMaskedApiKey ?? "ta_••••"}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={verifying}
+                    onClick={() => {
+                      setClearApiKey(true);
+                      setApiKey("");
+                      setDirty(true);
+                    }}
+                    className="text-rose-600 hover:underline disabled:opacity-50 dark:text-rose-400"
+                  >
+                    清除已保存密钥
+                  </button>
+                </div>
+              )}
+              {clearApiKey && (
+                <div className="flex items-center gap-2 text-[11px] text-amber-600 dark:text-amber-400">
+                  <span>保存后将清除已保存密钥</span>
+                  <button
+                    type="button"
+                    disabled={verifying}
+                    onClick={() => setClearApiKey(false)}
+                    className="text-emerald-600 hover:underline disabled:opacity-50 dark:text-emerald-400"
+                  >
+                    撤销
+                  </button>
+                </div>
+              )}
+            </div>
             <div className="flex gap-2">
               <div className="relative flex-1">
                 <KeyRound className="pointer-events-none absolute top-2.5 left-2.5 h-3.5 w-3.5 text-slate-400" />
@@ -269,12 +365,26 @@ export function SettingsPage({
                   id="desktop-api-key"
                   type={showKey ? "text" : "password"}
                   value={apiKey}
-                  onChange={(e) => setApiKey(e.target.value)}
-                  placeholder="ta_..."
+                  onChange={(e) => {
+                    setApiKey(e.target.value);
+                    if (clearApiKey && e.target.value.trim()) {
+                      setClearApiKey(false);
+                    }
+                    setDirty(true);
+                  }}
+                  placeholder={
+                    savedHasApiKey && !clearApiKey
+                      ? savedMaskedApiKey
+                        ? `已保存 ${savedMaskedApiKey}（留空保持不变，输入新值将替换）`
+                        : "已保存 API Key（留空保持不变，输入新值将替换）"
+                      : "ta_..."
+                  }
                   className="w-full rounded-lg border border-slate-200 bg-slate-50 py-1.5 pr-9 pl-8 text-xs text-slate-900 outline-none focus:border-emerald-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
                 <button
                   type="button"
+                  aria-label={showKey ? "隐藏 API Key" : "显示 API Key"}
+                  title={showKey ? "隐藏 API Key" : "显示 API Key"}
                   onClick={() => setShowKey((prev) => !prev)}
                   className="absolute top-2 right-2.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
                 >
@@ -308,7 +418,10 @@ export function SettingsPage({
               id="desktop-api-url"
               type="url"
               value={apiUrl}
-              onChange={(e) => setApiUrl(e.target.value)}
+              onChange={(e) => {
+                setApiUrl(e.target.value);
+                setDirty(true);
+              }}
               placeholder="https://token.yishiguji.com"
               className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs text-slate-900 outline-none focus:border-emerald-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             />
@@ -324,7 +437,10 @@ export function SettingsPage({
             <select
               id="desktop-sync-interval"
               value={syncIntervalMs}
-              onChange={(e) => setSyncIntervalMs(Number(e.target.value))}
+              onChange={(e) => {
+                setSyncIntervalMs(Number(e.target.value));
+                setDirty(true);
+              }}
               className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs text-slate-900 outline-none focus:border-emerald-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             >
               {INTERVAL_OPTIONS.map((opt) => (
@@ -359,7 +475,7 @@ export function SettingsPage({
                     ` · ${bootstrap.syncState.lastResult.buckets} buckets / ${bootstrap.syncState.lastResult.sessions} sessions`}
                 </div>
                 {bootstrap.syncState.lastError && (
-                  <div className="text-[11px] text-rose-500">
+                  <div className="select-text text-[11px] text-rose-500">
                     错误：{bootstrap.syncState.lastError}
                   </div>
                 )}
@@ -415,7 +531,7 @@ export function SettingsPage({
                 <button
                   type="button"
                   onClick={() =>
-                    void openExternalUrl(`${trimmedUrl}/leaderboard`)
+                    void handleOpenExternalUrl(`${trimmedUrl}/leaderboard`)
                   }
                   className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
                 >
@@ -424,7 +540,9 @@ export function SettingsPage({
                 </button>
                 <button
                   type="button"
-                  onClick={() => void openExternalUrl(`${trimmedUrl}/usage`)}
+                  onClick={() =>
+                    void handleOpenExternalUrl(`${trimmedUrl}/usage`)
+                  }
                   className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
                 >
                   <ExternalLink className="h-3.5 w-3.5" />
@@ -577,6 +695,7 @@ export function SettingsPage({
               界面主题
             </div>
             <select
+              aria-label="界面主题"
               value={bootstrap.desktopSettings.theme}
               disabled={savingDesktop}
               onChange={(e) =>
@@ -594,12 +713,12 @@ export function SettingsPage({
         </div>
 
         <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 text-[11px] text-slate-400 dark:border-slate-800">
-          <div className="truncate">
+          <div className="select-text truncate">
             共享配置文件：{bootstrap.sharedConfig.configPath}
           </div>
           <button
             type="button"
-            onClick={() => void openConfigDir()}
+            onClick={() => void handleOpenConfigDir()}
             className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-200 px-2.5 py-1 text-xs text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
           >
             <FolderOpen className="h-3.5 w-3.5" />
@@ -668,7 +787,7 @@ export function SettingsPage({
               <button
                 type="button"
                 onClick={() =>
-                  void openExternalUrl(
+                  void handleOpenExternalUrl(
                     updateResult?.releaseUrl ?? RELEASES_FALLBACK_URL,
                   )
                 }
@@ -685,12 +804,12 @@ export function SettingsPage({
           <div className="mt-3 flex flex-wrap items-start justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2.5 text-xs text-rose-800 dark:border-rose-900/70 dark:bg-rose-950/40 dark:text-rose-300">
             <div className="flex min-w-0 flex-1 items-start gap-2">
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-              <span className="leading-relaxed">{updateError}</span>
+              <span className="select-text leading-relaxed">{updateError}</span>
             </div>
             <button
               type="button"
               onClick={() =>
-                void openExternalUrl(
+                void handleOpenExternalUrl(
                   updateResult?.releaseUrl ?? RELEASES_FALLBACK_URL,
                 )
               }
@@ -758,7 +877,7 @@ export function SettingsPage({
 
             {updateResult.releaseNotes && (
               <div className="rounded-md border border-slate-200/80 bg-white/80 px-3 py-2 text-[11px] leading-relaxed text-slate-700 dark:border-slate-800 dark:bg-slate-950/70 dark:text-slate-300">
-                <div className="whitespace-pre-wrap break-words">
+                <div className="select-text whitespace-pre-wrap break-words">
                   {expandedNotesTag === updateResult.tagName ||
                   updateResult.releaseNotes.length <=
                     RELEASE_NOTES_PREVIEW_CHARS
@@ -834,7 +953,9 @@ export function SettingsPage({
               )}
               <button
                 type="button"
-                onClick={() => void openExternalUrl(updateResult.releaseUrl)}
+                onClick={() =>
+                  void handleOpenExternalUrl(updateResult.releaseUrl)
+                }
                 className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
               >
                 <ExternalLink className="h-3.5 w-3.5" />

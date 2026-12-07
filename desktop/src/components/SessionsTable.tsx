@@ -1,4 +1,4 @@
-import { Search } from "lucide-react";
+import { AlertCircle, Search } from "lucide-react";
 import { useEffect, useState } from "react";
 import { querySessions } from "../lib/api";
 import {
@@ -43,6 +43,7 @@ export function SessionsTable({
   const [sortBy, setSortBy] = useState("lastMessage");
   const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [data, setData] = useState<SessionsResponse>({
     items: [],
     total: 0,
@@ -70,6 +71,7 @@ export function SessionsTable({
     if (refreshToken < 0) return;
     let active = true;
     setLoading(true);
+    setError(null);
     void querySessions({
       filter: {
         ...filter,
@@ -81,7 +83,15 @@ export function SessionsTable({
       pageSize: 20,
     })
       .then((res) => {
-        if (active) setData(res);
+        if (active) {
+          setData(res);
+          setError(null);
+        }
+      })
+      .catch((err) => {
+        if (active) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -128,6 +138,13 @@ export function SessionsTable({
         </div>
       </div>
 
+      {error && (
+        <div className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/50 dark:text-rose-300">
+          <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          <span className="select-text">查询会话列表失败：{error}</span>
+        </div>
+      )}
+
       <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-800">
         <table className="w-full border-collapse text-left text-xs">
           <thead>
@@ -153,6 +170,15 @@ export function SessionsTable({
               <tr>
                 <td colSpan={10} className="py-10 text-center text-slate-400">
                   加载中...
+                </td>
+              </tr>
+            ) : error && data.items.length === 0 ? (
+              <tr>
+                <td
+                  colSpan={10}
+                  className="select-text py-10 text-center text-rose-500 dark:text-rose-400"
+                >
+                  会话列表加载失败：{error}
                 </td>
               </tr>
             ) : data.items.length === 0 ? (

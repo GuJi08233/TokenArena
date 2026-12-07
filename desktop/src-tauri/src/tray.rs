@@ -1,4 +1,7 @@
-use crate::config::{can_upload, save_desktop_settings_to, AppState, DEFAULT_API_URL};
+use crate::config::{
+  can_upload, default_api_url, save_desktop_settings_to, validate_api_url, validate_external_url,
+  AppState, WatchedFileKind, DEFAULT_API_URL,
+};
 use crate::paths::get_desktop_config_path;
 use crate::scheduler::{perform_scan, perform_sync};
 use crate::window::{ensure_main_window, spawn_ensure_main_window};
@@ -44,7 +47,7 @@ pub fn format_tray_summary(today_tokens: Option<u64>, last_refreshed_at: Option<
 fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
   let state = app.state::<AppState>();
   let (summary, upload_ready, paused, auto_start, sync_running, scan_running) = {
-    let rt = state.runtime.lock().unwrap();
+    let rt = state.lock_runtime();
     let summary = format_tray_summary(rt.today_tokens, rt.last_refreshed_at.as_deref());
     let upload_ready = can_upload(rt.shared_config.as_ref(), &rt.desktop_settings);
     (
@@ -122,24 +125,20 @@ pub fn refresh_tray(app: &AppHandle) {
 
   let state = app.state::<AppState>();
   let tooltip = {
-    let rt = state.runtime.lock().ok();
-    rt.map(|rt| {
-      let summary = format_tray_summary(rt.today_tokens, rt.last_refreshed_at.as_deref());
-      let mode = if can_upload(rt.shared_config.as_ref(), &rt.desktop_settings) {
-        if rt.desktop_settings.paused {
-          "自动上报已暂停"
-        } else {
-          "自动上报已开启"
-        }
+    let rt = state.lock_runtime();
+    let summary = format_tray_summary(rt.today_tokens, rt.last_refreshed_at.as_deref());
+    let mode = if can_upload(rt.shared_config.as_ref(), &rt.desktop_settings) {
+      if rt.desktop_settings.paused {
+        "自动上报已暂停"
       } else {
-        "纯本地模式"
-      };
-      format!("TokenArena ({mode})\n{summary}")
-    })
+        "自动上报已开启"
+      }
+    } else {
+      "纯本地模式"
+    };
+    format!("TokenArena ({mode})\n{summary}")
   };
-  if let Some(text) = tooltip {
-    let _ = tray.set_tooltip(Some(text));
-  }
+  let _ = tray.set_tooltip(Some(tooltip));
 }
 
 pub fn init_tray(app: &AppHandle) -> tauri::Result<()> {
@@ -175,7 +174,7 @@ pub fn init_tray(app: &AppHandle) -> tauri::Result<()> {
           tauri::async_runtime::spawn(async move {
             let upload_ready = {
               let state = app_handle.state::<AppState>();
-              let rt = state.runtime.lock().unwrap();
+              let rt = state.lock_runtime();
               can_upload(rt.shared_config.as_ref(), &rt.desktop_settings)
             };
             if upload_ready {
@@ -187,24 +186,22 @@ pub fn init_tray(app: &AppHandle) -> tauri::Result<()> {
         }
         "toggle_pause" => {
           let state = app.state::<AppState>();
-          let next_settings = {
-            let mut rt = state.runtime.lock().unwrap();
-            rt.desktop_settings.paused = !rt.desktop_settings.paused;
-            rt.desktop_settings.clone()
-          };
-          state.mark_self_write();
-          let _ = save_desktop_settings_to(&get_desktop_config_path(), &next_settings);
-          refresh_tray(app);
-          if app.get_webview_window("main").is_some() {
-            let _ = app.emit("state-changed", ());
+          let mut next_settings = state.lock_runtime().desktop_settings.clone();
+          next_settings.paused = !next_settings.paused;
+          state.mark_self_write(WatchedFileKind::DesktopSettings);
+          if save_desktop_settings_to(&get_desktop_config_path(), &next_settings).is_ok() {
+            state.lock_runtime().desktop_settings = next_settings;
+            if app.get_webview_window("main").is_some() {
+              let _ = app.emit("state-changed", ());
+            }
           }
+          refresh_tray(app);
         }
         "toggle_autostart" => {
           let state = app.state::<AppState>();
-          let next_auto = {
-            let rt = state.runtime.lock().unwrap();
-            !rt.desktop_settings.auto_start
-          };
+          let mut next_settings = state.lock_runtime().desktop_settings.clone();
+          let next_auto = !next_settings.auto_start;
+          next_settings.auto_start = next_auto;
           let autostart_manager = app.autolaunch();
           let ok = if next_auto {
             autostart_manager.enable().is_ok()
@@ -212,31 +209,33 @@ pub fn init_tray(app: &AppHandle) -> tauri::Result<()> {
             autostart_manager.disable().is_ok()
           };
           if ok {
-            let next_settings = {
-              let mut rt = state.runtime.lock().unwrap();
-              rt.desktop_settings.auto_start = next_auto;
-              rt.desktop_settings.clone()
-            };
-            state.mark_self_write();
-            let _ = save_desktop_settings_to(&get_desktop_config_path(), &next_settings);
-            refresh_tray(app);
-            if app.get_webview_window("main").is_some() {
-              let _ = app.emit("state-changed", ());
+            state.mark_self_write(WatchedFileKind::DesktopSettings);
+            if save_desktop_settings_to(&get_desktop_config_path(), &next_settings).is_ok() {
+              state.lock_runtime().desktop_settings = next_settings;
+              if app.get_webview_window("main").is_some() {
+                let _ = app.emit("state-changed", ());
+              }
             }
           }
+          // Always rebuild tray menu so the checkbox state matches actual OS/settings state on error.
+          refresh_tray(app);
         }
         "open_leaderboard" => {
           let state = app.state::<AppState>();
-          let api_url = {
-            let rt = state.runtime.lock().unwrap();
+          let raw_url = {
+            let rt = state.lock_runtime();
             rt.shared_config
               .as_ref()
-              .map(|c| c.api_url.trim().trim_end_matches('/').to_string())
+              .map(|c| c.api_url.trim().to_string())
               .filter(|u| !u.is_empty())
-              .unwrap_or_else(|| DEFAULT_API_URL.to_string())
+              .unwrap_or_else(default_api_url)
           };
-          let target = format!("{api_url}/leaderboard");
-          let _ = app.opener().open_url(target, None::<&str>);
+          let base_url =
+            validate_api_url(&raw_url).unwrap_or_else(|_| DEFAULT_API_URL.to_string());
+          let target = format!("{base_url}/leaderboard");
+          if let Ok(valid_target) = validate_external_url(&target) {
+            let _ = app.opener().open_url(valid_target, None::<&str>);
+          }
         }
         "check_update" => {
           let app_handle = app.clone();

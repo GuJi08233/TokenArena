@@ -1,4 +1,5 @@
 import {
+  AlertCircle,
   AlertTriangle,
   CheckCircle2,
   ChevronDown,
@@ -25,14 +26,25 @@ export function ToolsProjectsView({
   onSelectProject,
 }: ToolsProjectsViewProps) {
   const [tools, setTools] = useState<ToolStatusRow[]>([]);
+  const [toolsError, setToolsError] = useState<string | null>(null);
   const [showAllTools, setShowAllTools] = useState(false);
 
   useEffect(() => {
     if (refreshToken < 0) return;
     let active = true;
-    void queryToolsStatus().then((res) => {
-      if (active) setTools(res);
-    });
+    setToolsError(null);
+    void queryToolsStatus()
+      .then((res) => {
+        if (active) {
+          setTools(res);
+          setToolsError(null);
+        }
+      })
+      .catch((err) => {
+        if (active) {
+          setToolsError(err instanceof Error ? err.message : String(err));
+        }
+      });
     return () => {
       active = false;
     };
@@ -85,6 +97,15 @@ export function ToolsProjectsView({
             与 CLI 共用 parse-cache 增量缓存
           </span>
         </div>
+
+        {toolsError && (
+          <div className="mt-2.5 flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/50 dark:text-rose-300">
+            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span className="select-text">
+              查询工具检测状态失败：{toolsError}
+            </span>
+          </div>
+        )}
 
         {showAllTools && (
           <div className="mt-3 space-y-3">

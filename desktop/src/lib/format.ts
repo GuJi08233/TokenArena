@@ -32,12 +32,14 @@ export function formatTps(
 export function formatLatencyMs(ms?: number | null, estimated = false): string {
   if (ms == null || !Number.isFinite(ms) || ms < 0) return "—";
   const prefix = estimated ? "≈" : "";
-  if (ms < 1000) return `${prefix}${Math.round(ms)}ms`;
+  const roundedMs = Math.round(ms);
+  if (roundedMs < 1000) return `${prefix}${roundedMs}ms`;
   const secs = ms / 1000;
-  if (secs < 10) return `${prefix}${secs.toFixed(2)}s`;
-  if (secs < 60) return `${prefix}${secs.toFixed(1)}s`;
-  const mins = Math.floor(secs / 60);
-  const remSecs = Math.round(secs % 60);
+  if (secs < 9.995) return `${prefix}${secs.toFixed(2)}s`;
+  if (secs < 59.95) return `${prefix}${secs.toFixed(1)}s`;
+  const totalSecs = Math.round(secs);
+  const mins = Math.floor(totalSecs / 60);
+  const remSecs = totalSecs % 60;
   if (mins < 60) {
     return remSecs > 0 ? `${prefix}${mins}m ${remSecs}s` : `${prefix}${mins}m`;
   }
@@ -120,7 +122,11 @@ export function formatDuration(seconds: number): string {
 }
 
 export function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes}B`;
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0B";
+  if (bytes < 1024) return `${Math.round(bytes)}B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
+  if (bytes < 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
+  }
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)}GB`;
 }

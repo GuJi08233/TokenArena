@@ -1,4 +1,5 @@
 import {
+  AlertCircle,
   ChevronLeft,
   ChevronRight,
   Columns3,
@@ -184,7 +185,9 @@ function formatSpeedTooltip(row: RequestLogItem): string {
     return formatSpeedExcludeReason(row.speedExcludeReason);
   }
   const genTokens = row.outputTokens + row.reasoningTokens;
-  const windowMs = row.decodeMs ?? row.durationMs;
+  const windowMs = row.speedIsEstimated
+    ? row.durationMs
+    : (row.decodeMs ?? row.durationMs);
   const mode = row.speedIsEstimated
     ? "日志时间戳或总耗时估算 (≈)"
     : "工具原生精确流式解码计时";
@@ -216,6 +219,7 @@ export function RequestLogTable({
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [visibleCols, setVisibleCols] =
     useState<Record<ColumnId, boolean>>(loadColumnVisibility);
   const [columnsOpen, setColumnsOpen] = useState(false);
@@ -273,6 +277,7 @@ export function RequestLogTable({
     if (refreshToken < 0) return;
     let active = true;
     setLoading(true);
+    setError(null);
     void queryRequestLogs({
       filter: {
         ...filter,
@@ -284,7 +289,15 @@ export function RequestLogTable({
       pageSize,
     })
       .then((res) => {
-        if (active) setData(res);
+        if (active) {
+          setData(res);
+          setError(null);
+        }
+      })
+      .catch((err) => {
+        if (active) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -412,6 +425,13 @@ export function RequestLogTable({
         </div>
       </div>
 
+      {error && (
+        <div className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/50 dark:text-rose-300">
+          <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          <span className="select-text">查询请求明细失败：{error}</span>
+        </div>
+      )}
+
       <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-800">
         <table className="w-full border-collapse text-left text-xs">
           <thead>
@@ -443,6 +463,15 @@ export function RequestLogTable({
                   className="py-10 text-center text-slate-400"
                 >
                   加载中...
+                </td>
+              </tr>
+            ) : error && data.items.length === 0 ? (
+              <tr>
+                <td
+                  colSpan={activeColumns.length}
+                  className="select-text py-10 text-center text-rose-500 dark:text-rose-400"
+                >
+                  请求明细加载失败：{error}
                 </td>
               </tr>
             ) : data.items.length === 0 ? (

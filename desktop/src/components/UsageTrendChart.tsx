@@ -1,5 +1,5 @@
 import { ChartColumn, ChartSpline } from "lucide-react";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import {
   formatCompactTokens,
   formatExactTokens,
@@ -196,7 +196,6 @@ export function UsageTrendChart({
 }: UsageTrendChartProps) {
   const [chartType, setChartType] = useState<TrendChartType>(loadChartType);
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
-  const plotRef = useRef<HTMLDivElement | null>(null);
   const gradientPrefix = useId().replace(/:/g, "");
 
   useEffect(() => {
@@ -439,10 +438,12 @@ export function UsageTrendChart({
       : [];
 
   const tooltipLeftPct =
-    hoveredIdx != null
-      ? points.length === 1
-        ? 50
-        : ((hoveredIdx + 0.5) / points.length) * 100
+    hoveredIdx != null && hoveredIdx < points.length
+      ? chartType === "area"
+        ? (xAt(hoveredIdx) / w) * 100
+        : points.length === 1
+          ? 50
+          : ((hoveredIdx + 0.5) / points.length) * 100
       : 50;
   const alignTooltipRight = tooltipLeftPct > 68;
   const alignTooltipLeft = tooltipLeftPct < 32;
@@ -473,7 +474,7 @@ export function UsageTrendChart({
 
         {/* Main plot area + X labels */}
         <div className="min-w-0 flex-1">
-          <div ref={plotRef} className="relative h-40 w-full">
+          <div className="relative h-40 w-full">
             {chartType === "bar" ? (
               <>
                 {/* Background gridlines for bar chart */}
@@ -637,19 +638,11 @@ export function UsageTrendChart({
                                 vectorEffect="non-scaling-stroke"
                               />
                             )}
-                            {coords.length === 1 && (
-                              <circle
-                                cx={coords[0].x}
-                                cy={coords[0].y}
-                                r="3.5"
-                                fill={accentColor}
-                              />
-                            )}
                           </g>
                         );
                       })}
 
-                  {hoveredIdx != null && (
+                  {hoveredIdx != null && hoveredIdx < points.length && (
                     <line
                       x1={xAt(hoveredIdx)}
                       x2={xAt(hoveredIdx)}
@@ -664,8 +657,47 @@ export function UsageTrendChart({
                   )}
                 </svg>
 
+                {/* Crisp circular dots for isolated single points (HTML overlay avoids SVG non-uniform scaling distortion) */}
+                {metric === "tokens"
+                  ? points.length === 1 &&
+                    stackedBands.map((band) => {
+                      if (!band.hasValues || band.topCoords.length !== 1) {
+                        return null;
+                      }
+                      const coord = band.topCoords[0];
+                      return (
+                        <span
+                          key={`pt-${band.key}`}
+                          aria-hidden="true"
+                          style={{
+                            left: `${(coord.x / w) * 100}%`,
+                            top: `${(coord.y / h) * 100}%`,
+                            backgroundColor: band.color,
+                          }}
+                          className="pointer-events-none absolute h-2 w-2 -translate-x-1/2 -translate-y-1/2 rounded-full"
+                        />
+                      );
+                    })
+                  : singleRuns.map((run) => {
+                      if (run.length !== 1) return null;
+                      const coord = run[0].item;
+                      return (
+                        <span
+                          key={`pt-${run[0].index}`}
+                          aria-hidden="true"
+                          style={{
+                            left: `${(coord.x / w) * 100}%`,
+                            top: `${(coord.y / h) * 100}%`,
+                            backgroundColor: accentColor,
+                          }}
+                          className="pointer-events-none absolute h-2 w-2 -translate-x-1/2 -translate-y-1/2 rounded-full"
+                        />
+                      );
+                    })}
+
                 {/* Crisp circular hover dot (HTML overlay prevents SVG non-uniform scaling distortion) */}
                 {hoveredIdx != null &&
+                  hoveredIdx < points.length &&
                   (() => {
                     const pt = points[hoveredIdx];
                     const val = pt ? scale.getVal(pt) : null;
@@ -685,20 +717,34 @@ export function UsageTrendChart({
                     );
                   })()}
 
-                {/* Full-height hover hit columns */}
-                <div className="absolute inset-0 flex">
-                  {points.map((pt, i) => (
-                    <button
-                      key={pt.key}
-                      type="button"
-                      aria-label={`${pt.key}: ${scale.getVal(pt) ?? "无数据"}`}
-                      onMouseEnter={() => setHoveredIdx(i)}
-                      onMouseLeave={() => setHoveredIdx(null)}
-                      onFocus={() => setHoveredIdx(i)}
-                      onBlur={() => setHoveredIdx(null)}
-                      className="h-full flex-1 border-0 bg-transparent p-0 focus:outline-none"
-                    />
-                  ))}
+                {/* Full-height hover hit columns aligned to exact Voronoi midpoints of xAt(i) */}
+                <div className="absolute inset-0">
+                  {points.map((pt, i) => {
+                    const leftX =
+                      points.length === 1 || i === 0
+                        ? 0
+                        : (xAt(i - 1) + xAt(i)) / 2;
+                    const rightX =
+                      points.length === 1 || i === points.length - 1
+                        ? w
+                        : (xAt(i) + xAt(i + 1)) / 2;
+                    return (
+                      <button
+                        key={pt.key}
+                        type="button"
+                        aria-label={`${pt.key}: ${scale.getVal(pt) ?? "无数据"}`}
+                        style={{
+                          left: `${(leftX / w) * 100}%`,
+                          width: `${((rightX - leftX) / w) * 100}%`,
+                        }}
+                        onMouseEnter={() => setHoveredIdx(i)}
+                        onMouseLeave={() => setHoveredIdx(null)}
+                        onFocus={() => setHoveredIdx(i)}
+                        onBlur={() => setHoveredIdx(null)}
+                        className="absolute inset-y-0 border-0 bg-transparent p-0 focus:outline-none"
+                      />
+                    );
+                  })}
                 </div>
               </>
             )}

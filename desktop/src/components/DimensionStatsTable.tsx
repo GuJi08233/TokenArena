@@ -1,3 +1,4 @@
+import { AlertCircle } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { queryDimensionStats } from "../lib/api";
 import {
@@ -31,15 +32,25 @@ export function DimensionStatsTable({
 }: DimensionStatsTableProps) {
   const [rows, setRows] = useState<DimensionStatRow[]>([]);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [sortBy, setSortBy] = useState<DimensionSortKey>("totalTokens");
 
   useEffect(() => {
     if (refreshToken < 0) return;
     let active = true;
     setLoading(true);
+    setError(null);
     void queryDimensionStats(filter, dimension)
       .then((res) => {
-        if (active) setRows(res);
+        if (active) {
+          setRows(res);
+          setError(null);
+        }
+      })
+      .catch((err) => {
+        if (active) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -90,6 +101,15 @@ export function DimensionStatsTable({
         </select>
       </div>
 
+      {error && (
+        <div className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/50 dark:text-rose-300">
+          <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          <span className="select-text">
+            查询{dimLabel}统计失败：{error}
+          </span>
+        </div>
+      )}
+
       <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-800">
         <table className="w-full border-collapse text-left text-xs">
           <thead>
@@ -118,6 +138,15 @@ export function DimensionStatsTable({
               <tr>
                 <td colSpan={13} className="py-10 text-center text-slate-400">
                   加载中...
+                </td>
+              </tr>
+            ) : error && sorted.length === 0 ? (
+              <tr>
+                <td
+                  colSpan={13}
+                  className="select-text py-10 text-center text-rose-500 dark:text-rose-400"
+                >
+                  {dimLabel}统计加载失败：{error}
                 </td>
               </tr>
             ) : sorted.length === 0 ? (

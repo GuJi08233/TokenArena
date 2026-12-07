@@ -3,14 +3,5 @@
   "identifier": "default",
   "description": "Minimal permissions for TokenArena Desktop",
   "windows": ["main"],
-  "permissions": [
-    "core:default",
-    "core:window:allow-show",
-    "core:window:allow-hide",
-    "core:window:allow-set-focus",
-    "core:window:allow-unminimize",
-    "autostart:default",
-    "notification:default",
-    "opener:default"
-  ]
+  "permissions": ["core:default"]
 }

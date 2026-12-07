@@ -13,8 +13,9 @@ use analytics::{
 };
 
 use config::{
-  save_desktop_settings_to, save_shared_config_to, AppState, BootstrapState, DesktopSettings,
-  DEFAULT_API_URL, DEFAULT_SYNC_INTERVAL_MS,
+  default_api_url, ensure_private_dir, save_desktop_settings_to, save_shared_config_to,
+  validate_api_url, validate_external_url, AppState, BootstrapState, DesktopSettings,
+  WatchedFileKind, DEFAULT_SYNC_INTERVAL_MS,
 };
 use paths::{get_config_dir, get_config_path, get_desktop_config_path};
 use scheduler::{perform_scan, perform_sync, start_background_tasks};
@@ -23,7 +24,8 @@ use serde_json::Value;
 use std::sync::atomic::Ordering;
 use tray::{init_tray, refresh_tray};
 use updater::{
-  check_for_update_impl, download_and_install_update_impl, strip_leading_v, UpdateCheckResult,
+  check_for_update_impl, clean_stale_update_dir, download_and_install_update_impl,
+  get_update_staging_dir, strip_leading_v, UpdateCheckResult,
 };
 use window::{ensure_main_window, spawn_ensure_main_window};
 use worker::run_verify;
@@ -36,14 +38,19 @@ use tauri_plugin_opener::OpenerExt;
 #[serde(rename_all = "camelCase")]
 struct SaveUploadConfigInput {
   upload_enabled: bool,
-  api_key: String,
+  #[serde(default)]
+  api_key: Option<String>,
   api_url: String,
   sync_interval_ms: u64,
+  #[serde(default)]
+  clear_api_key: bool,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SaveDesktopSettingsInput {
+  #[serde(default)]
+  upload_enabled: Option<bool>,
   auto_start: bool,
   start_minimized: bool,
   close_to_tray: bool,
@@ -83,14 +90,28 @@ async fn trigger_sync(app: AppHandle, rebuild: Option<bool>) -> Result<Value, St
 #[tauri::command]
 async fn verify_api_key(
   state: tauri::State<'_, AppState>,
-  api_key: String,
+  api_key: Option<String>,
   api_url: Option<String>,
 ) -> Result<Value, String> {
-  let target_url = api_url
+  let effective_key = match api_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+    Some(key) => key.to_string(),
+    None => {
+      let rt = state.lock_runtime();
+      rt.shared_config
+        .as_ref()
+        .map(|c| c.api_key.trim().to_string())
+        .filter(|k| !k.is_empty())
+        .ok_or_else(|| "API Key 不能为空。".to_string())?
+    }
+  };
+
+  let raw_url = api_url
     .map(|u| u.trim().to_string())
     .filter(|u| !u.is_empty())
-    .unwrap_or_else(|| DEFAULT_API_URL.to_string());
-  run_verify(&state, api_key.trim(), &target_url)
+    .unwrap_or_else(default_api_url);
+  let target_url = validate_api_url(&raw_url)?;
+
+  run_verify(&state, &effective_key, &target_url)
     .await
     .map_err(|e| e.message)
 }
@@ -106,25 +127,46 @@ fn save_upload_config(
   } else {
     DEFAULT_SYNC_INTERVAL_MS
   };
-  let url = if input.api_url.trim().is_empty() {
-    DEFAULT_API_URL.to_string()
+  let raw_url = if input.api_url.trim().is_empty() {
+    default_api_url()
   } else {
     input.api_url.trim().to_string()
   };
+  let validated_url = validate_api_url(&raw_url)?;
 
-  let saved_shared =
-    save_shared_config_to(&get_config_path(), input.api_key.trim(), &url, interval)?;
-
-  let next_desktop = {
-    let mut rt = state.runtime.lock().unwrap();
-    rt.shared_config = Some(saved_shared);
-    rt.desktop_settings.upload_enabled = input.upload_enabled;
-    rt.desktop_settings.paused = false;
-    rt.desktop_settings.clone()
+  let (effective_key, mut next_desktop) = {
+    let rt = state.lock_runtime();
+    let key = match input.api_key.as_deref().map(str::trim) {
+      Some(k) if !k.is_empty() => k.to_string(),
+      _ if input.clear_api_key => String::new(),
+      _ => rt
+        .shared_config
+        .as_ref()
+        .map(|c| c.api_key.trim().to_string())
+        .unwrap_or_default(),
+    };
+    (key, rt.desktop_settings.clone())
   };
 
-  state.mark_self_write();
+  next_desktop.upload_enabled = input.upload_enabled;
+  next_desktop.paused = false;
+
+  // Mark self-writes BEFORE disk writes and commit in-memory state ONLY after disk writes succeed.
+  state.mark_self_write(WatchedFileKind::SharedConfig);
+  let saved_shared =
+    save_shared_config_to(&get_config_path(), &effective_key, &validated_url, interval)?;
+
+  state.mark_self_write(WatchedFileKind::DesktopSettings);
   save_desktop_settings_to(&get_desktop_config_path(), &next_desktop)?;
+
+  {
+    let mut rt = state.lock_runtime();
+    rt.shared_config = Some(saved_shared);
+    rt.desktop_settings = next_desktop;
+    rt.auth_error_notified = false;
+    rt.consecutive_failures = 0;
+  }
+
   refresh_tray(&app);
   let _ = app.emit("state-changed", ());
 
@@ -137,12 +179,9 @@ fn save_desktop_settings(
   state: tauri::State<'_, AppState>,
   input: SaveDesktopSettingsInput,
 ) -> Result<BootstrapState, String> {
-  let current_auto = {
-    let rt = state.runtime.lock().unwrap();
-    rt.desktop_settings.auto_start
-  };
+  let current_desktop = state.lock_runtime().desktop_settings.clone();
 
-  if current_auto != input.auto_start {
+  if current_desktop.auto_start != input.auto_start {
     let autostart_manager = app.autolaunch();
     if input.auto_start {
       autostart_manager
@@ -160,29 +199,32 @@ fn save_desktop_settings(
     _ => "system".to_string(),
   };
 
-  let next_desktop = {
-    let mut rt = state.runtime.lock().unwrap();
-    let auto_refresh_interval_ms = match input.auto_refresh_interval_ms {
-      Some(0) => 0,
-      Some(v) => v.max(10_000),
-      None => rt.desktop_settings.auto_refresh_interval_ms,
-    };
-    rt.desktop_settings = DesktopSettings {
-      upload_enabled: rt.desktop_settings.upload_enabled,
-      auto_start: input.auto_start,
-      start_minimized: input.start_minimized,
-      close_to_tray: input.close_to_tray,
-      theme,
-      paused: input.paused,
-      auto_refresh_interval_ms,
-      dismissed_rebuild_hint_at: rt.desktop_settings.dismissed_rebuild_hint_at.clone(),
-      dismissed_update_version: rt.desktop_settings.dismissed_update_version.clone(),
-    };
-    rt.desktop_settings.clone()
+  let auto_refresh_interval_ms = match input.auto_refresh_interval_ms {
+    Some(0) => 0,
+    Some(v) => v.max(10_000),
+    None => current_desktop.auto_refresh_interval_ms,
   };
 
-  state.mark_self_write();
+  let next_desktop = DesktopSettings {
+    upload_enabled: input.upload_enabled.unwrap_or(current_desktop.upload_enabled),
+    auto_start: input.auto_start,
+    start_minimized: input.start_minimized,
+    close_to_tray: input.close_to_tray,
+    theme,
+    paused: input.paused,
+    auto_refresh_interval_ms,
+    dismissed_rebuild_hint_at: current_desktop.dismissed_rebuild_hint_at,
+    dismissed_update_version: current_desktop.dismissed_update_version,
+  };
+
+  state.mark_self_write(WatchedFileKind::DesktopSettings);
   save_desktop_settings_to(&get_desktop_config_path(), &next_desktop)?;
+
+  {
+    let mut rt = state.lock_runtime();
+    rt.desktop_settings = next_desktop;
+  }
+
   refresh_tray(&app);
   let _ = app.emit("state-changed", ());
 
@@ -195,13 +237,13 @@ fn dismiss_rebuild_hint(
   state: tauri::State<'_, AppState>,
   detected_at: String,
 ) -> Result<BootstrapState, String> {
-  let next_desktop = {
-    let mut rt = state.runtime.lock().unwrap();
-    rt.desktop_settings.dismissed_rebuild_hint_at = Some(detected_at);
-    rt.desktop_settings.clone()
-  };
-  state.mark_self_write();
+  let mut next_desktop = state.lock_runtime().desktop_settings.clone();
+  next_desktop.dismissed_rebuild_hint_at = Some(detected_at);
+
+  state.mark_self_write(WatchedFileKind::DesktopSettings);
   save_desktop_settings_to(&get_desktop_config_path(), &next_desktop)?;
+
+  state.lock_runtime().desktop_settings = next_desktop;
   let _ = app.emit("state-changed", ());
   Ok(state.bootstrap_state(&app.package_info().version.to_string()))
 }
@@ -235,33 +277,30 @@ fn dismiss_update_version(
   } else {
     Some(normalized.to_string())
   };
-  let next_desktop = {
-    let mut rt = state.runtime.lock().unwrap();
-    rt.desktop_settings.dismissed_update_version = next_val;
-    rt.desktop_settings.clone()
-  };
-  state.mark_self_write();
+  let mut next_desktop = state.lock_runtime().desktop_settings.clone();
+  next_desktop.dismissed_update_version = next_val;
+
+  state.mark_self_write(WatchedFileKind::DesktopSettings);
   save_desktop_settings_to(&get_desktop_config_path(), &next_desktop)?;
+
+  state.lock_runtime().desktop_settings = next_desktop;
   let _ = app.emit("state-changed", ());
   Ok(state.bootstrap_state(&app.package_info().version.to_string()))
 }
 
 #[tauri::command]
 fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
-  let trimmed = url.trim();
-  if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
-    return Err("Only http/https URLs are allowed.".to_string());
-  }
+  let validated = validate_external_url(&url)?;
   app
     .opener()
-    .open_url(trimmed, None::<&str>)
+    .open_url(validated, None::<&str>)
     .map_err(|e| format!("Failed to open URL: {e}"))
 }
 
 #[tauri::command]
 fn open_config_dir(app: AppHandle) -> Result<(), String> {
   let dir = get_config_dir();
-  let _ = std::fs::create_dir_all(&dir);
+  let _ = ensure_private_dir(&dir);
   app
     .opener()
     .open_path(dir.to_string_lossy().to_string(), None::<&str>)
@@ -394,18 +433,23 @@ pub fn run() {
       // Sync autostart toggle state with actual OS registration on startup.
       if let Ok(actual_enabled) = handle.autolaunch().is_enabled() {
         let state = handle.state::<AppState>();
-        if let Ok(mut rt) = state.runtime.lock() {
-          rt.desktop_settings.auto_start = actual_enabled;
-        };
+        state.lock_runtime().desktop_settings.auto_start = actual_enabled;
       }
 
       init_tray(&handle)?;
       start_background_tasks(handle.clone());
 
+      // Clean stale update staging artifacts asynchronously on startup.
+      tauri::async_runtime::spawn(async move {
+        let _ = tokio::task::spawn_blocking(|| {
+          let _ = clean_stale_update_dir(&get_update_staging_dir());
+        })
+        .await;
+      });
+
       let start_minimized = {
         let state = handle.state::<AppState>();
-        let rt = state.runtime.lock().unwrap();
-        rt.desktop_settings.start_minimized
+        state.lock_runtime().desktop_settings.start_minimized
       };
 
       if !(is_autostart_launch && start_minimized) {
@@ -424,9 +468,9 @@ pub fn run() {
     .expect("error while building TokenArena desktop application");
 
   app.run(|handle, event| {
-    if let RunEvent::ExitRequested { api, .. } = event {
+    if let RunEvent::ExitRequested { code, api, .. } = event {
       let state = handle.state::<AppState>();
-      if !state.is_quitting.load(Ordering::SeqCst) {
+      if code.is_none() && !state.is_quitting.load(Ordering::SeqCst) {
         api.prevent_exit();
       }
     }

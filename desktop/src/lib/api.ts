@@ -33,20 +33,21 @@ export async function triggerSync(rebuild = false): Promise<unknown> {
 }
 
 export async function verifyApiKey(
-  apiKey: string,
-  apiUrl: string,
+  apiKey?: string | null,
+  apiUrl?: string | null,
 ): Promise<{ valid: boolean }> {
   return invoke<{ valid: boolean }>("verify_api_key", {
-    apiKey,
-    apiUrl,
+    apiKey: apiKey ?? null,
+    apiUrl: apiUrl ?? null,
   });
 }
 
 export async function saveUploadConfig(input: {
   uploadEnabled: boolean;
-  apiKey: string;
+  apiKey?: string | null;
   apiUrl: string;
   syncIntervalMs: number;
+  clearApiKey?: boolean;
 }): Promise<BootstrapState> {
   return invoke<BootstrapState>("save_upload_config", { input });
 }
@@ -55,7 +56,9 @@ export async function saveDesktopSettings(
   input: Omit<
     DesktopSettings,
     "uploadEnabled" | "dismissedRebuildHintAt" | "dismissedUpdateVersion"
-  >,
+  > & {
+    uploadEnabled?: boolean;
+  },
 ): Promise<BootstrapState> {
   return invoke<BootstrapState>("save_desktop_settings", { input });
 }

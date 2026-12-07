@@ -1,10 +1,13 @@
-use crate::config::AppState;
+use crate::config::{ensure_private_dir, AppState, CachedUpdateCheck};
+use crate::paths::get_state_dir;
 use futures_util::{Stream, StreamExt};
 use reqwest::header::ACCEPT;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering as CmpOrdering;
+use std::fs::OpenOptions;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -32,9 +35,11 @@ const MAX_CHECKSUM_FILE_BYTES: usize = 16 * 1024;
 const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(120);
 const EXIT_HANDOFF_DELAY: Duration = Duration::from_millis(150);
+const WORKER_EXIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const UPDATE_CHECK_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const RENAME_MAX_ATTEMPTS: usize = 5;
 const RENAME_RETRY_DELAY: Duration = Duration::from_millis(150);
-const UPDATE_DIR_NAME: &str = "tokenarena-update";
+const UPDATE_DIR_NAME: &str = "updates";
 static RUN_STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -174,6 +179,25 @@ pub fn validate_update_url(url: &Url) -> Result<(), String> {
   };
   if !ALLOWED_UPDATE_HOSTS.iter().any(|allowed| *allowed == host) {
     return Err(format!("拒绝不受信任的更新下载域名：{host}"));
+  }
+  let lower_path = url.path().to_ascii_lowercase();
+  if host == "github.com" {
+    let expected_prefix =
+      format!("/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/").to_ascii_lowercase();
+    if !lower_path.starts_with(&expected_prefix) {
+      return Err(format!(
+        "拒绝非本仓库发布路径的 GitHub 更新链接：{}",
+        url.path()
+      ));
+    }
+  } else if host == "api.github.com" {
+    let expected_prefix = format!("/repos/{GITHUB_OWNER}/{GITHUB_REPO}/").to_ascii_lowercase();
+    if !lower_path.starts_with(&expected_prefix) {
+      return Err(format!(
+        "拒绝非本仓库 API 路径的 GitHub 更新链接：{}",
+        url.path()
+      ));
+    }
   }
   Ok(())
 }
@@ -389,30 +413,43 @@ pub fn resolve_expected_sha256(
   }
 }
 
+fn expected_windows_arch_token() -> &'static str {
+  if cfg!(all(windows, target_arch = "aarch64")) {
+    "arm64"
+  } else if cfg!(all(windows, target_arch = "x86")) {
+    "x86"
+  } else {
+    "x64"
+  }
+}
+
 pub fn select_windows_installer_assets(
   assets: &[GitHubReleaseAsset],
 ) -> Option<SelectedReleaseAssets> {
-  // Priority 1: TokenArena_*_x64-setup.exe
+  let arch = expected_windows_arch_token();
+  let primary_suffix = format!("_{arch}-setup.exe");
+
+  // Priority 1: TokenArena_*_<arch>-setup.exe
   let primary = assets.iter().find(|asset| {
     let Ok(name) = sanitize_installer_filename(&asset.name) else {
       return false;
     };
     let lower = name.to_ascii_lowercase();
-    lower.starts_with("tokenarena_") && lower.ends_with("_x64-setup.exe")
+    lower.starts_with("tokenarena_") && lower.ends_with(&primary_suffix)
   });
 
-  // Priority 2: fallback *-setup.exe (preferring x64 if multiple exist)
+  // Priority 2: fallback tokenarena_*-setup.exe requiring the current target architecture.
   let installer = primary.or_else(|| {
-    let mut fallbacks: Vec<&GitHubReleaseAsset> = assets
-      .iter()
-      .filter(|asset| {
-        sanitize_installer_filename(&asset.name)
-          .map(|name| name.to_ascii_lowercase().ends_with("-setup.exe"))
-          .unwrap_or(false)
-      })
-      .collect();
-    fallbacks.sort_by_key(|a| !a.name.to_ascii_lowercase().contains("x64"));
-    fallbacks.into_iter().next()
+    assets.iter().find(|asset| {
+      sanitize_installer_filename(&asset.name)
+        .map(|name| {
+          let lower = name.to_ascii_lowercase();
+          lower.starts_with("tokenarena_")
+            && lower.contains(arch)
+            && lower.ends_with("-setup.exe")
+        })
+        .unwrap_or(false)
+    })
   })?;
 
   let expected_checksum_name = format!("{}.sha256", installer.name);
@@ -523,8 +560,18 @@ pub fn evaluate_release(
     );
   }
 
-  let can_auto_install =
-    has_update && installer_url.is_some() && has_checksum_source && unavailable_reason.is_none();
+  let platform_supported = cfg!(windows);
+  if has_update && !platform_supported && unavailable_reason.is_none() {
+    unavailable_reason = Some(
+      "内置自动安装仅支持 Windows 平台，请前往 GitHub Releases 页面手动下载。".to_string(),
+    );
+  }
+
+  let can_auto_install = platform_supported
+    && has_update
+    && installer_url.is_some()
+    && has_checksum_source
+    && unavailable_reason.is_none();
 
   let release_notes = release
     .body
@@ -674,39 +721,158 @@ async fn fetch_sha256_file_hash(
 }
 
 pub fn get_update_staging_dir() -> PathBuf {
-  std::env::temp_dir().join(UPDATE_DIR_NAME)
+  get_state_dir().join(UPDATE_DIR_NAME)
+}
+
+fn ensure_not_symlink(path: &Path) -> Result<(), String> {
+  match std::fs::symlink_metadata(path) {
+    Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+      "拒绝使用符号链接作为更新暂存路径：{}",
+      path.display()
+    )),
+    Ok(_) => Ok(()),
+    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+    Err(err) => Err(format!("检查更新暂存路径失败 {}：{err}", path.display())),
+  }
+}
+
+fn remove_dir_no_follow(dir: &Path) {
+  let Ok(meta) = std::fs::symlink_metadata(dir) else {
+    return;
+  };
+  if meta.file_type().is_symlink() {
+    let _ = std::fs::remove_file(dir).or_else(|_| std::fs::remove_dir(dir));
+    return;
+  }
+  if !meta.file_type().is_dir() {
+    let _ = std::fs::remove_file(dir);
+    return;
+  }
+  if let Ok(entries) = std::fs::read_dir(dir) {
+    for entry in entries.flatten() {
+      let path = entry.path();
+      if let Ok(child_meta) = std::fs::symlink_metadata(&path) {
+        if child_meta.file_type().is_symlink() {
+          let _ = std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir(&path));
+        } else if child_meta.file_type().is_dir() {
+          remove_dir_no_follow(&path);
+        } else {
+          let _ = std::fs::remove_file(&path);
+        }
+      }
+    }
+  }
+  let _ = std::fs::remove_dir(dir);
 }
 
 pub fn create_run_staging_dir(base_dir: &Path) -> Result<PathBuf, String> {
+  ensure_not_symlink(base_dir)?;
+  ensure_private_dir(base_dir)?;
   let ms = SystemTime::now()
     .duration_since(UNIX_EPOCH)
     .map(|d| d.as_millis())
     .unwrap_or(0);
   let seq = RUN_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
   let run_dir = base_dir.join(format!("run-{}-{ms}-{seq}", std::process::id()));
-  std::fs::create_dir_all(&run_dir)
+  ensure_not_symlink(&run_dir)?;
+  ensure_private_dir(&run_dir)
     .map_err(|e| format!("无法创建本次更新暂存目录 {}：{e}", run_dir.display()))?;
   Ok(run_dir)
 }
 
 pub fn clean_stale_update_dir(dir: &Path) -> Result<(), String> {
-  std::fs::create_dir_all(dir)
+  ensure_not_symlink(dir)?;
+  ensure_private_dir(dir)
     .map_err(|e| format!("无法创建更新临时目录 {}：{e}", dir.display()))?;
   let entries = std::fs::read_dir(dir)
     .map_err(|e| format!("无法读取更新临时目录 {}：{e}", dir.display()))?;
   for entry in entries.flatten() {
     let path = entry.path();
-    let is_dir = entry
-      .file_type()
-      .map(|ft| ft.is_dir())
-      .unwrap_or_else(|_| path.is_dir());
-    if is_dir {
-      let _ = std::fs::remove_dir_all(&path);
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+      continue;
+    };
+    if meta.file_type().is_symlink() {
+      // Unlink symlinks/junctions directly without traversing into target paths.
+      let _ = std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir(&path));
+    } else if meta.file_type().is_dir() {
+      remove_dir_no_follow(&path);
     } else {
       let _ = std::fs::remove_file(&path);
     }
   }
   Ok(())
+}
+
+/// Re-opens the finalized installer directly from disk (denying concurrent write/delete
+/// sharing on Windows) and confirms its SHA-256 matches `expected_hex`.
+fn open_readonly_and_verify_sha256(
+  path: &Path,
+  expected_hex: &str,
+) -> Result<(std::fs::File, u64), String> {
+  let lmeta = std::fs::symlink_metadata(path)
+    .map_err(|e| format!("无法读取安装包文件元数据：{e}"))?;
+  if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+    return Err("拒绝执行非常规文件或符号链接安装包。".to_string());
+  }
+
+  let mut opts = OpenOptions::new();
+  opts.read(true);
+  #[cfg(windows)]
+  {
+    use std::os::windows::fs::OpenOptionsExt;
+    // Allow CreateProcessW / loader read+execute while denying concurrent writes or deletion.
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    opts.share_mode(FILE_SHARE_READ);
+  }
+
+  let mut file = opts
+    .open(path)
+    .map_err(|e| format!("重新打开安装包进行完整性复核失败：{e}"))?;
+
+  let meta = file
+    .metadata()
+    .map_err(|e| format!("读取已打开安装包元数据失败：{e}"))?;
+  if !meta.is_file() {
+    return Err("安装包目标不是常规文件，已终止安装。".to_string());
+  }
+
+  let mut hasher = Sha256::new();
+  let mut buf = [0u8; 64 * 1024];
+  let mut total: u64 = 0;
+  loop {
+    let n = file
+      .read(&mut buf)
+      .map_err(|e| format!("读取安装包复核 SHA-256 失败：{e}"))?;
+    if n == 0 {
+      break;
+    }
+    total = total.saturating_add(n as u64);
+    if total > MAX_INSTALLER_BYTES {
+      return Err("安装包磁盘复核体积超出安全限制，已终止安装。".to_string());
+    }
+    hasher.update(&buf[..n]);
+  }
+
+  if total == 0 {
+    return Err("安装包为空文件，已终止安装。".to_string());
+  }
+
+  let actual_hex = hex::encode(hasher.finalize());
+  if actual_hex != expected_hex {
+    return Err(format!(
+      "安装包落盘后 SHA-256 复核失败（文件可能已被篡改），已终止安装。预期 {}...，实际 {}...",
+      &expected_hex[..12],
+      &actual_hex[..12],
+    ));
+  }
+
+  Ok((file, total))
+}
+
+pub fn verify_file_sha256_on_disk(path: &Path, expected_sha256: &str) -> Result<u64, String> {
+  let expected_hex = normalize_sha256_hex(expected_sha256)?;
+  let (_file, size) = open_readonly_and_verify_sha256(path, &expected_hex)?;
+  Ok(size)
 }
 
 fn is_retryable_rename_error(err: &std::io::Error) -> bool {
@@ -762,9 +928,13 @@ where
     }
   }
 
-  tokio::fs::create_dir_all(update_dir)
-    .await
-    .map_err(|e| format!("创建更新临时目录失败：{e}"))?;
+  let dir_for_setup = update_dir.to_path_buf();
+  tokio::task::spawn_blocking(move || {
+    ensure_not_symlink(&dir_for_setup)?;
+    ensure_private_dir(&dir_for_setup)
+  })
+  .await
+  .map_err(|e| format!("准备更新暂存目录任务异常：{e}"))??;
 
   let part_path = update_dir.join(format!("{safe_name}.part"));
   let final_path = update_dir.join(&safe_name);
@@ -867,6 +1037,20 @@ where
     return Err(format!("重命名已校验安装包失败：{err}"));
   }
 
+  // Re-hash the finalized file directly from disk after rename to verify persistence integrity.
+  let recheck_path = final_path.clone();
+  let recheck_hex = expected_hex.clone();
+  let recheck = tokio::task::spawn_blocking(move || {
+    verify_file_sha256_on_disk(&recheck_path, &recheck_hex)
+  })
+  .await
+  .map_err(|e| format!("安装包磁盘完整性复核任务异常：{e}"))?;
+
+  if let Err(err) = recheck {
+    let _ = tokio::fs::remove_file(&final_path).await;
+    return Err(err);
+  }
+
   Ok(final_path)
 }
 
@@ -876,21 +1060,39 @@ fn emit_progress(app: &AppHandle, event: UpdateProgressEvent) {
   }
 }
 
+/// Extension hook for Windows Authenticode verification (`WinVerifyTrust` via `wintrust.dll`).
+/// Release installers are currently unsigned and verified via reconciled SHA-256 digests plus
+/// read-only share locking; when a code-signing certificate is provisioned in CI, enable
+/// `Win32_Security_WinTrust` in `windows-sys` and enforce publisher verification here.
 #[cfg(windows)]
-fn launch_installer(path: &Path) -> Result<(), String> {
+fn verify_authenticode_signature_hook(_path: &Path) -> Result<(), String> {
+  Ok(())
+}
+
+#[cfg(windows)]
+fn launch_installer(path: &Path, expected_sha256: &str) -> Result<(), String> {
+  let expected_hex = normalize_sha256_hex(expected_sha256)?;
+  // Hold a FILE_SHARE_READ-only handle across re-hashing and process creation so no concurrent
+  // process can overwrite or swap the finalized .exe in the TOCTOU window before CreateProcessW.
+  let (locked_handle, _size) = open_readonly_and_verify_sha256(path, &expected_hex)?;
+  verify_authenticode_signature_hook(path)?;
+
   // Spawn the interactive currentUser NSIS wizard directly without CREATE_NO_WINDOW
   // and outside any Job Object so it survives TokenArena's graceful exit.
-  std::process::Command::new(path)
+  let spawn_res = std::process::Command::new(path)
     .stdin(std::process::Stdio::null())
     .stdout(std::process::Stdio::null())
     .stderr(std::process::Stdio::null())
     .spawn()
-    .map_err(|e| format!("启动安装程序失败：{e}"))?;
+    .map_err(|e| format!("启动安装程序失败：{e}"));
+
+  drop(locked_handle);
+  spawn_res?;
   Ok(())
 }
 
 #[cfg(not(windows))]
-fn launch_installer(_path: &Path) -> Result<(), String> {
+fn launch_installer(_path: &Path, _expected_sha256: &str) -> Result<(), String> {
   Err("内置自动安装仅支持 Windows 平台，请前往 GitHub Releases 页面手动下载。".to_string())
 }
 
@@ -900,9 +1102,14 @@ pub async fn check_for_update_impl(
 ) -> Result<UpdateCheckResult, String> {
   let current_version = app.package_info().version.to_string();
   let result = fetch_latest_release(&current_version).await?;
-  if let Ok(mut cached) = state.latest_update_check.lock() {
-    *cached = Some(result.clone());
-  }
+  let mut cached = state
+    .latest_update_check
+    .lock()
+    .unwrap_or_else(|e| e.into_inner());
+  *cached = Some(CachedUpdateCheck {
+    result: result.clone(),
+    checked_at: Instant::now(),
+  });
   Ok(result)
 }
 
@@ -915,6 +1122,12 @@ pub async fn download_and_install_update_impl(
   let current_version = app.package_info().version.to_string();
 
   let run_result = async {
+    if !cfg!(windows) {
+      return Err(
+        "内置自动安装仅支持 Windows 平台，请前往 GitHub Releases 页面手动下载。".to_string(),
+      );
+    }
+
     let normalized_expected = expected_version
       .as_deref()
       .map(strip_leading_v)
@@ -924,24 +1137,40 @@ pub async fn download_and_install_update_impl(
     let cached_release = state
       .latest_update_check
       .lock()
-      .ok()
-      .and_then(|g| g.clone());
+      .unwrap_or_else(|e| e.into_inner())
+      .clone();
 
     let release_info = match cached_release {
-      Some(info)
-        if info.has_update
-          && info.can_auto_install
+      Some(cached)
+        if cached.checked_at.elapsed() < UPDATE_CHECK_CACHE_TTL
+          && cached.result.has_update
+          && cached.result.can_auto_install
           && normalized_expected
             .as_deref()
-            .map(|v| v == info.latest_version)
+            .map(|v| v == cached.result.latest_version)
             .unwrap_or(true) =>
       {
-        info
+        cached.result
       }
       _ => {
         let fresh = fetch_latest_release(&current_version).await?;
-        if let Ok(mut cached) = state.latest_update_check.lock() {
-          *cached = Some(fresh.clone());
+        {
+          let mut cached = state
+            .latest_update_check
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+          *cached = Some(CachedUpdateCheck {
+            result: fresh.clone(),
+            checked_at: Instant::now(),
+          });
+        }
+        if let Some(expected) = normalized_expected.as_deref() {
+          if fresh.latest_version != expected {
+            return Err(format!(
+              "远端最新版本已变更为 v{}（预期 v{}），请重新检查更新后再确认安装。",
+              fresh.latest_version, expected
+            ));
+          }
         }
         fresh
       }
@@ -1000,8 +1229,12 @@ pub async fn download_and_install_update_impl(
     )?;
 
     let base_staging_dir = get_update_staging_dir();
-    clean_stale_update_dir(&base_staging_dir)?;
-    let run_staging_dir = create_run_staging_dir(&base_staging_dir)?;
+    let run_staging_dir = tokio::task::spawn_blocking(move || {
+      clean_stale_update_dir(&base_staging_dir)?;
+      create_run_staging_dir(&base_staging_dir)
+    })
+    .await
+    .map_err(|e| format!("初始化更新暂存目录任务异常：{e}"))??;
 
     let download_client = build_download_client(&current_version)?;
     let response = download_client
@@ -1047,7 +1280,11 @@ pub async fn download_and_install_update_impl(
       },
     );
 
-    launch_installer(&verified_installer_path)?;
+    let launch_path = verified_installer_path.clone();
+    let launch_sha = expected_sha256.clone();
+    tokio::task::spawn_blocking(move || launch_installer(&launch_path, &launch_sha))
+      .await
+      .map_err(|e| format!("启动安装向导任务异常：{e}"))??;
 
     // Keep update_in_progress locked during the short exit handoff so no second launch races.
     guard.disarm();
@@ -1056,6 +1293,12 @@ pub async fn download_and_install_update_impl(
       tokio::time::sleep(EXIT_HANDOFF_DELAY).await;
       let st = exit_app.state::<AppState>();
       st.is_quitting.store(true, Ordering::SeqCst);
+      // Wait briefly for any active scan/sync worker to finish flushing SQLite/status before exiting.
+      let _worker_drain = tokio::time::timeout(
+        WORKER_EXIT_DRAIN_TIMEOUT,
+        st.worker_lock.lock(),
+      )
+      .await;
       exit_app.exit(0);
     });
 
@@ -1148,33 +1391,56 @@ mod tests {
 
     let fallback_assets = vec![
       GitHubReleaseAsset {
-        name: "CustomApp-arm64-setup.exe".to_string(),
+        name: "CustomApp-x64-setup.exe".to_string(),
         browser_download_url:
-          "https://github.com/GuJi08233/TokenArena/releases/download/v0.34.0/CustomApp-arm64-setup.exe"
+          "https://github.com/GuJi08233/TokenArena/releases/download/v0.34.0/CustomApp-x64-setup.exe"
             .to_string(),
         size: Some(100),
         digest: None,
       },
       GitHubReleaseAsset {
-        name: "CustomApp-x64-setup.exe".to_string(),
+        name: "TokenArena_0.34.0_arm64-setup.exe".to_string(),
         browser_download_url:
-          "https://github.com/GuJi08233/TokenArena/releases/download/v0.34.0/CustomApp-x64-setup.exe"
+          "https://github.com/GuJi08233/TokenArena/releases/download/v0.34.0/TokenArena_0.34.0_arm64-setup.exe"
+            .to_string(),
+        size: Some(150),
+        digest: None,
+      },
+      GitHubReleaseAsset {
+        name: "TokenArena_0.34.0_x64_en-US-setup.exe".to_string(),
+        browser_download_url:
+          "https://github.com/GuJi08233/TokenArena/releases/download/v0.34.0/TokenArena_0.34.0_x64_en-US-setup.exe"
             .to_string(),
         size: Some(200),
         digest: None,
       },
       GitHubReleaseAsset {
-        name: "CustomApp-x64-setup.exe.sha256".to_string(),
+        name: "TokenArena_0.34.0_x64_en-US-setup.exe.sha256".to_string(),
         browser_download_url:
-          "https://github.com/GuJi08233/TokenArena/releases/download/v0.34.0/CustomApp-x64-setup.exe.sha256"
+          "https://github.com/GuJi08233/TokenArena/releases/download/v0.34.0/TokenArena_0.34.0_x64_en-US-setup.exe.sha256"
             .to_string(),
         size: Some(90),
         digest: None,
       },
     ];
     let fallback = select_windows_installer_assets(&fallback_assets).unwrap();
-    assert_eq!(fallback.installer_name, "CustomApp-x64-setup.exe");
-    assert!(fallback.checksum_url.unwrap().ends_with(".sha256"));
+    if cfg!(all(windows, target_arch = "aarch64")) {
+      assert_eq!(fallback.installer_name, "TokenArena_0.34.0_arm64-setup.exe");
+    } else {
+      assert_eq!(fallback.installer_name, "TokenArena_0.34.0_x64_en-US-setup.exe");
+      assert!(fallback.checksum_url.unwrap().ends_with(".sha256"));
+    }
+
+    // Reject foreign asset prefixes even if they match *-x64-setup.exe
+    let foreign_only = vec![GitHubReleaseAsset {
+      name: "OtherApp_0.34.0_x64-setup.exe".to_string(),
+      browser_download_url:
+        "https://github.com/GuJi08233/TokenArena/releases/download/v0.34.0/OtherApp_0.34.0_x64-setup.exe"
+          .to_string(),
+      size: Some(100),
+      digest: None,
+    }];
+    assert!(select_windows_installer_assets(&foreign_only).is_none());
 
     // Reject traversal asset names
     let malicious_assets = vec![GitHubReleaseAsset {
@@ -1243,20 +1509,23 @@ mod tests {
       "https://objects.githubusercontent.com/github-production-release-asset/123",
       "https://release-assets.githubusercontent.com/github-production-release-asset/456",
       "https://github-releases.githubusercontent.com/789",
-      "https://GITHUB.COM:443/GuJi08233/TokenArena/releases/latest",
+      "https://GITHUB.COM:443/GuJi08233/TokenArena/releases/download/v0.34.0/TokenArena_0.34.0_x64-setup.exe",
     ];
     for u in valid_urls {
       assert!(validate_update_url_str(u).is_ok(), "expected valid: {u}");
     }
 
     let invalid_urls = [
-      "http://github.com/GuJi08233/TokenArena/releases/latest",
+      "http://github.com/GuJi08233/TokenArena/releases/download/v0.34.0/TokenArena_0.34.0_x64-setup.exe",
       "http://api.github.com/repos/GuJi08233/TokenArena/releases/latest",
+      "https://github.com/other/repo/releases/download/v0.34.0/TokenArena_0.34.0_x64-setup.exe",
+      "https://github.com/GuJi08233/TokenArena/releases/latest",
+      "https://api.github.com/repos/other/repo/releases/latest",
       "https://evil.example.com/TokenArena_0.34.0_x64-setup.exe",
       "https://github.com.evil.com/TokenArena_0.34.0_x64-setup.exe",
       "https://api.github.com@evil.com/releases/latest",
-      "https://user:pass@github.com/GuJi08233/TokenArena/releases/latest",
-      "https://github.com:8443/GuJi08233/TokenArena/releases/latest",
+      "https://user:pass@github.com/GuJi08233/TokenArena/releases/download/v0.34.0/x.exe",
+      "https://github.com:8443/GuJi08233/TokenArena/releases/download/v0.34.0/x.exe",
       "https://127.0.0.1/TokenArena_0.34.0_x64-setup.exe",
       "file:///C:/Windows/System32/calc.exe",
     ];
@@ -1362,6 +1631,12 @@ mod tests {
 
     assert_eq!(final_path, dir.join("TokenArena_0.34.0_x64-setup.exe"));
     assert_eq!(std::fs::read(&final_path).unwrap(), combined);
+    assert_eq!(
+      verify_file_sha256_on_disk(&final_path, &expected).unwrap(),
+      combined.len() as u64
+    );
+    std::fs::write(&final_path, b"tampered-after-rename").unwrap();
+    assert!(verify_file_sha256_on_disk(&final_path, &expected).is_err());
     assert!(!dir.join("TokenArena_0.34.0_x64-setup.exe.part").exists());
     assert!(phases.contains(&"downloading".to_string()));
     assert!(phases.contains(&"verifying".to_string()));
@@ -1499,7 +1774,7 @@ mod tests {
     let parsed: GitHubRelease = serde_json::from_str(&raw_json).unwrap();
     let result = evaluate_release("0.33.1", &parsed).unwrap();
     assert!(result.has_update);
-    assert!(result.can_auto_install);
+    assert_eq!(result.can_auto_install, cfg!(windows));
     assert_eq!(result.current_version, "0.33.1");
     assert_eq!(result.latest_version, "0.34.0");
     assert_eq!(
@@ -1508,6 +1783,6 @@ mod tests {
     );
     assert_eq!(result.expected_sha256.as_deref(), Some(digest.as_str()));
     assert!(result.checksum_url.is_some());
-    assert!(result.unavailable_reason.is_none());
+    assert_eq!(result.unavailable_reason.is_none(), cfg!(windows));
   }
 }

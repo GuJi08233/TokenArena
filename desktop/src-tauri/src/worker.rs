@@ -1,12 +1,16 @@
 use crate::config::AppState;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
+
+const MAX_CAPTURED_STDERR_LINES: usize = 40;
+const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
 pub struct WorkerError {
@@ -56,7 +60,9 @@ pub fn resolve_worker_executable() -> Result<WorkerExecutable, WorkerError> {
     let candidates = [
       dir.join("tokenarena-worker.exe"),
       dir.join("tokenarena-worker-x86_64-pc-windows-msvc.exe"),
-      dir.join("binaries").join("tokenarena-worker-x86_64-pc-windows-msvc.exe"),
+      dir
+        .join("binaries")
+        .join("tokenarena-worker-x86_64-pc-windows-msvc.exe"),
     ];
     #[cfg(not(windows))]
     let candidates = [
@@ -71,17 +77,20 @@ pub fn resolve_worker_executable() -> Result<WorkerExecutable, WorkerError> {
     }
   }
 
-  // Dev fallback relative to desktop/src-tauri when running `cargo test` / `tauri dev`.
-  let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-  #[cfg(windows)]
-  let dev_binary = manifest_dir
-    .join("binaries")
-    .join("tokenarena-worker-x86_64-pc-windows-msvc.exe");
-  #[cfg(not(windows))]
-  let dev_binary = manifest_dir.join("binaries").join("tokenarena-worker");
+  #[cfg(debug_assertions)]
+  {
+    // Dev fallback relative to desktop/src-tauri when running `cargo test` / `tauri dev`.
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    #[cfg(windows)]
+    let dev_binary = manifest_dir
+      .join("binaries")
+      .join("tokenarena-worker-x86_64-pc-windows-msvc.exe");
+    #[cfg(not(windows))]
+    let dev_binary = manifest_dir.join("binaries").join("tokenarena-worker");
 
-  if dev_binary.is_file() {
-    return Ok(WorkerExecutable::Binary(dev_binary));
+    if dev_binary.is_file() {
+      return Ok(WorkerExecutable::Binary(dev_binary));
+    }
   }
 
   // Future Lite target extension slot: external `worker.mjs` paired with system Node.
@@ -187,8 +196,13 @@ async fn spawn_and_run(
   args: &[&str],
   stdin_json: Option<String>,
   timeout_duration: Duration,
+  acquire_lock: bool,
 ) -> Result<Value, WorkerError> {
-  let _guard = state.worker_lock.lock().await;
+  let _guard = if acquire_lock {
+    Some(state.worker_lock.lock().await)
+  } else {
+    None
+  };
   let exec = resolve_worker_executable()?;
 
   let mut cmd = match &exec {
@@ -227,12 +241,12 @@ async fn spawn_and_run(
   })?;
 
   #[cfg(windows)]
-  let _job_guard = child
+  let job_guard = child
     .raw_handle()
     .and_then(|raw| win_job::JobGuard::attach(raw).ok());
 
   #[cfg(not(windows))]
-  let _job_guard = win_job::JobGuard::new_noop();
+  let job_guard = win_job::JobGuard::new_noop();
 
   if let Some(payload) = stdin_json {
     if let Some(mut stdin) = child.stdin.take() {
@@ -248,12 +262,15 @@ async fn spawn_and_run(
   let stderr = child.stderr.take();
 
   let app_clone = app.cloned();
-  let stderr_task = tokio::spawn(async move {
-    let mut lines_buf = Vec::new();
+  let mut stderr_task = tokio::spawn(async move {
+    let mut lines_buf: VecDeque<String> = VecDeque::with_capacity(MAX_CAPTURED_STDERR_LINES);
     if let Some(err_stream) = stderr {
       let mut reader = BufReader::new(err_stream).lines();
       while let Ok(Some(line)) = reader.next_line().await {
-        lines_buf.push(line);
+        if lines_buf.len() >= MAX_CAPTURED_STDERR_LINES {
+          lines_buf.pop_front();
+        }
+        lines_buf.push_back(line);
       }
     }
     lines_buf
@@ -323,13 +340,24 @@ async fn spawn_and_run(
   };
 
   let outcome = tokio::time::timeout(timeout_duration, read_future).await;
-  if outcome.is_err() {
+  if outcome.is_err() || matches!(outcome, Ok(Err(_))) {
     let _ = child.kill().await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
   }
 
-  if let Ok(err_lines) = stderr_task.await {
-    for line in err_lines {
-      state.push_stderr(line);
+  // Drop the Job Object guard BEFORE awaiting stderr so any grandchild holding the stderr
+  // pipe handle is terminated immediately and cannot deadlock `worker_lock`.
+  drop(job_guard);
+
+  match tokio::time::timeout(STDERR_DRAIN_TIMEOUT, &mut stderr_task).await {
+    Ok(Ok(err_lines)) => {
+      for line in err_lines {
+        state.push_stderr(line);
+      }
+    }
+    Ok(Err(_)) => {}
+    Err(_) => {
+      stderr_task.abort();
     }
   }
 
@@ -346,7 +374,7 @@ async fn spawn_and_run(
 }
 
 pub async fn run_scan(app: Option<&AppHandle>, state: &AppState) -> Result<Value, WorkerError> {
-  spawn_and_run(app, state, &["scan"], None, Duration::from_secs(120)).await
+  spawn_and_run(app, state, &["scan"], None, Duration::from_secs(120), true).await
 }
 
 pub async fn run_sync(
@@ -359,9 +387,11 @@ pub async fn run_sync(
   } else {
     &["sync"]
   };
-  spawn_and_run(app, state, args, None, Duration::from_secs(300)).await
+  spawn_and_run(app, state, args, None, Duration::from_secs(300), true).await
 }
 
+/// Verifies an API key against remote `/api/usage/settings`. Does not read or write local
+/// SQLite / parse-cache state, so it intentionally runs without acquiring `worker_lock`.
 pub async fn run_verify(
   state: &AppState,
   api_key: &str,
@@ -376,7 +406,15 @@ pub async fn run_verify(
     code: "invalid_input".to_string(),
   })?;
 
-  spawn_and_run(None, state, &["verify"], Some(payload), Duration::from_secs(20)).await
+  spawn_and_run(
+    None,
+    state,
+    &["verify"],
+    Some(payload),
+    Duration::from_secs(20),
+    false,
+  )
+  .await
 }
 
 #[cfg(test)]

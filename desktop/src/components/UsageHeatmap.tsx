@@ -1,5 +1,11 @@
-import { ChevronDown, X } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { AlertCircle, ChevronDown, X } from "lucide-react";
+import {
+  type KeyboardEvent,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   formatCompactTokens,
   formatExactTokens,
@@ -10,6 +16,8 @@ import type { HeatmapDay, HeroMetric, UsageHeatmapResponse } from "../types";
 interface UsageHeatmapProps {
   data: UsageHeatmapResponse | null;
   metric: HeroMetric;
+  error?: string | null;
+  isCustomRange?: boolean;
   onApplyDateRange: (startDate: string, endDate: string) => void;
 }
 
@@ -65,27 +73,42 @@ function buildQuartileThresholds(
 export function UsageHeatmap({
   data,
   metric,
+  error = null,
+  isCustomRange = false,
   onApplyDateRange,
 }: UsageHeatmapProps) {
   const sectionRef = useRef<HTMLElement | null>(null);
+  const cellRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const prevIsCustomRangeRef = useRef(isCustomRange);
+
   const [collapsed, setCollapsed] = useState(false);
   const [hover, setHover] = useState<{
     day: HeatmapDay;
     x: number;
     y: number;
+    sectionWidth: number;
   } | null>(null);
   const [anchorDate, setAnchorDate] = useState<string | null>(null);
   const [selectedRange, setSelectedRange] = useState<{
     start: string;
     end: string;
   } | null>(null);
+  const [focusedDate, setFocusedDate] = useState<string | null>(null);
   const [shiftPressed, setShiftPressed] = useState(false);
 
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
+    if (prevIsCustomRangeRef.current && !isCustomRange) {
+      setSelectedRange(null);
+      setAnchorDate(null);
+    }
+    prevIsCustomRangeRef.current = isCustomRange;
+  }, [isCustomRange]);
+
+  useEffect(() => {
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
       if (e.key === "Shift") setShiftPressed(true);
     };
-    const onKeyUp = (e: KeyboardEvent) => {
+    const onKeyUp = (e: globalThis.KeyboardEvent) => {
       if (e.key === "Shift") setShiftPressed(false);
     };
     const onBlur = () => setShiftPressed(false);
@@ -105,6 +128,8 @@ export function UsageHeatmap({
         weeks: [] as Array<
           Array<{ date: string; day: HeatmapDay | null; future: boolean }>
         >,
+        flatDates: [] as string[],
+        dateIndexMap: new Map<string, number>(),
         monthLabels: [] as Array<string | null>,
         activeDays: 0,
         totalTokens: 0,
@@ -128,6 +153,8 @@ export function UsageHeatmap({
     const weeks: Array<
       Array<{ date: string; day: HeatmapDay | null; future: boolean }>
     > = [];
+    const flatDates: string[] = [];
+    const dateIndexMap = new Map<string, number>();
     const monthLabels: Array<string | null> = [];
     let lastMonth = -1;
 
@@ -151,6 +178,10 @@ export function UsageHeatmap({
           lastMonth = cur.getMonth();
           label = `${cur.getMonth() + 1}月`;
         }
+        if (!future) {
+          dateIndexMap.set(ymd, flatDates.length);
+          flatDates.push(ymd);
+        }
         col.push({
           date: ymd,
           day: future ? null : (byDate.get(ymd) ?? null),
@@ -163,12 +194,24 @@ export function UsageHeatmap({
 
     return {
       weeks,
+      flatDates,
+      dateIndexMap,
       monthLabels,
       activeDays: data.days.length,
       totalTokens,
       totalRequests,
     };
   }, [data]);
+
+  const activeFocusDate = useMemo(() => {
+    if (focusedDate && grid.dateIndexMap.has(focusedDate)) {
+      return focusedDate;
+    }
+    if (selectedRange && grid.dateIndexMap.has(selectedRange.end)) {
+      return selectedRange.end;
+    }
+    return grid.flatDates[grid.flatDates.length - 1] ?? null;
+  }, [focusedDate, selectedRange, grid.dateIndexMap, grid.flatDates]);
 
   const thresholds = useMemo(() => {
     if (!data?.days.length) return [Infinity, Infinity, Infinity] as const;
@@ -188,6 +231,7 @@ export function UsageHeatmap({
   }
 
   function handleDayClick(date: string, shiftKey: boolean) {
+    setFocusedDate(date);
     if (shiftKey && anchorDate) {
       const start = anchorDate <= date ? anchorDate : date;
       const end = anchorDate <= date ? date : anchorDate;
@@ -206,6 +250,42 @@ export function UsageHeatmap({
     }
     setAnchorDate(date);
     setSelectedRange({ start: date, end: date });
+  }
+
+  function handleCellKeyDown(
+    date: string,
+    e: KeyboardEvent<HTMLButtonElement>,
+  ) {
+    const idx = grid.dateIndexMap.get(date);
+    if (idx === undefined) return;
+    let nextIdx: number | null = null;
+    switch (e.key) {
+      case "ArrowLeft":
+        nextIdx = Math.max(0, idx - 7);
+        break;
+      case "ArrowRight":
+        nextIdx = Math.min(grid.flatDates.length - 1, idx + 7);
+        break;
+      case "ArrowUp":
+        nextIdx = Math.max(0, idx - 1);
+        break;
+      case "ArrowDown":
+        nextIdx = Math.min(grid.flatDates.length - 1, idx + 1);
+        break;
+      case "Home":
+        nextIdx = 0;
+        break;
+      case "End":
+        nextIdx = grid.flatDates.length - 1;
+        break;
+      default:
+        return;
+    }
+    e.preventDefault();
+    const targetDate = grid.flatDates[nextIdx];
+    if (!targetDate) return;
+    setFocusedDate(targetDate);
+    cellRefs.current.get(targetDate)?.focus();
   }
 
   const previewRange = useMemo(() => {
@@ -240,6 +320,7 @@ export function UsageHeatmap({
       day,
       x: rect.left + rect.width / 2 - box.left,
       y: rect.top - box.top,
+      sectionWidth: box.width || 800,
     });
   }
 
@@ -251,8 +332,7 @@ export function UsageHeatmap({
     "bg-emerald-600 dark:bg-emerald-400",
   ];
 
-  const sectionWidth = sectionRef.current?.clientWidth ?? 800;
-  const hoverRightEdge = hover ? hover.x > sectionWidth - 160 : false;
+  const hoverRightEdge = hover ? hover.x > hover.sectionWidth - 160 : false;
   const hoverLeftEdge = hover ? hover.x < 140 : false;
 
   return (
@@ -296,6 +376,13 @@ export function UsageHeatmap({
           </div>
         </div>
       </div>
+
+      {error && (
+        <div className="mt-2.5 flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/50 dark:text-rose-300">
+          <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          <span className="select-text">读取热力图失败：{error}</span>
+        </div>
+      )}
 
       {!collapsed && (
         <div className="mt-3 space-y-2.5">
@@ -348,6 +435,7 @@ export function UsageHeatmap({
                             cell.date >= previewRange.start &&
                             cell.date <= previewRange.end,
                         );
+                        const isFocusable = activeFocusDate === cell.date;
                         const resolvedDay: HeatmapDay = cell.day ?? {
                           date: cell.date,
                           tokens: 0,
@@ -362,16 +450,26 @@ export function UsageHeatmap({
                         return (
                           <button
                             key={cell.date}
+                            ref={(el) => {
+                              if (el) {
+                                cellRefs.current.set(cell.date, el);
+                              } else {
+                                cellRefs.current.delete(cell.date);
+                              }
+                            }}
                             type="button"
+                            tabIndex={isFocusable ? 0 : -1}
                             aria-label={`${cell.date}: ${formatExactTokens(resolvedDay.tokens)} tokens`}
                             onMouseEnter={(e) =>
                               showCellTooltip(resolvedDay, e.currentTarget)
                             }
                             onMouseLeave={() => setHover(null)}
-                            onFocus={(e) =>
-                              showCellTooltip(resolvedDay, e.currentTarget)
-                            }
+                            onFocus={(e) => {
+                              setFocusedDate(cell.date);
+                              showCellTooltip(resolvedDay, e.currentTarget);
+                            }}
                             onBlur={() => setHover(null)}
+                            onKeyDown={(e) => handleCellKeyDown(cell.date, e)}
                             onClick={(e) =>
                               handleDayClick(cell.date, e.shiftKey)
                             }

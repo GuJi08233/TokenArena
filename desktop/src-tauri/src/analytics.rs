@@ -180,6 +180,7 @@ pub struct RequestSessionSummary {
   pub median_tps: Option<f64>,
   pub speed_is_estimated: bool,
   pub median_ttft_ms: Option<i64>,
+  pub ttft_is_estimated: bool,
   pub total_duration_ms: i64,
 }
 
@@ -567,8 +568,12 @@ fn non_empty_str(opt: &Option<String>) -> Option<&str> {
     .filter(|s| !s.is_empty())
 }
 
+fn i64_to_u64(v: i64) -> u64 {
+  u64::try_from(v).unwrap_or(0)
+}
+
 fn compute_hit_rate(input: u64, cache_create: u64, cache_read: u64) -> Option<f64> {
-  let denom = input + cache_create + cache_read;
+  let denom = input.saturating_add(cache_create).saturating_add(cache_read);
   if denom == 0 {
     None
   } else {
@@ -577,13 +582,19 @@ fn compute_hit_rate(input: u64, cache_create: u64, cache_read: u64) -> Option<f6
 }
 
 fn local_day_start_ms(date: NaiveDate) -> i64 {
-  let naive_dt = date.and_hms_opt(0, 0, 0).unwrap();
-  Local
-    .from_local_datetime(&naive_dt)
-    .earliest()
-    .or_else(|| Local.from_local_datetime(&naive_dt).latest())
-    .map(|dt| dt.timestamp_millis())
-    .unwrap_or(0)
+  let midnight = date.and_hms_opt(0, 0, 0).expect("valid midnight");
+  if let Some(dt) = Local.from_local_datetime(&midnight).earliest() {
+    return dt.timestamp_millis();
+  }
+  // DST spring-forward gap at 00:00 (LocalResult::None): step forward minute-by-minute
+  // to the first valid local instant on `date` rather than falling back to 1970-01-01.
+  for mins in 1..=(24 * 60) {
+    let candidate = midnight + ChronoDuration::minutes(mins);
+    if let Some(dt) = Local.from_local_datetime(&candidate).earliest() {
+      return dt.timestamp_millis();
+    }
+  }
+  midnight.and_utc().timestamp_millis()
 }
 
 pub fn resolve_time_bounds(
@@ -683,14 +694,27 @@ pub fn read_meta_summary() -> (Option<u64>, Option<String>) {
 }
 
 pub fn read_meta_summary_from(db_path: &Path) -> (Option<u64>, Option<String>) {
+  read_meta_summary_at(db_path, Local::now())
+}
+
+fn read_meta_summary_at(db_path: &Path, now: DateTime<Local>) -> (Option<u64>, Option<String>) {
   let Ok(Some(conn)) = open_readonly_db(db_path) else {
     return (None, None);
   };
   let meta = load_meta_map(&conn);
-  let today = meta
-    .get("today_tokens")
-    .and_then(|v| v.parse::<u64>().ok());
   let generated_at = meta.get("generated_at").cloned();
+  let is_same_local_day = generated_at
+    .as_deref()
+    .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+    .map(|dt| dt.with_timezone(&Local).date_naive() == now.date_naive())
+    .unwrap_or(false);
+  let today = if is_same_local_day {
+    meta
+      .get("today_tokens")
+      .and_then(|v| v.parse::<u64>().ok())
+  } else {
+    None
+  };
   (today, generated_at)
 }
 
@@ -801,7 +825,9 @@ fn build_empty_slots(
   if is_hourly {
     if let (Some(s), Some(e)) = (start_ms, end_ms) {
       let multi_day = filter.preset == "24h";
-      let mut cur = (s / 3_600_000) * 3_600_000;
+      // Iterate from local start `s` in 1-hour steps instead of UTC-truncating `s`,
+      // so half-hour/quarter-hour offsets (e.g. UTC+05:30) never emit a phantom previous-day slot.
+      let mut cur = s;
       let limit = e;
       let mut guard = 0;
       while cur < limit && guard < 48 {
@@ -910,6 +936,7 @@ pub fn query_overview_from(
   let mut cache_creation_tokens = 0u64;
   let mut reasoning_tokens = 0u64;
   let mut request_count = 0u64;
+  let mut request_tokens_total = 0u64;
   let mut active_days_set = HashSet::new();
 
   if session_filtered {
@@ -929,12 +956,12 @@ pub fn query_overview_from(
       .query_map(params_from_iter(params), |row| {
         Ok((
           row.get::<_, i64>(0)?,
-          row.get::<_, i64>(1)? as u64,
-          row.get::<_, i64>(2)? as u64,
-          row.get::<_, i64>(3)? as u64,
-          row.get::<_, i64>(4)? as u64,
-          row.get::<_, i64>(5)? as u64,
-          row.get::<_, i64>(6)? as u64,
+          i64_to_u64(row.get::<_, i64>(1)?),
+          i64_to_u64(row.get::<_, i64>(2)?),
+          i64_to_u64(row.get::<_, i64>(3)?),
+          i64_to_u64(row.get::<_, i64>(4)?),
+          i64_to_u64(row.get::<_, i64>(5)?),
+          i64_to_u64(row.get::<_, i64>(6)?),
           row.get::<_, Option<i64>>(7)?,
           row.get::<_, Option<i64>>(8)?,
           row.get::<_, i64>(9)? != 0,
@@ -945,12 +972,13 @@ pub fn query_overview_from(
     for row in rows.flatten() {
       let (ts, inp, out, cr, cw, reas, tot, dur, ttft, est) = row;
       request_count += 1;
-      input_tokens += inp;
-      output_tokens += out;
-      cached_tokens += cr;
-      cache_creation_tokens += cw;
-      reasoning_tokens += reas;
-      total_tokens += tot;
+      input_tokens = input_tokens.saturating_add(inp);
+      output_tokens = output_tokens.saturating_add(out);
+      cached_tokens = cached_tokens.saturating_add(cr);
+      cache_creation_tokens = cache_creation_tokens.saturating_add(cw);
+      reasoning_tokens = reasoning_tokens.saturating_add(reas);
+      total_tokens = total_tokens.saturating_add(tot);
+      request_tokens_total = request_tokens_total.saturating_add(tot);
       global_speed.observe(out, reas, dur, ttft, est);
       if let Some(dt) = Local.timestamp_millis_opt(ts).single() {
         active_days_set.insert(dt.format("%Y-%m-%d").to_string());
@@ -959,12 +987,12 @@ pub fn query_overview_from(
         let entry = slots
           .entry(key.clone())
           .or_insert_with(|| empty_trend_point(key.clone(), label));
-        entry.input_tokens += inp;
-        entry.output_tokens += out;
-        entry.cached_tokens += cr;
-        entry.cache_creation_tokens += cw;
-        entry.reasoning_tokens += reas;
-        entry.total_tokens += tot;
+        entry.input_tokens = entry.input_tokens.saturating_add(inp);
+        entry.output_tokens = entry.output_tokens.saturating_add(out);
+        entry.cached_tokens = entry.cached_tokens.saturating_add(cr);
+        entry.cache_creation_tokens = entry.cache_creation_tokens.saturating_add(cw);
+        entry.reasoning_tokens = entry.reasoning_tokens.saturating_add(reas);
+        entry.total_tokens = entry.total_tokens.saturating_add(tot);
         entry.requests += 1;
         slot_speeds
           .entry(key)
@@ -985,24 +1013,24 @@ pub fn query_overview_from(
       .query_map(params_from_iter(params), |row| {
         Ok((
           row.get::<_, i64>(0)?,
-          row.get::<_, i64>(1)? as u64,
-          row.get::<_, i64>(2)? as u64,
-          row.get::<_, i64>(3)? as u64,
-          row.get::<_, i64>(4)? as u64,
-          row.get::<_, i64>(5)? as u64,
-          row.get::<_, i64>(6)? as u64,
+          i64_to_u64(row.get::<_, i64>(1)?),
+          i64_to_u64(row.get::<_, i64>(2)?),
+          i64_to_u64(row.get::<_, i64>(3)?),
+          i64_to_u64(row.get::<_, i64>(4)?),
+          i64_to_u64(row.get::<_, i64>(5)?),
+          i64_to_u64(row.get::<_, i64>(6)?),
         ))
       })
       .map_err(|e| format!("Failed querying bucket overview: {e}"))?;
 
     for row in rows.flatten() {
       let (ts, inp, out, cr, cw, reas, tot) = row;
-      input_tokens += inp;
-      output_tokens += out;
-      cached_tokens += cr;
-      cache_creation_tokens += cw;
-      reasoning_tokens += reas;
-      total_tokens += tot;
+      input_tokens = input_tokens.saturating_add(inp);
+      output_tokens = output_tokens.saturating_add(out);
+      cached_tokens = cached_tokens.saturating_add(cr);
+      cache_creation_tokens = cache_creation_tokens.saturating_add(cw);
+      reasoning_tokens = reasoning_tokens.saturating_add(reas);
+      total_tokens = total_tokens.saturating_add(tot);
       if let Some(dt) = Local.timestamp_millis_opt(ts).single() {
         active_days_set.insert(dt.format("%Y-%m-%d").to_string());
       }
@@ -1010,23 +1038,23 @@ pub fn query_overview_from(
         let entry = slots
           .entry(key.clone())
           .or_insert_with(|| empty_trend_point(key, label));
-        entry.input_tokens += inp;
-        entry.output_tokens += out;
-        entry.cached_tokens += cr;
-        entry.cache_creation_tokens += cw;
-        entry.reasoning_tokens += reas;
-        entry.total_tokens += tot;
+        entry.input_tokens = entry.input_tokens.saturating_add(inp);
+        entry.output_tokens = entry.output_tokens.saturating_add(out);
+        entry.cached_tokens = entry.cached_tokens.saturating_add(cr);
+        entry.cache_creation_tokens = entry.cache_creation_tokens.saturating_add(cw);
+        entry.reasoning_tokens = entry.reasoning_tokens.saturating_add(reas);
+        entry.total_tokens = entry.total_tokens.saturating_add(tot);
       }
     }
 
-    // Count exact requests and accumulate speed/TTFT metrics in a single pass.
+    // Count exact requests, sum request-scoped total_tokens, and accumulate speed/TTFT metrics.
     let (req_where, req_params) = build_where("ts_ms", start_ms, end_ms, filter, true, false);
     let timing_cols = if has_v2 {
       "output_tokens, reasoning_tokens, duration_ms, ttft_ms, timing_estimated"
     } else {
       "output_tokens, reasoning_tokens, NULL, NULL, 0"
     };
-    let req_sql = format!("SELECT ts_ms, {timing_cols} FROM requests{req_where}");
+    let req_sql = format!("SELECT ts_ms, total_tokens, {timing_cols} FROM requests{req_where}");
     let mut req_stmt = conn
       .prepare(&req_sql)
       .map_err(|e| format!("Failed preparing request count query: {e}"))?;
@@ -1034,16 +1062,18 @@ pub fn query_overview_from(
       .query_map(params_from_iter(req_params), |row| {
         Ok((
           row.get::<_, i64>(0)?,
-          row.get::<_, i64>(1)? as u64,
-          row.get::<_, i64>(2)? as u64,
-          row.get::<_, Option<i64>>(3)?,
+          i64_to_u64(row.get::<_, i64>(1)?),
+          i64_to_u64(row.get::<_, i64>(2)?),
+          i64_to_u64(row.get::<_, i64>(3)?),
           row.get::<_, Option<i64>>(4)?,
-          row.get::<_, i64>(5)? != 0,
+          row.get::<_, Option<i64>>(5)?,
+          row.get::<_, i64>(6)? != 0,
         ))
       })
       .map_err(|e| format!("Failed querying request counts: {e}"))?;
-    for (ts, out, reas, dur, ttft, est) in req_rows.flatten() {
+    for (ts, req_tot, out, reas, dur, ttft, est) in req_rows.flatten() {
       request_count += 1;
+      request_tokens_total = request_tokens_total.saturating_add(req_tot);
       global_speed.observe(out, reas, dur, ttft, est);
       if let Some((key, label)) = slot_key_and_label(ts, is_hourly, multi_day_hourly) {
         let entry = slots
@@ -1108,9 +1138,11 @@ pub fn query_overview_from(
       format!(" WHERE {}", sess_clauses.join(" AND "))
     };
     let sql = format!("SELECT COUNT(*) FROM sessions{where_sql}");
-    conn
-      .query_row(&sql, params_from_iter(sess_params), |row| row.get::<_, i64>(0))
-      .unwrap_or(0) as u64
+    i64_to_u64(
+      conn
+        .query_row(&sql, params_from_iter(sess_params), |row| row.get::<_, i64>(0))
+        .unwrap_or(0),
+    )
   };
 
   // Filter options within current time bounds (ignoring dimension locks so user can switch).
@@ -1124,7 +1156,7 @@ pub fn query_overview_from(
       return Vec::new();
     };
     let Ok(rows) = stmt.query_map(params_from_iter(opt_params.clone()), |row| {
-      Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
+      Ok((row.get::<_, String>(0)?, i64_to_u64(row.get::<_, i64>(1)?)))
     }) else {
       return Vec::new();
     };
@@ -1144,7 +1176,7 @@ pub fn query_overview_from(
 
   let cache_hit_rate = compute_hit_rate(input_tokens, cache_creation_tokens, cached_tokens);
   let avg_tokens_per_request = if request_count > 0 {
-    Some(total_tokens as f64 / request_count as f64)
+    Some(request_tokens_total as f64 / request_count as f64)
   } else {
     None
   };
@@ -1228,12 +1260,12 @@ pub fn query_heatmap_from(
       .query_map(params_from_iter(params), |row| {
         Ok((
           row.get::<_, i64>(0)?,
-          row.get::<_, i64>(1)? as u64,
-          row.get::<_, i64>(2)? as u64,
-          row.get::<_, i64>(3)? as u64,
-          row.get::<_, i64>(4)? as u64,
-          row.get::<_, i64>(5)? as u64,
-          row.get::<_, i64>(6)? as u64,
+          i64_to_u64(row.get::<_, i64>(1)?),
+          i64_to_u64(row.get::<_, i64>(2)?),
+          i64_to_u64(row.get::<_, i64>(3)?),
+          i64_to_u64(row.get::<_, i64>(4)?),
+          i64_to_u64(row.get::<_, i64>(5)?),
+          i64_to_u64(row.get::<_, i64>(6)?),
         ))
       })
       .map_err(|e| format!("Failed querying heatmap session rows: {e}"))?;
@@ -1252,12 +1284,12 @@ pub fn query_heatmap_from(
           requests: 0,
           hit_rate: None,
         });
-        entry.input_tokens += inp;
-        entry.output_tokens += out;
-        entry.cached_tokens += cr;
-        entry.cache_creation_tokens += cw;
-        entry.reasoning_tokens += reas;
-        entry.tokens += tot;
+        entry.input_tokens = entry.input_tokens.saturating_add(inp);
+        entry.output_tokens = entry.output_tokens.saturating_add(out);
+        entry.cached_tokens = entry.cached_tokens.saturating_add(cr);
+        entry.cache_creation_tokens = entry.cache_creation_tokens.saturating_add(cw);
+        entry.reasoning_tokens = entry.reasoning_tokens.saturating_add(reas);
+        entry.tokens = entry.tokens.saturating_add(tot);
         entry.requests += 1;
       }
     }
@@ -1280,12 +1312,12 @@ pub fn query_heatmap_from(
       .query_map(params_from_iter(params), |row| {
         Ok((
           row.get::<_, i64>(0)?,
-          row.get::<_, i64>(1)? as u64,
-          row.get::<_, i64>(2)? as u64,
-          row.get::<_, i64>(3)? as u64,
-          row.get::<_, i64>(4)? as u64,
-          row.get::<_, i64>(5)? as u64,
-          row.get::<_, i64>(6)? as u64,
+          i64_to_u64(row.get::<_, i64>(1)?),
+          i64_to_u64(row.get::<_, i64>(2)?),
+          i64_to_u64(row.get::<_, i64>(3)?),
+          i64_to_u64(row.get::<_, i64>(4)?),
+          i64_to_u64(row.get::<_, i64>(5)?),
+          i64_to_u64(row.get::<_, i64>(6)?),
         ))
       })
       .map_err(|e| format!("Failed querying heatmap rows: {e}"))?;
@@ -1304,12 +1336,12 @@ pub fn query_heatmap_from(
           requests: 0,
           hit_rate: None,
         });
-        entry.input_tokens += inp;
-        entry.output_tokens += out;
-        entry.cached_tokens += cr;
-        entry.cache_creation_tokens += cw;
-        entry.reasoning_tokens += reas;
-        entry.tokens += tot;
+        entry.input_tokens = entry.input_tokens.saturating_add(inp);
+        entry.output_tokens = entry.output_tokens.saturating_add(out);
+        entry.cached_tokens = entry.cached_tokens.saturating_add(cr);
+        entry.cache_creation_tokens = entry.cache_creation_tokens.saturating_add(cw);
+        entry.reasoning_tokens = entry.reasoning_tokens.saturating_add(reas);
+        entry.tokens = entry.tokens.saturating_add(tot);
       }
     }
 
@@ -1587,12 +1619,12 @@ pub fn query_request_detail_from(
       Ok((
         row.get::<_, i64>(0)?,
         row.get::<_, String>(1)?,
-        row.get::<_, i64>(2)? as u64,
-        row.get::<_, i64>(3)? as u64,
-        row.get::<_, i64>(4)? as u64,
-        row.get::<_, i64>(5)? as u64,
-        row.get::<_, i64>(6)? as u64,
-        row.get::<_, i64>(7)? as u64,
+        i64_to_u64(row.get::<_, i64>(2)?),
+        i64_to_u64(row.get::<_, i64>(3)?),
+        i64_to_u64(row.get::<_, i64>(4)?),
+        i64_to_u64(row.get::<_, i64>(5)?),
+        i64_to_u64(row.get::<_, i64>(6)?),
+        i64_to_u64(row.get::<_, i64>(7)?),
         row.get::<_, Option<i64>>(8)?,
         row.get::<_, Option<i64>>(9)?,
         row.get::<_, i64>(10)? != 0,
@@ -1601,19 +1633,20 @@ pub fn query_request_detail_from(
       for row in iter.flatten() {
         let (ts, model, r_in, r_out, r_cr, r_cw, r_reas, r_tot, dur, ttft, est) = row;
         cnt += 1;
-        inp += r_in;
-        out += r_out;
-        cr += r_cr;
-        cw += r_cw;
-        reas += r_reas;
-        tot += r_tot;
+        inp = inp.saturating_add(r_in);
+        out = out.saturating_add(r_out);
+        cr = cr.saturating_add(r_cr);
+        cw = cw.saturating_add(r_cw);
+        reas = reas.saturating_add(r_reas);
+        tot = tot.saturating_add(r_tot);
         if ts < first_ms {
           first_ms = ts;
         }
         if ts > last_ms {
           last_ms = ts;
         }
-        *models_set.entry(model).or_insert(0) += r_tot;
+        let model_entry = models_set.entry(model).or_insert(0);
+        *model_entry = model_entry.saturating_add(r_tot);
         speed_acc.observe(r_out, r_reas, dur, ttft, est);
       }
     }
@@ -1637,6 +1670,7 @@ pub fn query_request_detail_from(
         median_tps: sp.median_tps,
         speed_is_estimated: sp.speed_is_estimated,
         median_ttft_ms: sp.median_ttft_ms,
+        ttft_is_estimated: sp.ttft_is_estimated,
         total_duration_ms: sp.total_duration_ms,
       })
     } else {
@@ -2221,6 +2255,7 @@ mod tests {
     assert_eq!(sess_summary.request_count, 1);
     assert_eq!(sess_summary.total_duration_ms, 4000);
     assert!((sess_summary.median_tps.unwrap() - 100.0).abs() < 1e-6);
+    assert!(!sess_summary.ttft_is_estimated);
 
     let sessions = query_sessions_from(&db_path, &filter, "lastMessage", "desc", 1, 10, now).unwrap();
     assert_eq!(sessions.total, 1);
