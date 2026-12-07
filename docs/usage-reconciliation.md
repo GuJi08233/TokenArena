@@ -98,9 +98,22 @@ TokenArena 分享卡/部分成就中的缓存占比是缓存读取除以全部 t
   见 [grok-build.ts](../cli/src/parsers/grok-build.ts)。
 - **OpenCode**：原生 input、output、reasoning、cache.read、cache.write 分别计量。
   JSON 与 SQLite 均补齐缓存写入、纯缓存/纯推理记录，以及有用量但模型缺失的
-  `unknown` 回退；只把 assistant 的 usage 计入 token。多根存储副本依据原生
-  session/message ID 去重，缺少身份时保守保留，不按相同 token 数值去重。
-  见 [opencode.ts](../cli/src/parsers/opencode.ts)。
+  `unknown` 回退；只把 assistant 的 usage 计入 token。SQLite 优先读取
+  `session_message` / `session_v2`（OpenCode v2 schema），使用消息 JSON 的
+  `time.created`、`model.id`、`tokens`，并从 session 读取目录和父会话。对齐上游
+  `SessionStats`：fork 会话复制到新 `session_id` 下的父历史行（新消息 ID、原
+  `time_created`）按 `fork_session_id IS NULL OR time_created >= session.time_created`
+  排除，只统计 fork 之后的新行，嵌套 fork 不会倍增历史 token。OpenCode 的
+  v1→v2 迁移是异步的：v2 表先建、legacy 行后台复制、完成后才在 `kv` 的
+  `migration.v1-v2` 键写入 `{"phase":"completed"}`；当 legacy `message` 仍有行且
+  迁移未完成（含未开始、进行中、`kv` 缺失或状态不可读）时整个根按 `incomplete`
+  推迟，不把部分快照当完整缓存。新旧表共存且迁移完成后只读 v2，不合并旧
+  `message` / `session`。仅在 v2 表不存在时使用旧查询；旧库仍保留
+  `message` / `session` 与仅 `message` 的回退。v2 的 `time.streamed`（回退
+  `time.completed`）与 `time.firstToken` 用于本地请求时长与 TTFT 分析。非
+  user/assistant 类型（compaction、system 等）不产生会话事件，也不计入 token。
+  多根存储副本依据原生 session/message ID 去重，缺少身份时保守保留，不按相同
+  token 数值去重。见 [opencode.ts](../cli/src/parsers/opencode.ts)。
 - **Pi**：补齐 `cacheWrite`，除 assistant 外还读取明确携带 usage 的
   toolResult、compaction 和 branch_summary；采用明确报告的 responseModel。
   去重区分事件种类、稳定 ID 与时间；无 ID 旧格式使用语义指纹，避免分叉副本
