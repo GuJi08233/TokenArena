@@ -109,3 +109,33 @@ export const OFFICIAL_PRICING_PROVIDER_IDS: ReadonlySet<string> = new Set(
     ...(rule.fallbackProviderIds ?? []),
   ]),
 );
+
+/**
+ * Synthetic provider keys reserved inside `PricingCatalog` for reference
+ * fallback entries and persistent local/manual price-table entries.
+ */
+export const FALLBACK_CATALOG_PROVIDER_ID = "__fallback__";
+export const LOCAL_PRICE_TABLE_PROVIDER_ID = "__local_table__";
+export const MANUAL_PRICE_TABLE_PROVIDER_ID = "__manual_table__";
+
+export const INTERNAL_CATALOG_PROVIDER_IDS: ReadonlySet<string> = new Set([
+  FALLBACK_CATALOG_PROVIDER_ID,
+  LOCAL_PRICE_TABLE_PROVIDER_ID,
+  MANUAL_PRICE_TABLE_PROVIDER_ID,
+]);
+
+/**
+ * Curated multi-provider reference catalogs scanned only for models that have
+ * no priced entry under their official provider (e.g., retired official models
+ * like `mimo-v2.5-pro`, cross-listed variants like `glm-5.3-prime`, or smaller
+ * providers like `nex-n2.6`). Ordered from most authoritative to fallback.
+ */
+export const FALLBACK_REFERENCE_PROVIDER_IDS = [
+  "openrouter",
+  "opencode-go",
+  "tokenharbor",
+  "siliconflow",
+  "siliconflow-cn",
+  "nano-gpt",
+  "venice",
+] as const;

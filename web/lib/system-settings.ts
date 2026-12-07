@@ -28,6 +28,12 @@ export const SYSTEM_SETTING_KEYS = [
   "moderation.models",
   "moderation.quarantineThreshold",
   "moderation.minVotes",
+  "pricing.ai.enabled",
+  "pricing.ai.apiBaseUrl",
+  "pricing.ai.apiKey",
+  "pricing.ai.models",
+  "pricing.ai.minConfidence",
+  "pricing.ai.minVotes",
 ] as const;
 
 export type SystemSettingKey = (typeof SYSTEM_SETTING_KEYS)[number];
@@ -41,6 +47,7 @@ export const SECRET_SETTING_KEYS = new Set<SystemSettingKey>([
   "oauth.watcha.clientSecret",
   "integrations.wechatOpenAppSecret",
   "moderation.apiKey",
+  "pricing.ai.apiKey",
 ]);
 
 const ENV_FALLBACK_MAP: Partial<Record<SystemSettingKey, string>> = {
@@ -91,6 +98,14 @@ export type RuntimeSettings = {
     quarantineThreshold: number;
     minVotes: number;
   };
+  pricingAi: {
+    enabled: boolean;
+    apiBaseUrl: string;
+    apiKey: string;
+    models: string[];
+    minConfidence: number;
+    minVotes: number;
+  };
 };
 
 export type AdminSettingValueView =
@@ -115,6 +130,12 @@ const DEFAULT_MODERATION_MODELS = [
 ];
 const DEFAULT_MODERATION_THRESHOLD = 0.8;
 const DEFAULT_MODERATION_MIN_VOTES = 2;
+const DEFAULT_PRICING_AI_MODELS = [
+  "drex-max-v1.2",
+  "subq-snap-1.3",
+  "jev-1.14.0",
+];
+const DEFAULT_PRICING_AI_MIN_CONFIDENCE = 0.8;
 
 let cachedDbRows: {
   rows: Map<string, { value: string; isSecret: boolean }>;
@@ -176,12 +197,18 @@ function readResolvedSetting(
   return { value: "", source: "none" };
 }
 
-function parseModerationModels(raw: string): string[] {
+function parseModelList(raw: string, fallback: readonly string[]): string[] {
   const parsed = raw
     .split(",")
     .map((m) => m.trim())
     .filter(Boolean);
-  return parsed.length > 0 ? parsed : [...DEFAULT_MODERATION_MODELS];
+  return parsed.length > 0 ? Array.from(new Set(parsed)) : [...fallback];
+}
+
+function resolveDefaultMinVotes(modelCount: number): number {
+  if (modelCount <= 1) return 1;
+  if (modelCount === 2) return 2;
+  return Math.ceil(modelCount / 2);
 }
 
 function parseClampedFloat(
@@ -190,6 +217,9 @@ function parseClampedFloat(
   min: number,
   max: number,
 ): number {
+  if (!raw.trim()) {
+    return fallback;
+  }
   const n = Number(raw);
   if (!Number.isFinite(n)) {
     return fallback;
@@ -203,6 +233,9 @@ function parseClampedInt(
   min: number,
   max: number,
 ): number {
+  if (!raw.trim()) {
+    return fallback;
+  }
   const n = Math.trunc(Number(raw));
   if (!Number.isFinite(n)) {
     return fallback;
@@ -228,7 +261,14 @@ export async function getRuntimeSettings(
   const moderationMode: ModerationMode =
     rawModerationMode === "enforce" ? "enforce" : "shadow";
 
-  const models = parseModerationModels(get("moderation.models"));
+  const models = parseModelList(
+    get("moderation.models"),
+    DEFAULT_MODERATION_MODELS,
+  );
+  const pricingAiModels = parseModelList(
+    get("pricing.ai.models"),
+    DEFAULT_PRICING_AI_MODELS,
+  );
 
   return {
     authMode,
@@ -284,6 +324,24 @@ export async function getRuntimeSettings(
         Math.max(1, models.length),
       ),
     },
+    pricingAi: {
+      enabled: get("pricing.ai.enabled") === "true",
+      apiBaseUrl: get("pricing.ai.apiBaseUrl") || get("moderation.apiBaseUrl"),
+      apiKey: get("pricing.ai.apiKey") || get("moderation.apiKey"),
+      models: pricingAiModels,
+      minConfidence: parseClampedFloat(
+        get("pricing.ai.minConfidence"),
+        DEFAULT_PRICING_AI_MIN_CONFIDENCE,
+        0.5,
+        0.99,
+      ),
+      minVotes: parseClampedInt(
+        get("pricing.ai.minVotes"),
+        resolveDefaultMinVotes(pricingAiModels.length),
+        1,
+        Math.max(1, pricingAiModels.length),
+      ),
+    },
   };
 }
 
@@ -303,6 +361,10 @@ export async function getAdminSettingsView(
       runtime.moderation.quarantineThreshold,
     ),
     "moderation.minVotes": String(runtime.moderation.minVotes),
+    "pricing.ai.enabled": String(runtime.pricingAi.enabled),
+    "pricing.ai.models": runtime.pricingAi.models.join(","),
+    "pricing.ai.minConfidence": String(runtime.pricingAi.minConfidence),
+    "pricing.ai.minVotes": String(runtime.pricingAi.minVotes),
   };
 
   for (const key of SYSTEM_SETTING_KEYS) {

@@ -17,6 +17,7 @@ const SYSTEM_SETTING_KEY_SET = new Set<string>(SYSTEM_SETTING_KEYS);
 const URL_SETTING_KEYS = new Set<SystemSettingKey>([
   "oauth.gitlab.baseUrl",
   "moderation.apiBaseUrl",
+  "pricing.ai.apiBaseUrl",
 ]);
 
 const patchPayloadSchema = z.record(
@@ -71,6 +72,20 @@ function validateSettingValue(
     const parsed = Number(trimmed);
     if (!Number.isInteger(parsed) || parsed < 1 || parsed > 5) {
       return "moderation.minVotes must be an integer between 1 and 5.";
+    }
+  } else if (key === "pricing.ai.enabled") {
+    if (trimmed !== "true" && trimmed !== "false") {
+      return `Invalid pricing.ai.enabled "${trimmed}". Expected "true" or "false".`;
+    }
+  } else if (key === "pricing.ai.minConfidence") {
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed) || parsed < 0.5 || parsed > 0.99) {
+      return "pricing.ai.minConfidence must be a number between 0.5 and 0.99.";
+    }
+  } else if (key === "pricing.ai.minVotes") {
+    const parsed = Number(trimmed);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 5) {
+      return "pricing.ai.minVotes must be an integer between 1 and 5.";
     }
   } else if (URL_SETTING_KEYS.has(key)) {
     try {

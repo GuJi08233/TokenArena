@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   deleteUsageDeviceSnapshot: vi.fn(),
   synchronizeAchievementsInBackground: vi.fn(),
   evaluateIngestAnomalyInBackground: vi.fn(),
+  resolveIngestModelsInBackground: vi.fn(),
 }));
 
 vi.mock("next/server", async (importOriginal) => ({
@@ -21,6 +22,10 @@ vi.mock("@/lib/achievements/queries", () => ({
 
 vi.mock("@/lib/moderation/anomaly-triage", () => ({
   evaluateIngestAnomalyInBackground: mocks.evaluateIngestAnomalyInBackground,
+}));
+
+vi.mock("@/lib/pricing/jev-resolver", () => ({
+  resolveIngestModelsInBackground: mocks.resolveIngestModelsInBackground,
 }));
 
 vi.mock("@/lib/usage/api-keys", async (importOriginal) => {
@@ -200,6 +205,11 @@ describe("usage ingest route", () => {
     await runScheduledWork();
     expect(mocks.evaluateIngestAnomalyInBackground).toHaveBeenCalledWith(
       "user-1",
+      expect.objectContaining({
+        buckets: [expect.objectContaining({ source: "codex", model: "gpt-5" })],
+      }),
+    );
+    expect(mocks.resolveIngestModelsInBackground).toHaveBeenCalledWith(
       expect.objectContaining({
         buckets: [expect.objectContaining({ source: "codex", model: "gpt-5" })],
       }),

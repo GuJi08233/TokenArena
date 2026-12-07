@@ -1,7 +1,16 @@
 import { unstable_cache } from "next/cache";
 import { cache } from "react";
 
-import { OFFICIAL_PRICING_PROVIDER_IDS } from "./providers";
+import {
+  attachLocalPriceTableToCatalog,
+  loadActiveLocalPriceTableEntries,
+} from "./model-price-table";
+import {
+  FALLBACK_CATALOG_PROVIDER_ID,
+  FALLBACK_REFERENCE_PROVIDER_IDS,
+  OFFICIAL_PRICING_PROVIDER_IDS,
+  OFFICIAL_PRICING_PROVIDER_RULES,
+} from "./providers";
 
 export const PRIMARY_PRICING_CATALOG_URL =
   "https://basellm.github.io/llm-metadata/api/all.json";
@@ -10,7 +19,7 @@ export const PRIMARY_PRICING_MANIFEST_URL =
 export const FALLBACK_PRICING_CATALOG_URL = "https://models.dev/api.json";
 
 export const PRICING_CATALOG_REVALIDATE_SECONDS = 60 * 60;
-const PRICING_CATALOG_CACHE_KEY = "pricing-catalog-v4";
+const PRICING_CATALOG_CACHE_KEY = "pricing-catalog-v5";
 const PRICING_CATALOG_FETCH_TIMEOUT_MS = 15_000;
 const PRICING_MANIFEST_FETCH_TIMEOUT_MS = 5_000;
 
@@ -68,6 +77,8 @@ export type PricingCatalogModel = {
   id: string;
   name: string;
   cost: PricingCost | null;
+  resolvedProviderId?: string;
+  resolvedProviderName?: string;
 };
 
 type PricingCatalogProvider = {
@@ -491,7 +502,160 @@ async function fetchExchangeRates(): Promise<Readonly<Record<string, number>>> {
   return merged;
 }
 
-async function fetchPrimaryCatalogSnapshot(): Promise<SerializedPricingCatalog> {
+function isNonZeroTokenCost(cost: PricingCost | null): cost is PricingCost {
+  if (!cost) {
+    return false;
+  }
+  return (
+    (cost.input ?? 0) > 0 ||
+    (cost.output ?? 0) > 0 ||
+    (cost.reasoning ?? 0) > 0 ||
+    (cost.cache_read ?? 0) > 0 ||
+    (cost.cache_write ?? 0) > 0
+  );
+}
+
+function isPricedUnderOfficialProvider(
+  leafKey: string,
+  pricedByOfficialProvider: ReadonlyMap<string, ReadonlySet<string>>,
+): boolean {
+  const keysToCheck = [leafKey];
+  if (leafKey.startsWith("claude-")) {
+    const dashed = leafKey.replace(/(\d)\.(?=\d)/g, "$1-");
+    if (dashed !== leafKey) {
+      keysToCheck.push(dashed);
+    }
+  } else if (leafKey.startsWith("deepseek-")) {
+    const dotted = leafKey.replace(/^(deepseek-v\d+)-(\d+)(?=-|$)/, "$1.$2");
+    if (dotted !== leafKey) {
+      keysToCheck.push(dotted);
+    }
+  }
+
+  for (const key of keysToCheck) {
+    const rule = OFFICIAL_PRICING_PROVIDER_RULES.find((r) => r.matches(key));
+    if (!rule) {
+      continue;
+    }
+    const providerIds = [rule.providerId, ...(rule.fallbackProviderIds ?? [])];
+    for (const providerId of providerIds) {
+      const pricedKeys = pricedByOfficialProvider.get(providerId);
+      if (pricedKeys && keysToCheck.some((k) => pricedKeys.has(k))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  return false;
+}
+
+/**
+ * Extract a compact fallback provider (`__fallback__`) from curated reference
+ * catalogs for models that are not priced under their own official provider
+ * (e.g., retired official models like `mimo-v2.5-pro`, cross-listed variants
+ * like `glm-5.3-prime`, or smaller labs like `nex-n2.6`).
+ */
+export function extractFallbackPricingProvider(
+  payloads: readonly RawCatalogPayload[],
+  officialSnapshot: SerializedPricingCatalog,
+  exchangeRates: Readonly<
+    Record<string, number>
+  > = DEFAULT_PRICING_EXCHANGE_RATES,
+): SerializedPricingCatalogProvider | null {
+  const pricedByOfficialProvider = new Map<string, Set<string>>();
+  for (const [providerId, , models] of officialSnapshot) {
+    let set = pricedByOfficialProvider.get(providerId);
+    if (!set) {
+      set = new Set<string>();
+      pricedByOfficialProvider.set(providerId, set);
+    }
+    for (const [lookupKey, , , cost] of models) {
+      if (cost !== null) {
+        set.add(lookupKey);
+      }
+    }
+  }
+
+  const serializedModels: SerializedPricingCatalogModel[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const referenceProviderId of FALLBACK_REFERENCE_PROVIDER_IDS) {
+    for (const payload of payloads) {
+      const providerValue = payload[referenceProviderId];
+      if (
+        !providerValue ||
+        typeof providerValue !== "object" ||
+        providerValue.subscription === true
+      ) {
+        continue;
+      }
+
+      const rawModels = providerValue.models;
+      if (!rawModels || typeof rawModels !== "object") {
+        continue;
+      }
+
+      for (const [modelKey, modelValue] of Object.entries(rawModels)) {
+        if (!modelValue || typeof modelValue !== "object") {
+          continue;
+        }
+
+        const cost = normalizePricingCost(modelValue.cost, exchangeRates);
+        if (!isNonZeroTokenCost(cost)) {
+          continue;
+        }
+
+        const modelId = modelValue.id ?? modelKey;
+        const normalizedId = normalizeModelLookupKey(modelId);
+        const leafKey = normalizedId.includes("/")
+          ? (normalizedId.split("/").at(-1) ?? "")
+          : normalizedId;
+
+        if (
+          !leafKey ||
+          seenKeys.has(leafKey) ||
+          isPricedUnderOfficialProvider(leafKey, pricedByOfficialProvider)
+        ) {
+          continue;
+        }
+
+        const modelName = modelValue.name ?? modelId;
+        const modelNameOverride = modelName === modelId ? null : modelName;
+
+        seenKeys.add(leafKey);
+        serializedModels.push([leafKey, modelId, modelNameOverride, cost]);
+
+        const dateStripped = stripDateSnapshotSuffix(leafKey);
+        if (
+          dateStripped &&
+          !seenKeys.has(dateStripped) &&
+          !isPricedUnderOfficialProvider(dateStripped, pricedByOfficialProvider)
+        ) {
+          seenKeys.add(dateStripped);
+          serializedModels.push([
+            dateStripped,
+            modelId,
+            modelNameOverride,
+            cost,
+          ]);
+        }
+      }
+    }
+  }
+
+  if (serializedModels.length === 0) {
+    return null;
+  }
+
+  return [FALLBACK_CATALOG_PROVIDER_ID, "Reference Catalog", serializedModels];
+}
+
+async function fetchPrimaryCatalogData(): Promise<{
+  payload: RawCatalogPayload;
+  exchangeRates: Readonly<Record<string, number>>;
+  snapshot: SerializedPricingCatalog;
+}> {
   const response = await fetch(PRIMARY_PRICING_CATALOG_URL, {
     cache: "no-store",
     signal: AbortSignal.timeout(PRICING_CATALOG_FETCH_TIMEOUT_MS),
@@ -521,10 +685,13 @@ async function fetchPrimaryCatalogSnapshot(): Promise<SerializedPricingCatalog> 
     throw new Error("Primary pricing catalog has none of the priced providers");
   }
 
-  return snapshot;
+  return { payload, exchangeRates, snapshot };
 }
 
-async function fetchFallbackCatalogSnapshot(): Promise<SerializedPricingCatalog> {
+async function fetchFallbackCatalogData(): Promise<{
+  payload: RawCatalogPayload;
+  snapshot: SerializedPricingCatalog;
+}> {
   const response = await fetch(FALLBACK_PRICING_CATALOG_URL, {
     cache: "no-store",
     signal: AbortSignal.timeout(PRICING_CATALOG_FETCH_TIMEOUT_MS),
@@ -548,7 +715,7 @@ async function fetchFallbackCatalogSnapshot(): Promise<SerializedPricingCatalog>
     );
   }
 
-  return snapshot;
+  return { payload, snapshot };
 }
 
 function getErrorMessage(error: unknown): string {
@@ -641,31 +808,49 @@ export function mergePricingCatalogSnapshots(
  */
 export async function fetchPricingCatalogSnapshot(): Promise<SerializedPricingCatalog> {
   const [primaryResult, fallbackResult] = await Promise.allSettled([
-    fetchPrimaryCatalogSnapshot(),
-    fetchFallbackCatalogSnapshot(),
+    fetchPrimaryCatalogData(),
+    fetchFallbackCatalogData(),
   ]);
+
+  let officialSnapshot: SerializedPricingCatalog | null = null;
+  const payloads: RawCatalogPayload[] = [];
+  let exchangeRates: Readonly<Record<string, number>> =
+    DEFAULT_PRICING_EXCHANGE_RATES;
 
   if (
     primaryResult.status === "fulfilled" &&
     fallbackResult.status === "fulfilled"
   ) {
-    return mergePricingCatalogSnapshots(
-      primaryResult.value,
-      fallbackResult.value,
+    officialSnapshot = mergePricingCatalogSnapshots(
+      primaryResult.value.snapshot,
+      fallbackResult.value.snapshot,
+    );
+    payloads.push(primaryResult.value.payload, fallbackResult.value.payload);
+    exchangeRates = primaryResult.value.exchangeRates;
+  } else if (primaryResult.status === "fulfilled") {
+    officialSnapshot = primaryResult.value.snapshot;
+    payloads.push(primaryResult.value.payload);
+    exchangeRates = primaryResult.value.exchangeRates;
+  } else if (fallbackResult.status === "fulfilled") {
+    officialSnapshot = fallbackResult.value.snapshot;
+    payloads.push(fallbackResult.value.payload);
+  }
+
+  if (!officialSnapshot) {
+    throw new Error(
+      `Failed to load pricing catalog (${getErrorMessage(primaryResult.status === "rejected" ? primaryResult.reason : "")}; ${getErrorMessage(fallbackResult.status === "rejected" ? fallbackResult.reason : "")})`,
     );
   }
 
-  if (primaryResult.status === "fulfilled") {
-    return primaryResult.value;
-  }
-
-  if (fallbackResult.status === "fulfilled") {
-    return fallbackResult.value;
-  }
-
-  throw new Error(
-    `Failed to load pricing catalog (${getErrorMessage(primaryResult.reason)}; ${getErrorMessage(fallbackResult.reason)})`,
+  const fallbackProvider = extractFallbackPricingProvider(
+    payloads,
+    officialSnapshot,
+    exchangeRates,
   );
+
+  return fallbackProvider
+    ? [...officialSnapshot, fallbackProvider]
+    : officialSnapshot;
 }
 
 export const PRICING_CATALOG_FAILURE_COOLDOWN_MS = 60_000;
@@ -717,8 +902,18 @@ async function loadPricingCatalogWithCircuitBreaker(): Promise<PricingCatalog | 
   });
 }
 
-export const getPricingCatalog = cache(
+export const getBasePricingCatalog = cache(
   async (): Promise<PricingCatalog | null> => {
     return loadPricingCatalogWithCircuitBreaker();
+  },
+);
+
+export const getPricingCatalog = cache(
+  async (): Promise<PricingCatalog | null> => {
+    const [baseCatalog, localEntries] = await Promise.all([
+      loadPricingCatalogWithCircuitBreaker(),
+      loadActiveLocalPriceTableEntries(),
+    ]);
+    return attachLocalPriceTableToCatalog(baseCatalog, localEntries);
   },
 );

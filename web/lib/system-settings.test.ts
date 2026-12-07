@@ -104,4 +104,31 @@ describe("system-settings", () => {
     });
     process.env.BETTER_AUTH_SECRET = originalSecret;
   });
+
+  it("falls back pricingAi apiBaseUrl and apiKey to moderation settings when unset", async () => {
+    const encryptedModerationKey = encryptSecretValue("sk-mod-shared");
+    mocks.prisma.systemSetting.findMany.mockResolvedValue([
+      { key: "pricing.ai.enabled", value: "true", isSecret: false },
+      {
+        key: "moderation.apiBaseUrl",
+        value: "https://api.example.com",
+        isSecret: false,
+      },
+      {
+        key: "moderation.apiKey",
+        value: encryptedModerationKey,
+        isSecret: true,
+      },
+    ]);
+
+    const runtime = await getRuntimeSettings({});
+    expect(runtime.pricingAi).toEqual({
+      enabled: true,
+      apiBaseUrl: "https://api.example.com",
+      apiKey: "sk-mod-shared",
+      models: ["drex-max-v1.2", "subq-snap-1.3", "jev-1.14.0"],
+      minConfidence: 0.8,
+      minVotes: 2,
+    });
+  });
 });

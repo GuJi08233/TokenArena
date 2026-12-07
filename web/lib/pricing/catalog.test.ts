@@ -6,6 +6,7 @@ vi.mock("next/cache", () => ({
 
 import {
   createPricingCatalogSnapshot,
+  extractFallbackPricingProvider,
   FALLBACK_PRICING_CATALOG_URL,
   fetchPricingCatalogSnapshot,
   getPricingCatalog,
@@ -924,5 +925,71 @@ describe("fetchPricingCatalogSnapshot", () => {
     expect(
       recovered?.get("openai")?.modelsByLower.get("gpt-5.4")?.cost,
     ).toEqual({ input: 2.5, output: 15 });
+  });
+
+  it("extracts curated fallback models absent from their official provider while skipping official and $0 entries", () => {
+    const officialSnapshot = createPricingCatalogSnapshot(
+      {
+        anthropic: {
+          id: "anthropic",
+          models: {
+            "claude-opus-4-6": { cost: { input: 5, output: 25 } },
+          },
+        },
+        xiaomi: {
+          id: "xiaomi",
+          models: {
+            "mimo-v2.6-pro": { cost: { input: 0.435, output: 0.87 } },
+          },
+        },
+        zai: {
+          id: "zai",
+          models: {
+            "glm-5.3": { cost: { input: 1.4, output: 4.4 } },
+          },
+        },
+      },
+      new Set(["anthropic", "xiaomi", "zai"]),
+    );
+
+    const fallbackProvider = extractFallbackPricingProvider(
+      [
+        {
+          openrouter: {
+            id: "openrouter",
+            models: {
+              "anthropic/claude-opus-4.6": { cost: { input: 9, output: 45 } },
+              "z-ai/glm-5.3-prime": { cost: { input: 1.68, output: 5.28 } },
+              "free/zero-model": { cost: { input: 0, output: 0 } },
+            },
+          },
+          "opencode-go": {
+            id: "opencode-go",
+            models: {
+              "mimo-v2.5-pro": {
+                id: "mimo-v2.5-pro",
+                name: "MiMo V2.5 Pro",
+                cost: { input: 0.435, output: 0.87 },
+              },
+            },
+          },
+          "nano-gpt": {
+            id: "nano-gpt",
+            models: {
+              "nex-agi/nex-n2.6": {
+                id: "nex-agi/nex-n2.6",
+                name: "Nex N2.6",
+                cost: { input: 0.15, output: 0.5 },
+              },
+            },
+          },
+        },
+      ],
+      officialSnapshot,
+    );
+
+    expect(fallbackProvider?.[0]).toBe("__fallback__");
+    const keys = (fallbackProvider?.[2] ?? []).map(([k]) => k);
+    expect(keys).toEqual(["glm-5.3-prime", "mimo-v2.5-pro", "nex-n2.6"]);
   });
 });

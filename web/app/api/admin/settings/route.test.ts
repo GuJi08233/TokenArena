@@ -108,6 +108,10 @@ describe("admin settings route", () => {
       { "moderation.quarantineThreshold": "1.2" },
       { "moderation.minVotes": "0" },
       { "moderation.minVotes": "6" },
+      { "pricing.ai.enabled": "yes" },
+      { "pricing.ai.minConfidence": "0.3" },
+      { "pricing.ai.minVotes": "0" },
+      { "pricing.ai.apiBaseUrl": "ftp://invalid.example" },
     ];
 
     for (const payload of invalidCases) {

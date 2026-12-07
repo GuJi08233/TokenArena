@@ -2,6 +2,11 @@ import { describe, expect, it } from "vitest";
 
 import type { PricingCatalog } from "./catalog";
 import {
+  FALLBACK_CATALOG_PROVIDER_ID,
+  LOCAL_PRICE_TABLE_PROVIDER_ID,
+  MANUAL_PRICE_TABLE_PROVIDER_ID,
+} from "./providers";
+import {
   buildModelLookupCandidates,
   estimateCostUsd,
   resolveOfficialPricingMatch,
@@ -829,5 +834,129 @@ describe("Date snapshot and DeepSeek aliases", () => {
     expect(resolveOfficialPricingProviderId("o100")).toBeNull();
     expect(resolveOfficialPricingProviderId("o365")).toBeNull();
     expect(resolveOfficialPricingProviderId("o4k")).toBeNull();
+  });
+
+  it("resolves Gemini tiered/effort chains, bracket tags, and relay channel suffixes", () => {
+    expect(
+      resolveOfficialPricingMatch(catalog, "gemini-4-hydrogen-tiered-high"),
+    ).toEqual(
+      expect.objectContaining({
+        providerId: "google",
+        modelId: "gemini-4-hydrogen",
+        cost: { input: 1.5, output: 7.5, cache_read: 0.075 },
+      }),
+    );
+    expect(
+      resolveOfficialPricingMatch(catalog, "gemini-4-hydrogen-tiered")?.modelId,
+    ).toBe("gemini-4-hydrogen");
+    expect(
+      resolveOfficialPricingMatch(catalog, "deepseek-v4-pro[1m]")?.modelId,
+    ).toBe("deepseek-v4-pro");
+    expect(
+      resolveOfficialPricingMatch(catalog, "deepseek-v4.1-flash-free")?.modelId,
+    ).toBe("deepseek-flash");
+    expect(
+      resolveOfficialPricingMatch(
+        catalog,
+        "deepseek-v4-1-flash-1017-uncensored",
+      )?.modelId,
+    ).toBe("deepseek-flash");
+  });
+
+  it("applies strict precedence: manual > official > fallback > local price table", () => {
+    const layeredCatalog: PricingCatalog = new Map([
+      ...catalog.entries(),
+      [
+        FALLBACK_CATALOG_PROVIDER_ID,
+        {
+          id: FALLBACK_CATALOG_PROVIDER_ID,
+          name: "Reference Catalog",
+          modelsByLower: new Map([
+            [
+              "mimo-v2.5-pro",
+              {
+                id: "mimo-v2.5-pro",
+                name: "MiMo V2.5 Pro",
+                cost: { input: 0.435, output: 0.87 },
+              },
+            ],
+            [
+              "nex-n2.6",
+              {
+                id: "nex-agi/nex-n2.6",
+                name: "Nex N2.6",
+                cost: { input: 0.15, output: 0.5 },
+              },
+            ],
+          ]),
+        },
+      ],
+      [
+        LOCAL_PRICE_TABLE_PROVIDER_ID,
+        {
+          id: LOCAL_PRICE_TABLE_PROVIDER_ID,
+          name: "Cached Price Table",
+          modelsByLower: new Map([
+            [
+              "xopglm52",
+              {
+                id: "glm-5.2",
+                name: "GLM-5.2",
+                cost: { input: 1.4, output: 4.4 },
+                resolvedProviderId: "zai",
+                resolvedProviderName: "Z.AI",
+              },
+            ],
+          ]),
+        },
+      ],
+      [
+        MANUAL_PRICE_TABLE_PROVIDER_ID,
+        {
+          id: MANUAL_PRICE_TABLE_PROVIDER_ID,
+          name: "Manual Override",
+          modelsByLower: new Map([
+            [
+              "gemini-4-hydrogen",
+              {
+                id: "gemini-4-hydrogen",
+                name: "Gemini 4 Hydrogen (Custom)",
+                cost: { input: 2.0, output: 10.0 },
+                resolvedProviderId: "google",
+                resolvedProviderName: "Google",
+              },
+            ],
+          ]),
+        },
+      ],
+    ]);
+
+    expect(
+      resolveOfficialPricingMatch(layeredCatalog, "gemini-4-hydrogen")?.cost,
+    ).toEqual({ input: 2.0, output: 10.0 });
+    expect(
+      resolveOfficialPricingMatch(layeredCatalog, "mimo-v2.5-pro"),
+    ).toEqual(
+      expect.objectContaining({
+        providerId: FALLBACK_CATALOG_PROVIDER_ID,
+        modelId: "mimo-v2.5-pro",
+        cost: { input: 0.435, output: 0.87 },
+      }),
+    );
+    expect(
+      resolveOfficialPricingMatch(layeredCatalog, "moss/nex-n2.6")?.cost,
+    ).toEqual({ input: 0.15, output: 0.5 });
+    expect(resolveOfficialPricingMatch(layeredCatalog, "xopglm52")).toEqual(
+      expect.objectContaining({
+        providerId: "zai",
+        providerName: "Z.AI",
+        modelId: "glm-5.2",
+        cost: { input: 1.4, output: 4.4 },
+      }),
+    );
+    expect(resolveOfficialPricingProvider(layeredCatalog, "xopglm52")).toEqual({
+      providerId: "zai",
+      providerName: "Z.AI",
+    });
   });
 });

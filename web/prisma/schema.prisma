@@ -73,6 +73,17 @@ enum UsageAnomalyReviewStatus {
   approved
 }
 
+enum ModelPricingResolutionStatus {
+  matched
+  unmatched
+}
+
+enum ModelPricingResolutionSource {
+  catalog
+  jev
+  manual
+}
+
 model User {
   id                         String                     @id
   name                       String
@@ -131,6 +142,29 @@ model SystemSetting {
   updatedAt   DateTime @updatedAt
 
   @@map("system_setting")
+}
+
+model ModelPricingCache {
+  rawModel         String                       @id
+  status           ModelPricingResolutionStatus
+  source           ModelPricingResolutionSource
+  providerId       String?
+  providerName     String?
+  matchedModelId   String?
+  matchedModelName String?
+  inputCost        Float?
+  outputCost       Float?
+  reasoningCost    Float?
+  cacheReadCost    Float?
+  cacheWriteCost   Float?
+  confidence       Float?
+  resolvedAt       DateTime                     @default(now())
+  expiresAt        DateTime?
+  createdAt        DateTime                     @default(now())
+  updatedAt        DateTime                     @updatedAt
+
+  @@index([status, expiresAt])
+  @@map("model_pricing_cache")
 }
 
 model UsageAnomalyReview {

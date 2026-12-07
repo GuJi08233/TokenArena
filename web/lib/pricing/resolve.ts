@@ -5,13 +5,22 @@ import {
   type PricingCost,
   stripDateSnapshotSuffix,
 } from "./catalog";
-import { OFFICIAL_PRICING_PROVIDER_RULES } from "./providers";
+import {
+  FALLBACK_CATALOG_PROVIDER_ID,
+  LOCAL_PRICE_TABLE_PROVIDER_ID,
+  MANUAL_PRICE_TABLE_PROVIDER_ID,
+  OFFICIAL_PRICING_PROVIDER_RULES,
+} from "./providers";
 
 const MODEL_PATH_SEPARATOR = "/";
 const MODEL_VARIANT_SEPARATOR = ":";
+const BRACKET_TAG_PATTERN = /\[[^\]]+\]/g;
 const CLAUDE_MODEL_PREFIX = "claude-";
 const CLAUDE_THINKING_SUFFIX = "-thinking";
 const CLAUDE_EFFORT_SUFFIX_PATTERN = /-(?:minimal|low|medium|high|xhigh|max)$/;
+const GEMINI_MODEL_PREFIX = "gemini-";
+const GEMINI_MODIFIER_SUFFIX_PATTERN =
+  /-(?:tiered|minimal|low|medium|high|xhigh)$/;
 const EFFORT_SUFFIX_PATTERN = /-(?:minimal|low|medium|high|xhigh)$/;
 const EFFORT_SUFFIX_MODEL_PREFIXES = [
   "gemini-",
@@ -21,6 +30,19 @@ const EFFORT_SUFFIX_MODEL_PREFIXES = [
   "o4-",
   "grok-",
   "deepseek-",
+];
+const RELAY_CHANNEL_SUFFIX_PATTERN = /-(?:free|uncensored)$/;
+const RELAY_CHANNEL_SUFFIX_MODEL_PREFIXES = [
+  ...EFFORT_SUFFIX_MODEL_PREFIXES,
+  "claude-",
+  "glm-",
+  "kimi-",
+  "qwen",
+  "minimax-",
+  "step-",
+  "mimo-",
+  "doubao-",
+  "mistral-",
 ];
 const DEEPSEEK_MODEL_PREFIX = "deepseek-";
 const DEEPSEEK_DASHED_VERSION_PATTERN = /^(deepseek-v\d+)-(\d+)(?=-|$)/;
@@ -108,7 +130,18 @@ export function buildModelLookupCandidates(rawModel: string) {
     }
   }
 
+  // Strip inline/trailing bracketed metadata tags (e.g. `deepseek-v4-pro[1m]`)
+  // after exact candidates so a literal catalog id still wins first.
   for (const candidate of Array.from(seen)) {
+    if (candidate.includes("[") && candidate.includes("]")) {
+      const withoutBrackets = candidate.replace(BRACKET_TAG_PATTERN, "").trim();
+      if (withoutBrackets) {
+        seen.add(withoutBrackets);
+      }
+    }
+  }
+
+  const addFamilyAliases = (candidate: string) => {
     for (const alias of buildClaudeAliases(candidate)) {
       seen.add(alias);
     }
@@ -118,6 +151,19 @@ export function buildModelLookupCandidates(rawModel: string) {
     for (const alias of buildEffortAliases(candidate)) {
       seen.add(alias);
     }
+    for (const alias of buildRelayChannelAliases(candidate)) {
+      seen.add(alias);
+    }
+  };
+
+  for (const candidate of Array.from(seen)) {
+    addFamilyAliases(candidate);
+  }
+
+  // Run one more pass over newly generated aliases (e.g. DeepSeek dashed
+  // version + `-uncensored` -> dotted version -> stripped `-uncensored`).
+  for (const candidate of Array.from(seen)) {
+    addFamilyAliases(candidate);
   }
 
   // Strip trailing date-snapshot suffixes (e.g. `-1017`, `-20250514`,
@@ -127,15 +173,7 @@ export function buildModelLookupCandidates(rawModel: string) {
     const stripped = stripDateSnapshotSuffix(candidate);
     if (stripped) {
       seen.add(stripped);
-      for (const alias of buildClaudeAliases(stripped)) {
-        seen.add(alias);
-      }
-      for (const alias of buildDeepSeekAliases(stripped)) {
-        seen.add(alias);
-      }
-      for (const alias of buildEffortAliases(stripped)) {
-        seen.add(alias);
-      }
+      addFamilyAliases(stripped);
     }
   }
 
@@ -181,12 +219,27 @@ function buildClaudeAliases(candidate: string) {
 }
 
 /**
- * Strip a single trailing reasoning/thinking effort suffix for model families
- * whose official catalog ids do not encode effort tiers. Exact catalog ids are
+ * Strip trailing reasoning/thinking effort suffixes (and `-tiered` on Gemini
+ * models such as `gemini-4-hydrogen-tiered-high`) for model families whose
+ * official catalog ids do not encode those modifiers. Exact catalog ids are
  * tried first, and stripping down to a bare family prefix is rejected unless
  * the family id itself is the prefix stem (e.g. `o3-high` -> `o3`).
  */
 function buildEffortAliases(candidate: string) {
+  if (candidate.startsWith(GEMINI_MODEL_PREFIX)) {
+    const aliases: string[] = [];
+    let current = candidate;
+    for (let pass = 0; pass < 3; pass += 1) {
+      const next = current.replace(GEMINI_MODIFIER_SUFFIX_PATTERN, "");
+      if (next === current || next.length <= GEMINI_MODEL_PREFIX.length) {
+        break;
+      }
+      aliases.push(next);
+      current = next;
+    }
+    return aliases;
+  }
+
   const prefix = EFFORT_SUFFIX_MODEL_PREFIXES.find((item) =>
     candidate.startsWith(item),
   );
@@ -206,6 +259,33 @@ function buildEffortAliases(candidate: string) {
   }
 
   return [base];
+}
+
+/**
+ * Strip non-pricing relay/channel suffixes (`-free`, `-uncensored`) appended
+ * by third-party proxies while preserving bare family prefixes and never
+ * touching model-tier words (`-pro`, `-flash`, `-thinking`, `-medium`, `-max`).
+ */
+function buildRelayChannelAliases(candidate: string) {
+  const prefix = RELAY_CHANNEL_SUFFIX_MODEL_PREFIXES.find((item) =>
+    candidate.startsWith(item),
+  );
+  if (!prefix) {
+    return [];
+  }
+
+  const aliases: string[] = [];
+  let current = candidate;
+  for (let pass = 0; pass < 2; pass += 1) {
+    const next = current.replace(RELAY_CHANNEL_SUFFIX_PATTERN, "");
+    if (next === current || next.length <= prefix.length) {
+      break;
+    }
+    aliases.push(next);
+    current = next;
+  }
+
+  return aliases;
 }
 
 export function resolveOfficialPricingProviderIds(rawModel: string): string[] {
@@ -241,6 +321,25 @@ export function resolveOfficialPricingProvider(
         providerId,
         providerName: provider.name,
       };
+    }
+  }
+
+  const normalized = normalizeModelLookupKey(rawModel);
+  if (normalized) {
+    for (const bucketId of [
+      MANUAL_PRICE_TABLE_PROVIDER_ID,
+      LOCAL_PRICE_TABLE_PROVIDER_ID,
+    ]) {
+      const entry = catalog.get(bucketId)?.modelsByLower.get(normalized);
+      if (entry?.resolvedProviderId) {
+        return {
+          providerId: entry.resolvedProviderId,
+          providerName:
+            entry.resolvedProviderName ??
+            catalog.get(entry.resolvedProviderId)?.name ??
+            entry.resolvedProviderId,
+        };
+      }
     }
   }
 
@@ -286,6 +385,20 @@ function findCatalogModel(
   return unpricedFallback;
 }
 
+function toResolvedPricingMatch(
+  providerId: string,
+  providerName: string,
+  model: PricingCatalogModel,
+): PricingModelMatch {
+  return {
+    providerId: model.resolvedProviderId ?? providerId,
+    providerName: model.resolvedProviderName ?? providerName,
+    modelId: model.id,
+    modelName: model.name,
+    cost: model.cost,
+  };
+}
+
 export function resolveOfficialPricingMatch(
   catalog: PricingCatalog | null,
   rawModel: string,
@@ -294,27 +407,38 @@ export function resolveOfficialPricingMatch(
     return null;
   }
 
-  const providerIds = resolveOfficialPricingProviderIds(rawModel);
-  if (providerIds.length === 0) {
+  const normalized = normalizeModelLookupKey(rawModel);
+  if (!normalized) {
     return null;
   }
 
+  // 1. Admin manual overrides always take highest precedence.
+  const manualProvider = catalog.get(MANUAL_PRICE_TABLE_PROVIDER_ID);
+  const manualEntry = manualProvider?.modelsByLower.get(normalized);
+  if (manualEntry?.cost != null) {
+    return toResolvedPricingMatch(
+      MANUAL_PRICE_TABLE_PROVIDER_ID,
+      manualProvider?.name ?? "Manual Override",
+      manualEntry,
+    );
+  }
+
   const candidates = buildModelLookupCandidates(rawModel);
+  const providerIds = resolveOfficialPricingProviderIds(rawModel);
   let unpricedFallback: PricingModelMatch | null = null;
 
+  // 2. Official provider pricing (with deterministic alias expansion).
   for (const providerId of providerIds) {
     const match = findCatalogModel(catalog, providerId, candidates);
     if (!match) {
       continue;
     }
 
-    const resolved: PricingModelMatch = {
+    const resolved = toResolvedPricingMatch(
       providerId,
-      providerName: match.providerName,
-      modelId: match.model.id,
-      modelName: match.model.name,
-      cost: match.model.cost,
-    };
+      match.providerName,
+      match.model,
+    );
 
     if (match.model.cost != null) {
       return resolved;
@@ -323,6 +447,33 @@ export function resolveOfficialPricingMatch(
     if (!unpricedFallback) {
       unpricedFallback = resolved;
     }
+  }
+
+  // 3. Curated reference fallback catalog (`__fallback__`) for retired or
+  // cross-listed models absent from their official provider.
+  const fallbackMatch = findCatalogModel(
+    catalog,
+    FALLBACK_CATALOG_PROVIDER_ID,
+    candidates,
+  );
+  if (fallbackMatch?.model.cost != null) {
+    return toResolvedPricingMatch(
+      FALLBACK_CATALOG_PROVIDER_ID,
+      fallbackMatch.providerName,
+      fallbackMatch.model,
+    );
+  }
+
+  // 4. Persistent local price table (`__local_table__`: jev-resolved & cached
+  // snapshots).
+  const localProvider = catalog.get(LOCAL_PRICE_TABLE_PROVIDER_ID);
+  const localEntry = localProvider?.modelsByLower.get(normalized);
+  if (localEntry?.cost != null) {
+    return toResolvedPricingMatch(
+      LOCAL_PRICE_TABLE_PROVIDER_ID,
+      localProvider?.name ?? "Cached Price Table",
+      localEntry,
+    );
   }
 
   return unpricedFallback;

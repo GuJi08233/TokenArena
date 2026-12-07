@@ -1,6 +1,12 @@
 "use client";
 
-import { KeyRound, ShieldAlert, ShieldCheck, Users } from "lucide-react";
+import {
+  DollarSign,
+  KeyRound,
+  ShieldAlert,
+  ShieldCheck,
+  Users,
+} from "lucide-react";
 import { useTranslations } from "next-intl";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
@@ -10,10 +16,16 @@ import type {
 } from "@/lib/system-settings";
 import { AdminModerationQueue } from "./admin-moderation-queue";
 import { AdminModerationSettingsPanel } from "./admin-moderation-settings-panel";
+import { AdminPricingPanel } from "./admin-pricing-panel";
 import { AdminSettingsPanel } from "./admin-settings-panel";
 import { AdminUsersPanel } from "./admin-users-panel";
 
-type AdminTab = "auth" | "moderationSettings" | "moderationQueue" | "users";
+type AdminTab =
+  | "auth"
+  | "pricing"
+  | "moderationSettings"
+  | "moderationQueue"
+  | "users";
 
 export type AdminSettingsMap = Record<SystemSettingKey, AdminSettingValueView>;
 
@@ -40,6 +52,7 @@ export function AdminDashboard({
     icon: typeof KeyRound;
   }> = [
     { id: "auth", label: t("tabs.auth"), icon: KeyRound },
+    { id: "pricing", label: t("tabs.pricing"), icon: DollarSign },
     {
       id: "moderationSettings",
       label: t("tabs.moderationSettings"),
@@ -103,6 +116,13 @@ export function AdminDashboard({
           <AdminSettingsPanel
             settings={settings}
             callbackBaseUrl={resolvedCallbackBase}
+            onSaved={handleSettingsUpdated}
+          />
+        ) : null}
+
+        {activeTab === "pricing" ? (
+          <AdminPricingPanel
+            settings={settings}
             onSaved={handleSettingsUpdated}
           />
         ) : null}
