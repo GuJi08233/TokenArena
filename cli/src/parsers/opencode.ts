@@ -8,7 +8,7 @@ import type {
   SessionEvent,
   TokenUsageEntry,
 } from "../domain/types";
-import { readSqliteRowsReadonly } from "../infrastructure/sqlite";
+import { withSqliteReadonlySession } from "../infrastructure/sqlite";
 import { registerParser } from "./registry";
 import { normalizeTiming } from "./shared/antigravity-meta";
 import type { IParser, ParseCacheInputs, ToolDefinition } from "./types";
@@ -41,27 +41,36 @@ interface OpenCodeMessage {
   };
   time?: {
     created?: string | number;
+    streamed?: string | number;
     completed?: string | number;
+    firstToken?: string | number;
   };
 }
 
-interface SqliteRow {
+// Gating queries (table inspection, migration state) and message rows share
+// one loosely-typed row shape; message fields are validated where they are read.
+type SqliteQueryRow = {
   messageId?: string | null;
-  sessionID: string;
+  sessionID?: string;
   parentSessionID?: string | null;
+  role?: string;
+  created?: string | number | null;
+  completed?: string | number | null;
+  firstToken?: string | number | null;
+  modelID?: string | null;
+  tokens?: string | null;
+  rootPath?: string | null;
+  tableName?: string;
+  count?: number | bigint | string;
+  value?: string | null;
+  [column: string]: unknown;
+};
+
+type SqliteRow = SqliteQueryRow & {
+  sessionID: string;
   role: string;
   created: string | number;
-  completed?: string | number | null;
-  modelID: string | null;
-  tokens: string | null;
-  rootPath: string | null;
-}
-
-interface SqliteTableRow {
-  tableName: string;
-}
-
-type SqliteQueryRow = SqliteRow | SqliteTableRow;
+};
 
 // OpenCode 的 input、output、reasoning 和缓存读写均为独立计数。
 function hasTokens(tokens: NonNullable<OpenCodeMessage["tokens"]>): boolean {
@@ -115,7 +124,18 @@ const SQLITE_MESSAGE_WITH_SESSION_QUERY = `SELECT
 const SQLITE_TABLES_QUERY = `SELECT name as tableName
   FROM sqlite_master
   WHERE type = 'table'
-    AND name IN ('session_message', 'session_v2')`;
+    AND name IN ('session', 'message', 'kv', 'session_message', 'session_v2')`;
+
+// OpenCode records async v1->v2 migration progress in this kv key and only
+// writes `{"phase":"completed"}` once legacy rows are fully copied.
+const V1_MIGRATION_STATE_KEY = "migration.v1-v2";
+
+const SQLITE_V1_MIGRATION_STATE_QUERY = `SELECT value as value
+  FROM kv
+  WHERE key = '${V1_MIGRATION_STATE_KEY}'`;
+
+const SQLITE_LEGACY_MESSAGE_COUNT_QUERY = `SELECT COUNT(*) as count
+  FROM message`;
 
 const SQLITE_SESSION_MESSAGE_QUERY = `SELECT
   m.id as messageId,
@@ -123,12 +143,15 @@ const SQLITE_SESSION_MESSAGE_QUERY = `SELECT
   s.parent_id as parentSessionID,
   m.type as role,
   COALESCE(json_extract(m.data, '$.time.created'), m.time_created) as created,
+  COALESCE(json_extract(m.data, '$.time.streamed'), json_extract(m.data, '$.time.completed')) as completed,
+  json_extract(m.data, '$.time.firstToken') as firstToken,
   json_extract(m.data, '$.model.id') as modelID,
   json_extract(m.data, '$.tokens') as tokens,
   s.directory as rootPath
   FROM session_message m
   LEFT JOIN session_v2 s ON s.id = m.session_id
   WHERE m.type IN ('user', 'assistant')
+    AND (s.fork_session_id IS NULL OR m.time_created >= s.time_created)
   ORDER BY m.session_id, m.seq`;
 
 const SQLITE_LEGACY_MESSAGE_QUERY = `SELECT
@@ -279,14 +302,31 @@ export class OpenCodeParser implements IParser {
   }
 
   private async querySqliteMessages(dbPath: string): Promise<SqliteRow[]> {
-    const run = (query: string) =>
-      this.queryRows
-        ? this.queryRows(dbPath, query)
-        : readSqliteRowsReadonly<SqliteQueryRow>(dbPath, query);
+    // Run table inspection, migration checks, and message querying in a single
+    // read-only session so the sqlite3 CLI fallback spawns one process and a
+    // busy WAL snapshot is copied at most once.
+    const queryRows = this.queryRows;
+    if (queryRows) {
+      return await this.querySqliteMessagesWith(dbPath, (query) =>
+        queryRows(dbPath, query),
+      );
+    }
+    return withSqliteReadonlySession(dbPath, (session) =>
+      this.querySqliteMessagesWith(dbPath, async (query) =>
+        session.query<SqliteQueryRow>(query),
+      ),
+    );
+  }
 
+  private async querySqliteMessagesWith(
+    _dbPath: string,
+    run: (query: string) => Promise<SqliteQueryRow[]>,
+  ): Promise<SqliteRow[]> {
     const tableRows = await run(SQLITE_TABLES_QUERY);
     const tables = new Set(
-      tableRows.flatMap((row) => ("tableName" in row ? [row.tableName] : [])),
+      tableRows.flatMap((row) =>
+        typeof row.tableName === "string" ? [row.tableName] : [],
+      ),
     );
     const hasV2Messages = tables.has("session_message");
     const hasV2Sessions = tables.has("session_v2");
@@ -298,6 +338,38 @@ export class OpenCodeParser implements IParser {
     }
 
     if (hasV2Messages) {
+      // OpenCode migrates v1 -> v2 asynchronously: it creates the empty v2
+      // tables first, copies legacy rows in the background, and only then
+      // marks kv's migration state completed. Reading v2 while legacy rows
+      // remain and the migration has not finished would silently drop
+      // history, so defer the whole root instead.
+      if (tables.has("message") && tables.has("session")) {
+        const legacyCount = await run(SQLITE_LEGACY_MESSAGE_COUNT_QUERY);
+        const legacyRows = Number(legacyCount[0]?.count ?? 0);
+        if (legacyRows > 0) {
+          if (!tables.has("kv")) {
+            throw new Error(
+              "OpenCode v1->v2 migration has not started: legacy message rows remain",
+            );
+          }
+          const stateRows = await run(SQLITE_V1_MIGRATION_STATE_QUERY);
+          const rawState = stateRows[0]?.value;
+          let phase: unknown;
+          try {
+            phase =
+              typeof rawState === "string"
+                ? (JSON.parse(rawState) as { phase?: unknown })?.phase
+                : (rawState as { phase?: unknown } | null)?.phase;
+          } catch {
+            phase = undefined;
+          }
+          if (phase !== "completed") {
+            throw new Error(
+              "OpenCode v1->v2 migration is not completed; legacy history may be partially copied",
+            );
+          }
+        }
+      }
       return (await run(SQLITE_SESSION_MESSAGE_QUERY)) as SqliteRow[];
     }
 
@@ -344,10 +416,20 @@ export class OpenCodeParser implements IParser {
     const sessionEvents: SessionEvent[] = [];
 
     for (const row of rows) {
+      if (
+        row.created === null ||
+        row.created === undefined ||
+        row.created === ""
+      )
+        continue;
       const timestamp = new Date(row.created);
       if (Number.isNaN(timestamp.getTime())) continue;
 
-      const project = row.rootPath ? basename(row.rootPath) : "unknown";
+      // Root directories like "/" or "C:/" have an empty basename; keep the
+      // web ingest contract by falling back to "unknown".
+      const project =
+        (typeof row.rootPath === "string" && basename(row.rootPath)) ||
+        "unknown";
       const rawSessionId = row.sessionID || "unknown";
       const rootSessionId =
         rawSessionId === "unknown" ? rawSessionId : resolveRoot(rawSessionId);
@@ -381,14 +463,19 @@ export class OpenCodeParser implements IParser {
         row.completed !== null && row.completed !== undefined
           ? new Date(row.completed)
           : null;
-      const timing =
+      const firstTokenAt =
+        row.firstToken !== null && row.firstToken !== undefined
+          ? new Date(row.firstToken)
+          : null;
+      const durationMs =
         completedAt && !Number.isNaN(completedAt.getTime())
-          ? normalizeTiming(
-              completedAt.getTime() - timestamp.getTime(),
-              undefined,
-              false,
-            )
-          : {};
+          ? completedAt.getTime() - timestamp.getTime()
+          : null;
+      const ttftMs =
+        firstTokenAt && !Number.isNaN(firstTokenAt.getTime())
+          ? firstTokenAt.getTime() - timestamp.getTime()
+          : null;
+      const timing = normalizeTiming(durationMs, ttftMs, false);
 
       entries.push({
         sessionId: rootSessionId,
@@ -404,6 +491,7 @@ export class OpenCodeParser implements IParser {
         ...(timing.durationMs !== undefined
           ? { durationMs: timing.durationMs }
           : {}),
+        ...(timing.ttftMs !== undefined ? { ttftMs: timing.ttftMs } : {}),
       });
     }
 
@@ -472,17 +560,21 @@ export class OpenCodeParser implements IParser {
         const tokens = data.tokens;
         if (!tokens || !hasTokens(tokens)) continue;
 
-        const completedAt = data.time?.completed
-          ? new Date(data.time.completed)
+        const completedAt = data.time?.streamed ?? data.time?.completed;
+        const firstTokenAt = data.time?.firstToken;
+        const durationMs = completedAt
+          ? new Date(completedAt).getTime() - timestamp.getTime()
           : null;
-        const timing =
-          completedAt && !Number.isNaN(completedAt.getTime())
-            ? normalizeTiming(
-                completedAt.getTime() - timestamp.getTime(),
-                undefined,
-                false,
-              )
-            : {};
+        const ttftMs = firstTokenAt
+          ? new Date(firstTokenAt).getTime() - timestamp.getTime()
+          : null;
+        const timing = Number.isNaN(durationMs ?? NaN)
+          ? {}
+          : normalizeTiming(
+              durationMs,
+              Number.isNaN(ttftMs ?? NaN) ? null : ttftMs,
+              false,
+            );
 
         entries.push({
           sessionId: sessionDir.name,
@@ -498,6 +590,7 @@ export class OpenCodeParser implements IParser {
           ...(timing.durationMs !== undefined
             ? { durationMs: timing.durationMs }
             : {}),
+          ...(timing.ttftMs !== undefined ? { ttftMs: timing.ttftMs } : {}),
         });
       }
     }

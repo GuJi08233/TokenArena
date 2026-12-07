@@ -1,6 +1,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { withRawEntriesCollector } from "../domain/aggregator";
 import { useTempDirs } from "../testing/temp-dir";
 
 import { OpenCodeParser } from "./opencode";
@@ -157,7 +158,9 @@ describe("OpenCodeParser", () => {
       CREATE TABLE session_v2 (
         id TEXT PRIMARY KEY,
         parent_id TEXT,
-        directory TEXT NOT NULL
+        fork_session_id TEXT,
+        directory TEXT NOT NULL,
+        time_created INTEGER NOT NULL
       );
       CREATE TABLE session_message (
         id TEXT PRIMARY KEY,
@@ -177,16 +180,22 @@ describe("OpenCodeParser", () => {
         session_id TEXT NOT NULL,
         data TEXT NOT NULL
       );
-      INSERT INTO session_v2 (id, parent_id, directory) VALUES
-        ('ses-v2', NULL, '/work/OpenCodeV2'),
-        ('ses-child', 'ses-v2', '/work/OpenCodeV2');
+      CREATE TABLE kv (
+        key TEXT PRIMARY KEY,
+        value TEXT
+      );
+      INSERT INTO kv (key, value)
+        VALUES ('migration.v1-v2', '{"phase":"completed"}');
+      INSERT INTO session_v2 (id, parent_id, fork_session_id, directory, time_created) VALUES
+        ('ses-v2', NULL, NULL, '/work/OpenCodeV2', 1768471100000),
+        ('ses-child', 'ses-v2', NULL, '/work/OpenCodeV2', 1768471100000);
       INSERT INTO session_message (
         id, session_id, type, seq, time_created, time_updated, data
       ) VALUES
         ('msg-user', 'ses-v2', 'user', 0, 1768471200000, 1768471200000,
           '{"time":{"created":1768471200000},"text":"hello"}'),
         ('msg-assistant', 'ses-v2', 'assistant', 1, 1768471210000, 1768471210000,
-          '{"time":{"created":1768471210000},"model":{"id":"gpt-5.4","providerID":"openai"},"tokens":{"input":100,"output":50,"reasoning":20,"cache":{"read":30,"write":10}}}'),
+          '{"time":{"created":1768471210000,"firstToken":1768471210400,"streamed":1768471212000,"completed":1768471216000},"model":{"id":"gpt-5.4","providerID":"openai"},"tokens":{"input":100,"output":50,"reasoning":20,"cache":{"read":30,"write":10}}}'),
         ('msg-child-user', 'ses-child', 'user', 0, 1768471220000, 1768471220000,
           '{"time":{"created":1768471220000},"text":"delegated task"}'),
         ('msg-child-assistant', 'ses-child', 'assistant', 1, 1768471240000, 1768471240000,
@@ -239,6 +248,228 @@ describe("OpenCodeParser", () => {
     },
   );
 
+  it.skipIf(!sqliteModule)(
+    "keeps v2 request timing and falls back to row time_created",
+    async () => {
+      const root = makeTempDir("tokenarena-opencode-v2-timing-");
+      const dbPath = join(root, "opencode.db");
+      if (!sqliteModule) throw new Error("node:sqlite is unavailable");
+      const database = new sqliteModule.DatabaseSync(dbPath);
+      database.exec(`
+      CREATE TABLE session_v2 (
+        id TEXT PRIMARY KEY,
+        parent_id TEXT,
+        fork_session_id TEXT,
+        directory TEXT NOT NULL,
+        time_created INTEGER NOT NULL
+      );
+      CREATE TABLE session_message (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        type TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        time_created INTEGER NOT NULL,
+        time_updated INTEGER NOT NULL,
+        data TEXT NOT NULL
+      );
+      INSERT INTO session_v2 (id, parent_id, fork_session_id, directory, time_created)
+        VALUES ('ses-t', NULL, NULL, '/work/Timing', 1768471100000);
+      INSERT INTO session_message (
+        id, session_id, type, seq, time_created, time_updated, data
+      ) VALUES
+        ('t-asst', 'ses-t', 'assistant', 0, 1768471210000, 1768471210000,
+          '{"time":{"created":1768471210000,"firstToken":1768471210400,"streamed":1768471212000,"completed":1768471216000},"model":{"id":"gpt-5.4"},"tokens":{"input":10,"output":5}}'),
+        ('t-rowtime', 'ses-t', 'assistant', 1, 1768471310000, 1768471310000,
+          '{"model":{"id":"gpt-5.4"},"tokens":{"input":1,"output":1}}'),
+        ('t-compaction', 'ses-t', 'compaction', 2, 1768471410000, 1768471410000,
+          '{"time":{"created":1768471410000},"tokens":{"input":999,"output":999}}'),
+        ('t-system', 'ses-t', 'system', 3, 1768471510000, 1768471510000,
+          '{"time":{"created":1768471510000},"text":"system"}');
+    `);
+      database.close();
+
+      const { result, entries } = await withRawEntriesCollector(() =>
+        new OpenCodeParser(() => [root]).parse(),
+      );
+
+      expect(result.buckets).toHaveLength(1);
+      expect(result.buckets[0]).toMatchObject({
+        inputTokens: 11,
+        outputTokens: 6,
+        totalTokens: 17,
+      });
+      // durationMs from streamed (2000ms) and ttftMs from firstToken (400ms).
+      expect(entries).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ durationMs: 2000, ttftMs: 400 }),
+        ]),
+      );
+      // Row-level fallback: a message without data.time.created still counts,
+      // and non-user/assistant types (compaction/system) are excluded.
+      expect(result.sessions[0]).toMatchObject({
+        messageCount: 2,
+        userMessageCount: 0,
+        totalTokens: 17,
+      });
+    },
+  );
+
+  it.skipIf(!sqliteModule)(
+    "skips fork-copied parent history and keeps post-fork v2 rows",
+    async () => {
+      const root = makeTempDir("tokenarena-opencode-v2-fork-");
+      const dbPath = join(root, "opencode.db");
+      if (!sqliteModule) throw new Error("node:sqlite is unavailable");
+      const database = new sqliteModule.DatabaseSync(dbPath);
+      database.exec(`
+      CREATE TABLE session_v2 (
+        id TEXT PRIMARY KEY,
+        parent_id TEXT,
+        fork_session_id TEXT,
+        directory TEXT NOT NULL,
+        time_created INTEGER NOT NULL
+      );
+      CREATE TABLE session_message (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        type TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        time_created INTEGER NOT NULL,
+        time_updated INTEGER NOT NULL,
+        data TEXT NOT NULL
+      );
+      CREATE TABLE kv (
+        key TEXT PRIMARY KEY,
+        value TEXT
+      );
+      -- Parent history copied into the fork keeps the original time_created
+      -- but receives brand-new message ids, so (session, id) dedup cannot
+      -- catch it; the fork_session_id filter must.
+      INSERT INTO session_v2 (id, parent_id, fork_session_id, directory, time_created) VALUES
+        ('ses-parent', NULL, NULL, '/work/Fork', 1768471100000),
+        ('ses-fork', NULL, 'ses-parent', '/work/Fork', 1768471400000);
+      INSERT INTO session_message (
+        id, session_id, type, seq, time_created, time_updated, data
+      ) VALUES
+        ('p-user', 'ses-parent', 'user', 0, 1768471200000, 1768471200000,
+          '{"time":{"created":1768471200000},"text":"history"}'),
+        ('p-asst', 'ses-parent', 'assistant', 1, 1768471210000, 1768471210000,
+          '{"time":{"created":1768471210000,"completed":1768471215000},"model":{"id":"gpt-5.4"},"tokens":{"input":100,"output":50}}'),
+        ('f-copy-user', 'ses-fork', 'user', 0, 1768471200000, 1768471200000,
+          '{"time":{"created":1768471200000},"text":"history"}'),
+        ('f-copy-asst', 'ses-fork', 'assistant', 1, 1768471210000, 1768471210000,
+          '{"time":{"created":1768471210000,"completed":1768471215000},"model":{"id":"gpt-5.4"},"tokens":{"input":100,"output":50}}'),
+        ('f-new-user', 'ses-fork', 'user', 2, 1768471410000, 1768471410000,
+          '{"time":{"created":1768471410000},"text":"new prompt"}'),
+        ('f-new-asst', 'ses-fork', 'assistant', 3, 1768471420000, 1768471420000,
+          '{"time":{"created":1768471420000,"completed":1768471430000},"model":{"id":"gpt-5.4"},"tokens":{"input":10,"output":5}}');
+    `);
+      database.close();
+
+      const result = await new OpenCodeParser(() => [root]).parse();
+
+      // Only the parent's own tokens (150) plus the fork's post-fork tokens
+      // (15); the copied prefix (150) must not be counted a second time.
+      expect(result.buckets).toHaveLength(1);
+      expect(result.buckets[0]).toMatchObject({
+        inputTokens: 110,
+        outputTokens: 55,
+        totalTokens: 165,
+      });
+      expect(result.sessions).toHaveLength(2);
+      expect(result.sessions[0]).toMatchObject({
+        sessionHash: "3cd24cf9d13f65c4",
+        totalTokens: 15,
+        messageCount: 2,
+        userMessageCount: 1,
+      });
+      expect(result.sessions[1]).toMatchObject({
+        sessionHash: "288d31b99e153758",
+        totalTokens: 150,
+        messageCount: 2,
+        userMessageCount: 1,
+      });
+    },
+  );
+
+  it.skipIf(!sqliteModule)(
+    "reads v2 rows only after the recorded v1->v2 migration completes",
+    async () => {
+      const root = makeTempDir("tokenarena-opencode-v2-migration-");
+      const dbPath = join(root, "opencode.db");
+      if (!sqliteModule) throw new Error("node:sqlite is unavailable");
+      const database = new sqliteModule.DatabaseSync(dbPath);
+      database.exec(`
+      CREATE TABLE session_v2 (
+        id TEXT PRIMARY KEY,
+        parent_id TEXT,
+        fork_session_id TEXT,
+        directory TEXT NOT NULL,
+        time_created INTEGER NOT NULL
+      );
+      CREATE TABLE session_message (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        type TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        time_created INTEGER NOT NULL,
+        time_updated INTEGER NOT NULL,
+        data TEXT NOT NULL
+      );
+      CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT);
+      CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data TEXT NOT NULL);
+      CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT);
+      INSERT INTO session (id, parent_id) VALUES ('ses-old', NULL);
+      INSERT INTO message (id, session_id, data) VALUES
+        ('old-asst', 'ses-old',
+          '{"role":"assistant","time":{"created":1768471200000},"modelID":"gpt-4","tokens":{"input":7,"output":3}}');
+      INSERT INTO session_v2 (id, parent_id, fork_session_id, directory, time_created)
+        VALUES ('ses-new', NULL, NULL, '/work/New', 1768471300000);
+      INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+        VALUES ('new-asst', 'ses-new', 'assistant', 0, 1768471310000, 1768471310000,
+          '{"time":{"created":1768471310000},"model":{"id":"gpt-5.4"},"tokens":{"input":2,"output":1}}');
+    `);
+      database.close();
+
+      // No kv row and legacy rows remain: migration has not started.
+      const unstarted = await new OpenCodeParser(() => [root]).parse();
+      expect(unstarted).toEqual({
+        buckets: [],
+        sessions: [],
+        incomplete: true,
+      });
+
+      // In-progress migration also defers.
+      const database2 = new sqliteModule.DatabaseSync(dbPath);
+      database2.exec(
+        `INSERT INTO kv (key, value) VALUES ('migration.v1-v2', '{"phase":"sessions"}')`,
+      );
+      database2.close();
+      const inProgress = await new OpenCodeParser(() => [root]).parse();
+      expect(inProgress).toEqual({
+        buckets: [],
+        sessions: [],
+        incomplete: true,
+      });
+
+      // Once kv records completion, v2 rows are read and legacy rows are
+      // intentionally left to the completed migration (not double-counted).
+      const database3 = new sqliteModule.DatabaseSync(dbPath);
+      database3.exec(
+        `INSERT OR REPLACE INTO kv (key, value) VALUES ('migration.v1-v2', '{"phase":"completed"}')`,
+      );
+      database3.close();
+      const completed = await new OpenCodeParser(() => [root]).parse();
+      expect(completed.incomplete).toBeUndefined();
+      expect(completed.buckets).toHaveLength(1);
+      expect(completed.buckets[0]).toMatchObject({
+        inputTokens: 2,
+        outputTokens: 1,
+        totalTokens: 3,
+      });
+    },
+  );
+
   it("marks an incomplete v2 schema instead of falling back to legacy rows", async () => {
     const root = makeTempDir("tokenarena-opencode-partial-v2-");
     writeFileSync(join(root, "opencode.db"), "");
@@ -249,6 +480,25 @@ describe("OpenCodeParser", () => {
         queries.push(query);
         if (query.includes("sqlite_master")) {
           return [{ tableName: "session_message" }];
+        }
+        return [];
+      },
+    ).parse();
+
+    expect(result).toEqual({ buckets: [], sessions: [], incomplete: true });
+    expect(queries).toHaveLength(1);
+  });
+
+  it("marks a reversed half-migration (only session_v2) incomplete", async () => {
+    const root = makeTempDir("tokenarena-opencode-reversed-v2-");
+    writeFileSync(join(root, "opencode.db"), "");
+    const queries: string[] = [];
+    const result = await new OpenCodeParser(
+      () => [root],
+      async (_path, query) => {
+        queries.push(query);
+        if (query.includes("sqlite_master")) {
+          return [{ tableName: "session_v2" }];
         }
         return [];
       },
