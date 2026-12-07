@@ -6,11 +6,12 @@ import {
   rmSync,
   statSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { resolveCommandPath } from "../utils/command";
 import { logger } from "../utils/logger";
+import { ensurePrivateDir, restrictToOwner } from "./fs/private-files";
+import { getStateDir } from "./runtime/paths";
 
 type SqliteDatabaseSync<TRow = unknown> = {
   close(): void;
@@ -54,18 +55,24 @@ async function withTempSqliteSnapshot<T>(
   dbPath: string,
   run: (snapshotPath: string) => Promise<T>,
 ): Promise<T> {
-  const tempDir = mkdtempSync(join(tmpdir(), "tokenarena-sqlite-snap-"));
+  const scratchRoot = join(getStateDir(), "sqlite-snapshots");
+  ensurePrivateDir(scratchRoot);
+  const tempDir = mkdtempSync(join(scratchRoot, "snap-"));
+  restrictToOwner(tempDir);
   const snapshotPath = join(tempDir, basename(dbPath));
   try {
     copyFileSync(dbPath, snapshotPath);
-    for (const suffix of ["-wal", "-shm"]) {
-      const sidecar = `${dbPath}${suffix}`;
-      if (existsSync(sidecar)) {
-        try {
-          copyFileSync(sidecar, `${snapshotPath}${suffix}`);
-        } catch {
-          // Optional sidecar copy failure should not hide primary snapshot.
-        }
+    restrictToOwner(snapshotPath);
+    // Copy only `-wal`, NEVER `-shm`: copying a live shared-memory WAL index
+    // produces torn index pages, whereas SQLite safely rebuilds `-shm` from `-wal`.
+    const walSidecar = `${dbPath}-wal`;
+    if (existsSync(walSidecar)) {
+      try {
+        const snapshotWal = `${snapshotPath}-wal`;
+        copyFileSync(walSidecar, snapshotWal);
+        restrictToOwner(snapshotWal);
+      } catch {
+        // Optional sidecar copy failure should not hide primary snapshot.
       }
     }
     return await run(snapshotPath);
@@ -260,7 +267,14 @@ export function readSqliteRowsWithCli<TRow>(
 
   for (const command of candidates) {
     try {
-      const args = [...(readOnly ? ["-readonly"] : []), "-json", dbPath, query];
+      const args = [
+        ...(readOnly ? ["-readonly"] : []),
+        "-cmd",
+        `.timeout ${SQLITE_BUSY_TIMEOUT_MS}`,
+        "-json",
+        dbPath,
+        query,
+      ];
       const output = execFileSync(command, args, {
         encoding: "utf-8",
         maxBuffer: 100 * 1024 * 1024,
@@ -291,41 +305,28 @@ export function readSqliteRowsWithCli<TRow>(
   );
 }
 
-/**
- * Open a live SQLite database read-only once and run multiple queries against
- * the same handle, without writes or an immutable fallback that loses WAL.
- *
- * Warning suppression is scoped only to loading `node:sqlite` and probing its
- * `readOnly` support, so concurrent parsers do not serialize on disk queries.
- */
-export async function withSqliteReadonlySession<T>(
-  dbPath: string,
-  run: (session: SqliteReadonlySession) => T | Promise<T>,
-): Promise<T> {
-  try {
-    return await withSqliteReadonlySessionDirect(dbPath, run);
-  } catch (error) {
-    if (!isSqliteBusyError(error) || !existsSync(dbPath)) {
-      throw error;
-    }
-    return withTempSqliteSnapshot(dbPath, (snapshotPath) =>
-      withSqliteReadonlySessionDirect(snapshotPath, run),
-    );
-  }
+type ReadOnlyBuiltinSqlite = {
+  DatabaseSync: new (
+    location: string,
+    options: { readOnly: boolean },
+  ) => SqliteDatabaseSync;
+};
+
+let cachedReadOnlyBuiltin: ReadOnlyBuiltinSqlite | null | undefined;
+
+/** Test helper: clears the memoized `node:sqlite` readOnly capability probe. */
+export function resetSqliteReadonlyCacheForTests(): void {
+  cachedReadOnlyBuiltin = undefined;
 }
 
-async function withSqliteReadonlySessionDirect<T>(
-  dbPath: string,
-  run: (session: SqliteReadonlySession) => T | Promise<T>,
-): Promise<T> {
-  const builtin = await withSuppressedSqliteWarning(async () => {
+async function loadReadOnlyBuiltinSqlite(): Promise<ReadOnlyBuiltinSqlite | null> {
+  if (cachedReadOnlyBuiltin !== undefined) {
+    return cachedReadOnlyBuiltin;
+  }
+
+  const resolved = await withSuppressedSqliteWarning(async () => {
     const sqliteModuleId = "node:sqlite";
-    let sqlite: {
-      DatabaseSync: new (
-        location: string,
-        options: { readOnly: boolean },
-      ) => SqliteDatabaseSync;
-    };
+    let sqlite: ReadOnlyBuiltinSqlite;
     try {
       sqlite = await import(sqliteModuleId);
     } catch (error) {
@@ -354,6 +355,39 @@ async function withSqliteReadonlySessionDirect<T>(
 
     return sqlite;
   });
+
+  cachedReadOnlyBuiltin = resolved;
+  return resolved;
+}
+
+/**
+ * Open a live SQLite database read-only once and run multiple queries against
+ * the same handle, without writes or an immutable fallback that loses WAL.
+ *
+ * Warning suppression is scoped only to loading `node:sqlite` and probing its
+ * `readOnly` support, so concurrent parsers do not serialize on disk queries.
+ */
+export async function withSqliteReadonlySession<T>(
+  dbPath: string,
+  run: (session: SqliteReadonlySession) => T | Promise<T>,
+): Promise<T> {
+  try {
+    return await withSqliteReadonlySessionDirect(dbPath, run);
+  } catch (error) {
+    if (!isSqliteBusyError(error) || !existsSync(dbPath)) {
+      throw error;
+    }
+    return withTempSqliteSnapshot(dbPath, (snapshotPath) =>
+      withSqliteReadonlySessionDirect(snapshotPath, run),
+    );
+  }
+}
+
+async function withSqliteReadonlySessionDirect<T>(
+  dbPath: string,
+  run: (session: SqliteReadonlySession) => T | Promise<T>,
+): Promise<T> {
+  const builtin = await loadReadOnlyBuiltinSqlite();
 
   if (!builtin) {
     return run({

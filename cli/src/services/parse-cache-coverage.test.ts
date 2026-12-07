@@ -35,7 +35,12 @@ function writeJsonl(path: string, lines: unknown[]) {
 async function expectParseCacheCoverage(parser: IParser) {
   readPaths.length = 0;
   await parser.parse();
-  const listed = new Set(parser.listSourceFiles?.());
+  const cacheInputs = parser.listCacheInputs?.();
+  const listed = new Set([
+    ...(parser.listSourceFiles?.() ?? []),
+    ...(cacheInputs?.files ?? []),
+    ...(cacheInputs?.sqliteDbs ?? []),
+  ]);
 
   expect(readPaths.length).toBeGreaterThan(0);
   for (const path of readPaths) {

@@ -1,16 +1,20 @@
 import { existsSync, readdirSync } from "node:fs";
-import { homedir, hostname } from "node:os";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { aggregateToBuckets } from "../domain/aggregator";
+import { extractSessions } from "../domain/session-extractor";
 import type {
   ParseResult,
   SessionEvent,
-  SessionMetadata,
-  SessionModelUsage,
   TokenUsageEntry,
 } from "../domain/types";
 import { readFileSafe } from "../infrastructure/fs/utils";
 import { registerParser } from "./registry";
+import {
+  safeTimestamp,
+  safeTokenCount,
+  stripUtf8Bom,
+} from "./shared/parsing-utils";
 import type { IParser, ToolDefinition } from "./types";
 
 const TOOL_ID = "qwenpaw";
@@ -26,17 +30,17 @@ interface QwenPawUsageRecord {
   call_count?: unknown;
 }
 
-type QwenPawUsageFile = Record<string, Record<string, QwenPawUsageRecord>>;
+type QwenPawUsageFile = Record<string, unknown>;
 
 interface QwenPawChatRecord {
-  channel: string;
-  created_at: string;
-  id: string;
-  name: string;
-  session_id: string;
-  user_id: string;
-  status: string;
-  updated_at: string;
+  channel?: unknown;
+  created_at?: string;
+  id?: string;
+  name?: string;
+  session_id?: unknown;
+  user_id?: unknown;
+  status?: string;
+  updated_at?: string;
 }
 
 interface QwenPawChatsFile {
@@ -57,18 +61,31 @@ interface QwenPawMessage {
   name: string;
   role: "user" | "assistant" | "system";
   content: QwenPawSessionContent[];
-  timestamp: string;
+  timestamp: unknown;
   metadata?: Record<string, unknown>;
 }
 
 interface QwenPawAgentData {
   memory?: {
-    content: Array<[QwenPawMessage, unknown]>;
+    content: unknown;
   };
 }
 
 interface QwenPawSessionFile {
-  agent: QwenPawAgentData;
+  agent?: QwenPawAgentData;
+}
+
+interface IndexedSessionFile {
+  fileName: string;
+  prefix: string;
+  sessionId: string;
+  content: string;
+}
+
+interface SessionFileIndex {
+  byPrefixAndSession: Map<string, IndexedSessionFile>;
+  bySessionId: Map<string, IndexedSessionFile[]>;
+  partial: boolean;
 }
 
 export interface QwenPawParserOptions {
@@ -84,24 +101,34 @@ function createToolDefinition(usagePath: string): ToolDefinition {
   };
 }
 
-function toSafeNumber(value: unknown): number {
-  const numberValue = Number(value);
-  return Number.isFinite(numberValue) && numberValue > 0
-    ? Math.trunc(numberValue)
-    : 0;
-}
-
 function parseUsageDate(value: string): Date | null {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (!match) {
     return null;
   }
 
-  const timestamp = new Date(`${value}T00:00:00.000Z`);
-  return Number.isNaN(timestamp.getTime()) ? null : timestamp;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const timestamp = new Date(Date.UTC(year, month - 1, day));
+  if (
+    Number.isNaN(timestamp.getTime()) ||
+    timestamp.getUTCFullYear() !== year ||
+    timestamp.getUTCMonth() !== month - 1 ||
+    timestamp.getUTCDate() !== day
+  ) {
+    return null;
+  }
+
+  return safeTimestamp(timestamp);
 }
 
 function getString(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 function resolveModel(recordKey: string, record: QwenPawUsageRecord): string {
@@ -129,171 +156,304 @@ export class QwenPawParser implements IParser {
   async parse(): Promise<ParseResult> {
     const entries: TokenUsageEntry[] = [];
     const sessionEvents: SessionEvent[] = [];
+    let partial = false;
 
-    const content = readFileSafe(this.usagePath);
-    if (content) {
-      try {
-        const usageFile = JSON.parse(content) as QwenPawUsageFile;
-
-        for (const [dateKey, recordsByModel] of Object.entries(usageFile)) {
-          const timestamp = parseUsageDate(dateKey);
-          if (!timestamp || typeof recordsByModel !== "object") {
-            continue;
-          }
-
-          for (const [recordKey, record] of Object.entries(recordsByModel)) {
-            if (!record || typeof record !== "object") {
-              continue;
-            }
-
-            const inputTokens = toSafeNumber(record.prompt_tokens);
-            const outputTokens = toSafeNumber(record.completion_tokens);
-            if (inputTokens === 0 && outputTokens === 0) {
-              continue;
-            }
-
-            entries.push({
-              source: TOOL_ID,
-              model: resolveModel(recordKey, record),
-              project: "unknown",
-              timestamp,
-              inputTokens,
-              outputTokens,
-              reasoningTokens: 0,
-              cachedTokens: 0,
-            });
-          }
-        }
-      } catch {}
-    }
-
-    const workspaceSessions = await this.parseWorkspaceSessions();
-    sessionEvents.push(...workspaceSessions);
-
-    return {
-      buckets: aggregateToBuckets(entries),
-      sessions: this.aggregateSessions(sessionEvents),
-    };
-  }
-
-  private async parseWorkspaceSessions(): Promise<SessionEvent[]> {
-    const events: SessionEvent[] = [];
-
-    if (!existsSync(this.workspacePath)) {
-      return events;
-    }
-
-    try {
-      const workspaceDirs = readdirSync(this.workspacePath);
-
-      for (const workspaceDir of workspaceDirs) {
-        const workspacePath = join(this.workspacePath, workspaceDir);
-        const chatsPath = join(workspacePath, "chats.json");
-        const sessionsPath = join(workspacePath, "sessions");
-
-        // Parse chats.json to get session metadata
-        const chatsContent = readFileSafe(chatsPath);
-        if (!chatsContent) {
-          continue;
-        }
-
-        let chatsFile: QwenPawChatsFile;
+    if (existsSync(this.usagePath)) {
+      const rawContent = readFileSafe(this.usagePath);
+      if (rawContent === null) {
+        partial = true;
+      } else if (rawContent.trim().length > 0) {
         try {
-          chatsFile = JSON.parse(chatsContent) as QwenPawChatsFile;
-        } catch {
-          continue;
-        }
-
-        if (!chatsFile.chats || !Array.isArray(chatsFile.chats)) {
-          continue;
-        }
-
-        // Parse individual session files
-        const sessionFiles = this.getSessionFiles(sessionsPath);
-
-        for (const chat of chatsFile.chats) {
-          const sessionId =
-            typeof chat.session_id === "string" ? chat.session_id.trim() : "";
-          if (!sessionId) {
-            continue;
-          }
-          const sessionFileContent = sessionFiles.get(sessionId);
-          if (!sessionFileContent) {
-            continue;
-          }
-
-          try {
-            const sessionData = JSON.parse(
-              sessionFileContent,
-            ) as QwenPawSessionFile;
-            const sessionMessages = this.extractMessages(sessionData);
-
-            for (const msg of sessionMessages) {
-              const timestamp = new Date(msg.timestamp);
-              if (Number.isNaN(timestamp.getTime())) {
+          const parsed = JSON.parse(stripUtf8Bom(rawContent)) as unknown;
+          if (!isPlainObject(parsed)) {
+            partial = true;
+          } else {
+            const usageFile = parsed as QwenPawUsageFile;
+            for (const [dateKey, recordsByModel] of Object.entries(usageFile)) {
+              const timestamp = parseUsageDate(dateKey);
+              if (!timestamp || !isPlainObject(recordsByModel)) {
                 continue;
               }
-              events.push({
-                sessionId,
-                source: TOOL_ID,
-                project: workspaceDir,
-                timestamp,
-                role: msg.role as "user" | "assistant",
-              });
+
+              for (const [recordKey, record] of Object.entries(
+                recordsByModel,
+              )) {
+                if (!isPlainObject(record)) {
+                  continue;
+                }
+
+                const usageRecord = record as QwenPawUsageRecord;
+                const inputTokens = safeTokenCount(usageRecord.prompt_tokens);
+                const outputTokens = safeTokenCount(
+                  usageRecord.completion_tokens,
+                );
+                if (inputTokens === 0 && outputTokens === 0) {
+                  continue;
+                }
+
+                entries.push({
+                  source: TOOL_ID,
+                  model: resolveModel(recordKey, usageRecord),
+                  project: "unknown",
+                  timestamp,
+                  inputTokens,
+                  outputTokens,
+                  reasoningTokens: 0,
+                  cachedTokens: 0,
+                });
+              }
             }
-          } catch {}
+          }
+        } catch {
+          partial = true;
         }
       }
-    } catch {
-      // If workspace directory can't be read, just return empty events
     }
 
-    return events;
+    const workspaceResult = await this.parseWorkspaceSessions();
+    sessionEvents.push(...workspaceResult.events);
+    if (workspaceResult.partial) {
+      partial = true;
+    }
+
+    const result: ParseResult = {
+      buckets: aggregateToBuckets(entries),
+      sessions: extractSessions(sessionEvents, []),
+    };
+    if (partial) {
+      result.partial = true;
+    }
+    return result;
   }
 
-  private getSessionFiles(sessionsPath: string): Map<string, string> {
-    const files = new Map<string, string>();
+  private async parseWorkspaceSessions(): Promise<{
+    events: SessionEvent[];
+    partial: boolean;
+  }> {
+    const events: SessionEvent[] = [];
+    let partial = false;
 
-    if (!existsSync(sessionsPath)) {
-      return files;
+    if (!existsSync(this.workspacePath)) {
+      return { events, partial };
     }
 
+    let workspaceDirs: string[];
     try {
-      const sessionFileNames = readdirSync(sessionsPath);
+      workspaceDirs = readdirSync(this.workspacePath);
+    } catch {
+      return { events, partial: true };
+    }
 
-      for (const fileName of sessionFileNames) {
-        if (!fileName.endsWith(".json")) {
+    for (const workspaceDir of workspaceDirs) {
+      const workspacePath = join(this.workspacePath, workspaceDir);
+      const chatsPath = join(workspacePath, "chats.json");
+      const sessionsPath = join(workspacePath, "sessions");
+
+      if (!existsSync(chatsPath)) {
+        continue;
+      }
+
+      // Parse chats.json to get session metadata
+      const chatsContent = readFileSafe(chatsPath);
+      if (chatsContent === null) {
+        partial = true;
+        continue;
+      }
+
+      let chatsFile: QwenPawChatsFile;
+      try {
+        chatsFile = JSON.parse(stripUtf8Bom(chatsContent)) as QwenPawChatsFile;
+      } catch {
+        partial = true;
+        continue;
+      }
+
+      if (!chatsFile || !Array.isArray(chatsFile.chats)) {
+        continue;
+      }
+
+      // Parse individual session files
+      const sessionIndex = this.getSessionFiles(sessionsPath);
+      if (sessionIndex.partial) {
+        partial = true;
+      }
+
+      const processedSessionKeys = new Set<string>();
+
+      for (const chat of chatsFile.chats) {
+        if (!isPlainObject(chat)) {
+          continue;
+        }
+        const sessionId =
+          typeof chat.session_id === "string" ? chat.session_id.trim() : "";
+        if (!sessionId) {
           continue;
         }
 
-        const filePath = join(sessionsPath, fileName);
-        const content = readFileSafe(filePath);
-        if (content) {
-          // Extract session_id from filename: format is "{channel}_{session_id}.json"
-          const sessionId = fileName
-            .replace(/^[^_]+_/, "")
-            .replace(/\.json$/, "")
-            .trim();
-          if (sessionId) {
-            files.set(sessionId, content);
+        const channel =
+          typeof chat.channel === "string" ? chat.channel.trim() : "";
+        const userId =
+          typeof chat.user_id === "string" ? chat.user_id.trim() : "";
+
+        const matchedFile = this.resolveSessionFile(
+          sessionIndex,
+          sessionId,
+          channel,
+          userId,
+        );
+        if (!matchedFile) {
+          continue;
+        }
+
+        const dedupeKey = `${workspaceDir}\0${matchedFile.fileName}`;
+        if (processedSessionKeys.has(dedupeKey)) {
+          continue;
+        }
+        processedSessionKeys.add(dedupeKey);
+
+        // Scope by workspace (and channel when multiple files share a sessionId)
+        // so extractSessions hashes each distinct session cleanly to 16 hex chars.
+        const hasCollision =
+          (sessionIndex.bySessionId.get(sessionId)?.length ?? 0) > 1;
+        const scopedSessionId =
+          hasCollision && channel
+            ? `${workspaceDir}:${channel}:${sessionId}`
+            : hasCollision
+              ? `${workspaceDir}:${matchedFile.prefix}:${sessionId}`
+              : `${workspaceDir}:${sessionId}`;
+
+        try {
+          const sessionData = JSON.parse(
+            stripUtf8Bom(matchedFile.content),
+          ) as QwenPawSessionFile;
+          const sessionMessages = this.extractMessages(sessionData);
+
+          for (const msg of sessionMessages) {
+            const timestamp = safeTimestamp(msg.timestamp);
+            if (!timestamp) {
+              continue;
+            }
+            events.push({
+              sessionId: scopedSessionId,
+              source: TOOL_ID,
+              project: workspaceDir,
+              timestamp,
+              role: msg.role as "user" | "assistant",
+            });
           }
+        } catch {
+          partial = true;
         }
       }
-    } catch {
-      // If sessions directory can't be read, return empty map
     }
 
-    return files;
+    return { events, partial };
+  }
+
+  private resolveSessionFile(
+    index: SessionFileIndex,
+    sessionId: string,
+    channel: string,
+    userId: string,
+  ): IndexedSessionFile | undefined {
+    if (channel) {
+      const byChannel = index.byPrefixAndSession.get(
+        `${channel}\0${sessionId}`,
+      );
+      if (byChannel) {
+        return byChannel;
+      }
+    }
+
+    if (userId) {
+      const byUser = index.byPrefixAndSession.get(`${userId}\0${sessionId}`);
+      if (byUser) {
+        return byUser;
+      }
+    }
+
+    const candidates = index.bySessionId.get(sessionId);
+    if (candidates && candidates.length === 1) {
+      return candidates[0];
+    }
+
+    return undefined;
+  }
+
+  private getSessionFiles(sessionsPath: string): SessionFileIndex {
+    const byPrefixAndSession = new Map<string, IndexedSessionFile>();
+    const bySessionId = new Map<string, IndexedSessionFile[]>();
+    let partial = false;
+
+    if (!existsSync(sessionsPath)) {
+      return { byPrefixAndSession, bySessionId, partial };
+    }
+
+    let sessionFileNames: string[];
+    try {
+      sessionFileNames = readdirSync(sessionsPath);
+    } catch {
+      return { byPrefixAndSession, bySessionId, partial: true };
+    }
+
+    for (const fileName of sessionFileNames) {
+      if (!fileName.endsWith(".json")) {
+        continue;
+      }
+
+      const filePath = join(sessionsPath, fileName);
+      const content = readFileSafe(filePath);
+      if (content === null) {
+        partial = true;
+        continue;
+      }
+
+      // Extract prefix and session_id from filename: "{channel_or_user}_{session_id}.json"
+      const stem = fileName.slice(0, -".json".length);
+      const sepIndex = stem.indexOf("_");
+      const prefix = sepIndex > 0 ? stem.slice(0, sepIndex) : "";
+      const sessionId = (
+        sepIndex >= 0 ? stem.slice(sepIndex + 1) : stem
+      ).trim();
+
+      if (!sessionId) {
+        continue;
+      }
+
+      const entry: IndexedSessionFile = {
+        fileName,
+        prefix,
+        sessionId,
+        content,
+      };
+      if (prefix) {
+        byPrefixAndSession.set(`${prefix}\0${sessionId}`, entry);
+      }
+      const list = bySessionId.get(sessionId);
+      if (list) {
+        list.push(entry);
+      } else {
+        bySessionId.set(sessionId, [entry]);
+      }
+    }
+
+    return { byPrefixAndSession, bySessionId, partial };
   }
 
   private extractMessages(sessionData: QwenPawSessionFile): QwenPawMessage[] {
     const messages: QwenPawMessage[] = [];
+    const content = sessionData?.agent?.memory?.content;
 
-    if (!sessionData.agent?.memory?.content) {
+    if (!Array.isArray(content)) {
       return messages;
     }
 
-    for (const [messageData] of sessionData.agent.memory.content) {
+    for (const tuple of content) {
+      if (!Array.isArray(tuple)) {
+        continue;
+      }
+
+      const [messageData] = tuple;
       if (!messageData || typeof messageData !== "object") {
         continue;
       }
@@ -307,110 +467,6 @@ export class QwenPawParser implements IParser {
     }
 
     return messages;
-  }
-
-  private aggregateSessions(events: SessionEvent[]): SessionMetadata[] {
-    const sessionMap = new Map<
-      string,
-      {
-        sessionId: string;
-        source: string;
-        project: string;
-        firstMessageAt: Date;
-        lastMessageAt: Date;
-        messageCount: number;
-        userMessageCount: number;
-        modelUsages: Map<string, { inputTokens: number; outputTokens: number }>;
-      }
-    >();
-
-    for (const event of events) {
-      const sessionId = event.sessionId.trim();
-      if (!sessionId || Number.isNaN(event.timestamp.getTime())) continue;
-      const key = JSON.stringify([sessionId, event.source, event.project]);
-
-      if (!sessionMap.has(key)) {
-        sessionMap.set(key, {
-          sessionId,
-          source: event.source,
-          project: event.project,
-          firstMessageAt: event.timestamp,
-          lastMessageAt: event.timestamp,
-          messageCount: 0,
-          userMessageCount: 0,
-          modelUsages: new Map(),
-        });
-      }
-
-      const session = sessionMap.get(key);
-      if (!session) continue;
-
-      if (event.timestamp < session.firstMessageAt) {
-        session.firstMessageAt = event.timestamp;
-      }
-      if (event.timestamp > session.lastMessageAt) {
-        session.lastMessageAt = event.timestamp;
-      }
-      session.messageCount++;
-
-      if (event.role === "user") {
-        session.userMessageCount++;
-      }
-    }
-
-    return Array.from(sessionMap.values()).map((sessionData) => {
-      const sessionHash = sessionData.sessionId;
-      const firstMessageAt = sessionData.firstMessageAt.toISOString();
-      const lastMessageAt = sessionData.lastMessageAt.toISOString();
-      const durationSeconds = Math.max(
-        0,
-        Math.floor(
-          (sessionData.lastMessageAt.getTime() -
-            sessionData.firstMessageAt.getTime()) /
-            1000,
-        ),
-      );
-
-      // For now, we don't have token data from sessions, so set to 0
-      const inputTokens = 0;
-      const outputTokens = 0;
-      const reasoningTokens = 0;
-      const cachedTokens = 0;
-      const totalTokens = 0;
-
-      // Build model usages array (empty for now as we don't have model data)
-      const modelUsages: SessionModelUsage[] = Array.from(
-        sessionData.modelUsages.entries(),
-      ).map(([model, usage]) => ({
-        model,
-        inputTokens: usage.inputTokens,
-        outputTokens: usage.outputTokens,
-        reasoningTokens: 0,
-        cachedTokens: 0,
-        totalTokens: usage.inputTokens + usage.outputTokens,
-      }));
-
-      return {
-        source: sessionData.source,
-        project: sessionData.project,
-        sessionHash,
-        hostname: hostname().replace(/\.local$/, ""),
-        firstMessageAt,
-        lastMessageAt,
-        durationSeconds,
-        activeSeconds: durationSeconds, // Assume all time is active for now
-        messageCount: sessionData.messageCount,
-        userMessageCount: sessionData.userMessageCount,
-        userPromptHours: [], // No hourly data available
-        inputTokens,
-        outputTokens,
-        reasoningTokens,
-        cachedTokens,
-        totalTokens,
-        primaryModel: "unknown", // No model data available from session files
-        modelUsages,
-      };
-    });
   }
 
   listSourceFiles(): string[] {

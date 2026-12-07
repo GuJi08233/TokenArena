@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as aggregator from "../domain/aggregator";
 import type { ApiSettings, ParseResult } from "../domain/types";
 import {
   buildUploadManifestScope,
@@ -253,10 +254,8 @@ describe.skipIf(!sqlite)("Snow App SQLite safety", () => {
     }
 
     it.each([
-      ["America/New_York", "2026-11-01T01:15:00-05:00", /across DST/],
       ["America/New_York", "2026-11-01 01:15:00", /ambiguous local timestamp/],
       ["America/New_York", "2026-03-08 02:15:00", /invalid local timestamp/],
-      ["Australia/Lord_Howe", "2026-04-05T01:30:00+10:30", /across DST/],
       [
         "Australia/Lord_Howe",
         "2026-04-05 01:45:00",
@@ -265,6 +264,13 @@ describe.skipIf(!sqlite)("Snow App SQLite safety", () => {
     ] as const)("defers unsafe DST in %s at %s", async (zone, timestamp, reason) => {
       vi.stubEnv("TZ", zone);
       await expectDeferred(at(timestamp), reason);
+    });
+
+    it("defers when roundToHalfHour shifts a timestamp outside its 30-minute bucket", async () => {
+      vi.spyOn(aggregator, "roundToHalfHour").mockReturnValue(
+        new Date("2026-11-01T05:00:00.000Z"),
+      );
+      await expectDeferred(at("2026-11-01T01:15:00-05:00"), /across DST/);
     });
 
     it.each([
@@ -287,6 +293,11 @@ describe.skipIf(!sqlite)("Snow App SQLite safety", () => {
     ],
     [
       "America/New_York",
+      "2026-11-01T01:15:00-05:00",
+      "2026-11-01T06:00:00.000Z",
+    ],
+    [
+      "America/New_York",
       "2026-11-01T02:15:00-05:00",
       "2026-11-01T07:00:00.000Z",
     ],
@@ -294,6 +305,11 @@ describe.skipIf(!sqlite)("Snow App SQLite safety", () => {
       "America/New_York",
       "2026-03-08T03:05:00-04:00",
       "2026-03-08T07:00:00.000Z",
+    ],
+    [
+      "Australia/Lord_Howe",
+      "2026-04-05T01:30:00+10:30",
+      "2026-04-04T15:00:00.000Z",
     ],
     ["UTC", "2020-01-01T00:00:00Z", "2020-01-01T00:00:00.000Z"],
     ["UTC", "2079-12-31T23:59:59.999Z", "2079-12-31T23:30:00.000Z"],

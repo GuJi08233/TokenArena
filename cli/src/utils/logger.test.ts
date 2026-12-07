@@ -1,5 +1,18 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { Logger } from "./logger";
+import { isValidLogLevel, Logger } from "./logger";
+
+describe("isValidLogLevel", () => {
+  it("accepts valid log levels and rejects invalid values", () => {
+    expect(isValidLogLevel("debug")).toBe(true);
+    expect(isValidLogLevel("info")).toBe(true);
+    expect(isValidLogLevel("warn")).toBe(true);
+    expect(isValidLogLevel("error")).toBe(true);
+    expect(isValidLogLevel("verbose")).toBe(false);
+    expect(isValidLogLevel("")).toBe(false);
+    expect(isValidLogLevel(undefined)).toBe(false);
+    expect(isValidLogLevel(123)).toBe(false);
+  });
+});
 
 describe("Logger", () => {
   afterEach(() => {

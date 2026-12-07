@@ -1,6 +1,9 @@
 import { execFileSync } from "node:child_process";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { readSqliteRowsReadonly } from "./sqlite";
+import {
+  readSqliteRowsReadonly,
+  resetSqliteReadonlyCacheForTests,
+} from "./sqlite";
 
 const { DatabaseSync, closeProbe } = vi.hoisted(() => ({
   DatabaseSync: vi.fn(),
@@ -14,6 +17,7 @@ vi.mock("../utils/command", async (importOriginal) => ({
 }));
 
 beforeEach(() => {
+  resetSqliteReadonlyCacheForTests();
   vi.stubEnv("TOKEN_ARENA_SQLITE3", "");
   // Model early Node versions that import successfully but ignore readOnly.
   DatabaseSync.mockImplementation(function OldDatabase(this: unknown) {
@@ -31,17 +35,20 @@ afterEach(() => {
   for (const [, args] of vi.mocked(execFileSync).mock.calls) {
     expect(args).toEqual([
       "-readonly",
+      "-cmd",
+      ".timeout 3000",
       "-json",
       "usage.db",
       expect.any(String),
     ]);
   }
+  resetSqliteReadonlyCacheForTests();
   vi.resetAllMocks();
   vi.unstubAllEnvs();
 });
 
 describe("read-only sqlite3 fallback", () => {
-  it("passes -readonly and uses the configured binary", async () => {
+  it("passes -readonly and -cmd .timeout 3000 and uses the configured binary", async () => {
     vi.stubEnv("TOKEN_ARENA_SQLITE3", "custom-sqlite3");
     vi.mocked(execFileSync).mockReturnValue('[{"value":42}]');
     expect(
@@ -49,7 +56,14 @@ describe("read-only sqlite3 fallback", () => {
     ).toEqual([{ value: 42 }]);
     expect(execFileSync).toHaveBeenCalledWith(
       "custom-sqlite3",
-      ["-readonly", "-json", "usage.db", "SELECT 42 AS value"],
+      [
+        "-readonly",
+        "-cmd",
+        ".timeout 3000",
+        "-json",
+        "usage.db",
+        "SELECT 42 AS value",
+      ],
       expect.any(Object),
     );
   });

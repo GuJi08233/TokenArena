@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { useTempDirs } from "../testing/temp-dir";
@@ -7,7 +7,7 @@ import { LetcodeParser } from "./letcode";
 const makeTempDir = useTempDirs();
 
 describe("LetcodeParser", () => {
-  it("parses completed provider telemetry and session messages", async () => {
+  it("parses completed provider telemetry and session messages and flags partial on malformed lines", async () => {
     const sessionsDir = makeTempDir("tokenarena-letcode-");
     mkdirSync(sessionsDir, { recursive: true });
 
@@ -85,6 +85,7 @@ describe("LetcodeParser", () => {
     const parser = new LetcodeParser(sessionsDir);
     const result = await parser.parse();
 
+    expect(result.partial).toBe(true);
     expect(result.buckets).toHaveLength(1);
     expect(result.buckets[0]).toMatchObject({
       source: "letcode",
@@ -165,6 +166,85 @@ describe("LetcodeParser", () => {
       reasoningTokens: 200 + 50,
       cachedTokens: 5000,
       totalTokens: 1300 + 5150 + 1150,
+    });
+  });
+
+  it("deduplicates overlapping symlinked roots without doubling sessionEvents and preserves distinct same-ms requests by logical_request_id/attempt", async () => {
+    const base = makeTempDir("tokenarena-letcode-roots-");
+    const realDir = join(base, "real");
+    const linkDir = join(base, "link");
+    mkdirSync(realDir, { recursive: true });
+    symlinkSync(realDir, linkDir);
+
+    const sessionId = "same-ms";
+    writeFileSync(
+      join(realDir, `${sessionId}.jsonl`),
+      [
+        JSON.stringify({
+          kind: "user_message",
+          session_id: sessionId,
+          timestamp_ms: 1_784_394_980_000,
+        }),
+        JSON.stringify({
+          kind: "llm_request_telemetry",
+          phase: "completed",
+          usage_completeness: "complete",
+          session_id: sessionId,
+          logical_request_id: "req-1",
+          attempt: 1,
+          timestamp_ms: 1_784_394_981_000,
+          model: "gpt-5.6-terra",
+          provider_input_tokens: 100,
+          provider_output_tokens: 20,
+          provider_total_tokens: 120,
+        }),
+        JSON.stringify({
+          kind: "llm_request_telemetry",
+          phase: "completed",
+          usage_completeness: "complete",
+          session_id: sessionId,
+          logical_request_id: "req-2",
+          attempt: 1,
+          timestamp_ms: 1_784_394_981_000,
+          model: "gpt-5.6-terra",
+          provider_input_tokens: 100,
+          provider_output_tokens: 20,
+          provider_total_tokens: 120,
+        }),
+        JSON.stringify({
+          kind: "llm_request_telemetry",
+          phase: "completed",
+          usage_completeness: "complete",
+          session_id: sessionId,
+          logical_request_id: "req-2",
+          attempt: 2,
+          timestamp_ms: 1_784_394_981_000,
+          model: "gpt-5.6-terra",
+          provider_input_tokens: 100,
+          provider_output_tokens: 20,
+          provider_total_tokens: 120,
+        }),
+        JSON.stringify({
+          kind: "assistant_message",
+          session_id: sessionId,
+          timestamp_ms: 1_784_394_982_000,
+        }),
+      ].join("\n"),
+      "utf-8",
+    );
+
+    const result = await new LetcodeParser([realDir, linkDir]).parse();
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]).toMatchObject({
+      inputTokens: 300,
+      outputTokens: 60,
+      totalTokens: 360,
+    });
+    expect(result.sessions).toHaveLength(1);
+    expect(result.sessions[0]).toMatchObject({
+      messageCount: 2,
+      userMessageCount: 1,
+      totalTokens: 360,
     });
   });
 

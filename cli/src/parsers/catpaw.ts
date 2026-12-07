@@ -8,22 +8,43 @@ import type {
   SessionEvent,
   TokenUsageEntry,
 } from "../domain/types";
-import { trimTrailingSeparators } from "../infrastructure/fs/utils";
 import {
   type SqliteQueryRows,
   withSqliteReadonlySession,
 } from "../infrastructure/sqlite";
 import { registerParser } from "./registry";
+import {
+  extractProjectLeaf,
+  parseOptionalTokenCount,
+  safeTimestamp,
+  safeTokenCount,
+} from "./shared/parsing-utils";
 import type { IParser, ParseCacheInputs, ToolDefinition } from "./types";
 
 const TOOL_ID = "catpaw";
 const TOOL_NAME = "CatPaw";
-const REQUIRED_CONVERSATION_ID = "__tokenarena_required_conversation_id";
-const REQUIRED_MESSAGE_TYPE = "__tokenarena_required_message_type";
-const REQUIRED_CONTENT = "__tokenarena_required_content";
-const REQUIRED_CREATE_TIME = "__tokenarena_required_create_time";
 
 type Row = Record<string, unknown>;
+type CatPawTableName = "t_conversations" | "t_ui_messages";
+
+interface CatPawTableSpec {
+  table: CatPawTableName;
+  required: readonly string[];
+  optional: readonly string[];
+}
+
+const CATPAW_TABLES: Record<CatPawTableName, CatPawTableSpec> = {
+  t_conversations: {
+    table: "t_conversations",
+    required: ["conversation_id"],
+    optional: ["parent_conversation_id", "workspace_id"],
+  },
+  t_ui_messages: {
+    table: "t_ui_messages",
+    required: ["conversation_id", "message_type", "content", "create_time"],
+    optional: ["id", "message_id"],
+  },
+};
 
 interface CatPawUsage {
   inputTokens: number;
@@ -67,31 +88,23 @@ function idText(value: unknown): string {
   return text(value);
 }
 
-function tokenCount(value: unknown): number {
-  if (typeof value !== "number" && typeof value !== "string") return 0;
-  if (typeof value === "string" && !value.trim()) return 0;
-  const count = Number(value);
-  return Number.isSafeInteger(count) && count >= 0 ? count : 0;
+function compareRowIds(left: unknown, right: unknown): number {
+  if (
+    typeof left === "number" &&
+    typeof right === "number" &&
+    Number.isFinite(left) &&
+    Number.isFinite(right)
+  ) {
+    return left - right;
+  }
+  return String(left ?? "").localeCompare(String(right ?? ""));
 }
 
-function toTimestamp(value: unknown): Date | null {
-  if (typeof value !== "number" && typeof value !== "string") return null;
-  let date: Date;
-  if (typeof value === "number") {
-    if (!Number.isFinite(value)) return null;
-    date = new Date(value < 1e12 ? value * 1000 : value);
-  } else {
-    const trimmed = value.trim();
-    if (!trimmed) return null;
-    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
-      const numeric = Number(trimmed);
-      if (!Number.isFinite(numeric)) return null;
-      date = new Date(numeric < 1e12 ? numeric * 1000 : numeric);
-    } else {
-      date = new Date(trimmed);
-    }
-  }
-  return Number.isNaN(date.getTime()) ? null : date;
+function missingColumnName(error: unknown): string | null {
+  const match = /no such column:\s*["'`]?([A-Za-z0-9_]+)["'`]?/i.exec(
+    (error as Error).message,
+  );
+  return match?.[1] ?? null;
 }
 
 function projectName(value: unknown): string {
@@ -101,10 +114,7 @@ function projectName(value: unknown): string {
     const separator = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
     if (separator > 0) path = path.slice(0, separator);
   }
-  return (
-    trimTrailingSeparators(path, "/\\").split(/[\\/]/).filter(Boolean).at(-1) ||
-    "unknown"
-  );
+  return extractProjectLeaf(path);
 }
 
 function parseContent(value: unknown): Row | null {
@@ -120,8 +130,8 @@ function parseContent(value: unknown): Row | null {
 
 function parseUsage(value: unknown): CatPawUsage | null {
   if (!isRecord(value)) return null;
-  const prompt = tokenCount(value.prompt_tokens);
-  const completion = tokenCount(value.completion_tokens);
+  const prompt = safeTokenCount(value.prompt_tokens);
+  const completion = safeTokenCount(value.completion_tokens);
   let inputTokens = prompt;
   let cachedTokens = 0;
 
@@ -131,13 +141,10 @@ function parseUsage(value: unknown): CatPawUsage | null {
   // wrapper emits a zero placeholder cache_read_tokens alongside a positive
   // OpenAI prompt_tokens_details.cached_tokens, prefer the populated detail.
   const explicitCacheRead =
-    value.cache_read_tokens !== undefined && value.cache_read_tokens !== null
-      ? tokenCount(value.cache_read_tokens)
-      : value.cacheReadTokens !== undefined && value.cacheReadTokens !== null
-        ? tokenCount(value.cacheReadTokens)
-        : null;
+    parseOptionalTokenCount(value.cache_read_tokens) ??
+    parseOptionalTokenCount(value.cacheReadTokens);
   const detailedCacheRead = isRecord(value.prompt_tokens_details)
-    ? tokenCount(value.prompt_tokens_details.cached_tokens)
+    ? safeTokenCount(value.prompt_tokens_details.cached_tokens)
     : null;
 
   if (
@@ -151,9 +158,8 @@ function parseUsage(value: unknown): CatPawUsage | null {
   }
 
   const cacheCreationTokens =
-    value.cache_write_tokens !== undefined && value.cache_write_tokens !== null
-      ? tokenCount(value.cache_write_tokens)
-      : tokenCount(value.cacheWriteTokens);
+    parseOptionalTokenCount(value.cache_write_tokens) ??
+    safeTokenCount(value.cacheWriteTokens);
   return {
     inputTokens,
     outputTokens: completion,
@@ -234,27 +240,69 @@ export class CatPawParser implements IParser {
   async parse(): Promise<ParseResult> {
     if (!this.isInstalled()) return { buckets: [], sessions: [] };
 
-    const conversationQuery = `SELECT *, conversation_id AS ${REQUIRED_CONVERSATION_ID} FROM t_conversations`;
-    const messageQuery = `SELECT *, conversation_id AS ${REQUIRED_CONVERSATION_ID},
-          message_type AS ${REQUIRED_MESSAGE_TYPE}, content AS ${REQUIRED_CONTENT},
-          create_time AS ${REQUIRED_CREATE_TIME} FROM t_ui_messages`;
     let conversationRows: Row[];
     let messageRows: Row[];
     try {
       const customQueryRows = this.customQueryRows;
       if (customQueryRows) {
-        conversationRows = await customQueryRows<Row>(
-          this.dbPath,
-          conversationQuery,
-        );
-        messageRows = await customQueryRows<Row>(this.dbPath, messageQuery);
+        const readCustomTable = async (
+          spec: CatPawTableSpec,
+        ): Promise<Row[]> => {
+          const optionalCols = [...spec.optional];
+          while (true) {
+            const cols = [...spec.required, ...optionalCols];
+            try {
+              return await customQueryRows<Row>(
+                this.dbPath,
+                `SELECT ${cols.join(", ")} FROM ${spec.table}`,
+              );
+            } catch (error) {
+              const missing = missingColumnName(error);
+              if (missing) {
+                const optIndex = optionalCols.indexOf(missing);
+                if (optIndex >= 0) {
+                  optionalCols.splice(optIndex, 1);
+                  continue;
+                }
+              }
+              throw error;
+            }
+          }
+        };
+        conversationRows = await readCustomTable(CATPAW_TABLES.t_conversations);
+        messageRows = await readCustomTable(CATPAW_TABLES.t_ui_messages);
       } else {
         ({ conversationRows, messageRows } = await withSqliteReadonlySession(
           this.dbPath,
-          (session) => ({
-            conversationRows: session.query<Row>(conversationQuery),
-            messageRows: session.query<Row>(messageQuery),
-          }),
+          (session) => {
+            const readSessionTable = (spec: CatPawTableSpec): Row[] => {
+              const info = session.query<Row>(
+                `PRAGMA table_info(${spec.table})`,
+              );
+              const available = new Set(
+                info.map((col) => text(col.name)).filter(Boolean),
+              );
+              if (available.size === 0) {
+                throw new Error(`no such table: ${spec.table}`);
+              }
+              for (const requiredCol of spec.required) {
+                if (!available.has(requiredCol)) {
+                  throw new Error(`no such column: ${requiredCol}`);
+                }
+              }
+              const cols = [
+                ...spec.required,
+                ...spec.optional.filter((col) => available.has(col)),
+              ];
+              return session.query<Row>(
+                `SELECT ${cols.join(", ")} FROM ${spec.table}`,
+              );
+            };
+            return {
+              conversationRows: readSessionTable(CATPAW_TABLES.t_conversations),
+              messageRows: readSessionTable(CATPAW_TABLES.t_ui_messages),
+            };
+          },
         ));
       }
     } catch (error) {
@@ -290,19 +338,18 @@ export class CatPawParser implements IParser {
     let partial = false;
     const sortedRows = messageRows
       .map((row, index) => {
-        const timestamp = toTimestamp(row.create_time);
+        const timestamp = safeTimestamp(row.create_time);
         return {
           row,
           index,
           timestamp,
           at: timestamp?.getTime() ?? 0,
-          rowId: Number(row.id ?? 0),
         };
       })
       .sort(
         (left, right) =>
           left.at - right.at ||
-          left.rowId - right.rowId ||
+          compareRowIds(left.row.id, right.row.id) ||
           left.index - right.index,
       );
 

@@ -20,8 +20,24 @@ import { normalizeTiming } from "./shared/antigravity-meta";
 import type { FileParseCache, IParser, ToolDefinition } from "./types";
 
 const TOOL_ID = "codex";
-const DEFAULT_DATA_DIR = join(homedir(), ".codex", "sessions");
-const DEFAULT_ARCHIVE_DIR = join(homedir(), ".codex", "archived_sessions");
+
+function getDefaultCodexDirs(env: NodeJS.ProcessEnv = process.env): {
+  dataDir: string;
+  archiveDir: string;
+} {
+  const rawHome = env.CODEX_HOME?.trim();
+  const base = rawHome
+    ? rawHome === "~"
+      ? homedir()
+      : rawHome.startsWith("~/") || rawHome.startsWith("~\\")
+        ? join(homedir(), rawHome.slice(2))
+        : rawHome
+    : join(homedir(), ".codex");
+  return {
+    dataDir: join(base, "sessions"),
+    archiveDir: join(base, "archived_sessions"),
+  };
+}
 
 interface Usage {
   input: number;
@@ -203,9 +219,24 @@ export function resolveCodexProject(payload?: CodexEvent["payload"]): string {
   return normalized?.split("/").filter(Boolean).pop() || "unknown";
 }
 
-function readRollout(path: string): Rollout | null {
-  const content = readFileSafe(path);
-  if (!content) return null;
+interface ReadRolloutResult {
+  rollout: Rollout | null;
+  partial: boolean;
+  incomplete: boolean;
+}
+
+function readRollout(path: string): ReadRolloutResult {
+  const rawContent = readFileSafe(path);
+  if (rawContent === null) {
+    const missing = !existsSync(path);
+    return { rollout: null, partial: !missing, incomplete: !missing };
+  }
+  const content = rawContent.startsWith("\uFEFF")
+    ? rawContent.slice(1)
+    : rawContent;
+  if (!content) {
+    return { rollout: null, partial: false, incomplete: false };
+  }
   const tokens: TokenEvent[] = [];
   const prompts: Rollout["prompts"] = [];
   let rootMeta: CodexEvent | null = null;
@@ -215,6 +246,7 @@ function readRollout(path: string): Rollout | null {
   let line = 0;
   let maxOrdinal: number | null = null;
   let start = 0;
+  let partial = false;
   const contentLength = content.length;
   // Lightweight per-rollout request timer modeled on cc-switch's RequestTimer.
   let lastBoundaryMs: number | null = null;
@@ -234,7 +266,12 @@ function readRollout(path: string): Rollout | null {
     line++;
     if (!text.trim()) continue;
     try {
-      const event = JSON.parse(text) as CodexEvent;
+      const parsed: unknown = JSON.parse(text);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        partial = true;
+        continue;
+      }
+      const event = parsed as CodexEvent;
       if (
         typeof event.ordinal === "number" &&
         Number.isSafeInteger(event.ordinal) &&
@@ -378,7 +415,8 @@ function readRollout(path: string): Rollout | null {
         ...(timing.ttftMs !== undefined ? { ttftMs: timing.ttftMs } : {}),
       });
     } catch {
-      // 活跃日志的末行可能尚未写完；其他损坏行也不会阻塞后续记录。
+      // 活跃日志的末行可能尚未写完；标记 partial 避免写入缓存或覆盖远端快照。
+      partial = true;
     }
   }
   const meta = rootMeta?.payload;
@@ -389,29 +427,33 @@ function readRollout(path: string): Rollout | null {
     meta?.source?.subagent?.thread_spawn?.parent_thread_id,
   );
   return {
-    path,
-    threadId,
-    sessionId: threadId ? `codex:${threadId}` : `codex-file:${path}`,
-    project: resolveCodexProject(meta),
-    parentId: forkedFrom || spawnedFrom,
-    parentConflict: Boolean(
-      forkedFrom && spawnedFrom && forkedFrom !== spawnedFrom,
-    ),
-    forkOrdinalExclusive:
-      typeof meta?.forked_from_ordinal_exclusive === "number" &&
-      Number.isSafeInteger(meta.forked_from_ordinal_exclusive) &&
-      meta.forked_from_ordinal_exclusive > 0
-        ? meta.forked_from_ordinal_exclusive
-        : null,
-    maxOrdinal,
-    rootTimestampOrder: timestampOrder(
-      rootMeta?.timestamp,
-      readTimestamp(rootMeta?.timestamp),
-    ),
-    latestTimestampOrder,
-    minLineTimestampOrder,
-    tokens,
-    prompts,
+    rollout: {
+      path,
+      threadId,
+      sessionId: threadId ? `codex:${threadId}` : `codex-file:${path}`,
+      project: resolveCodexProject(meta),
+      parentId: forkedFrom || spawnedFrom,
+      parentConflict: Boolean(
+        forkedFrom && spawnedFrom && forkedFrom !== spawnedFrom,
+      ),
+      forkOrdinalExclusive:
+        typeof meta?.forked_from_ordinal_exclusive === "number" &&
+        Number.isSafeInteger(meta.forked_from_ordinal_exclusive) &&
+        meta.forked_from_ordinal_exclusive > 0
+          ? meta.forked_from_ordinal_exclusive
+          : null,
+      maxOrdinal,
+      rootTimestampOrder: timestampOrder(
+        rootMeta?.timestamp,
+        readTimestamp(rootMeta?.timestamp),
+      ),
+      latestTimestampOrder,
+      minLineTimestampOrder,
+      tokens,
+      prompts,
+    },
+    partial,
+    incomplete: false,
   };
 }
 
@@ -576,23 +618,31 @@ function deserializeRollout(cached: CachedCodexRollout): Rollout {
 
 export class CodexParser implements IParser {
   readonly tool: ToolDefinition;
-  private readonly dataDirs: string[];
+  private readonly explicitDataDirs?: string[];
 
-  constructor(
-    dataDir = DEFAULT_DATA_DIR,
-    archiveDir = dataDir === DEFAULT_DATA_DIR ? DEFAULT_ARCHIVE_DIR : undefined,
-  ) {
-    this.dataDirs = archiveDir ? [dataDir, archiveDir] : [dataDir];
-    this.tool = { id: TOOL_ID, name: "Codex CLI", dataDir };
+  constructor(dataDir?: string, archiveDir?: string) {
+    if (dataDir !== undefined) {
+      this.explicitDataDirs = archiveDir ? [dataDir, archiveDir] : [dataDir];
+      this.tool = { id: TOOL_ID, name: "Codex CLI", dataDir };
+    } else {
+      const defaults = getDefaultCodexDirs();
+      this.tool = { id: TOOL_ID, name: "Codex CLI", dataDir: defaults.dataDir };
+    }
+  }
+
+  private getDataDirs(): string[] {
+    if (this.explicitDataDirs) return this.explicitDataDirs;
+    const { dataDir, archiveDir } = getDefaultCodexDirs();
+    return [dataDir, archiveDir];
   }
 
   isInstalled(): boolean {
-    return this.dataDirs.some((directory) => existsSync(directory));
+    return this.getDataDirs().some((directory) => existsSync(directory));
   }
 
   /** The same list `parse()` reads, so the two can never drift apart. */
   listSourceFiles(): string[] {
-    return [...new Set(this.dataDirs.flatMap(findJsonlFiles))].sort();
+    return [...new Set(this.getDataDirs().flatMap(findJsonlFiles))].sort();
   }
 
   async parse(): Promise<ParseResult> {
@@ -610,6 +660,8 @@ export class CodexParser implements IParser {
     const threadIndex = new Map<string, Thread>();
     const files = this.listSourceFiles();
     const activeCacheKeys = fileCache ? new Set<string>(files) : null;
+    let partial = false;
+    let incomplete = false;
 
     for (const path of files) {
       let file: Rollout | null = null;
@@ -619,13 +671,19 @@ export class CodexParser implements IParser {
         if (cached) {
           file = deserializeRollout(cached);
         } else {
-          file = readRollout(path);
-          if (file) {
+          const read = readRollout(path);
+          if (read.partial) partial = true;
+          if (read.incomplete) incomplete = true;
+          file = read.rollout;
+          if (file && !read.partial && !read.incomplete) {
             fileCache.set(path, fingerprint, serializeRollout(file));
           }
         }
       } else {
-        file = readRollout(path);
+        const read = readRollout(path);
+        if (read.partial) partial = true;
+        if (read.incomplete) incomplete = true;
+        file = read.rollout;
       }
       if (!file) continue;
       let thread = threads.get(file.sessionId);
@@ -695,7 +753,7 @@ export class CodexParser implements IParser {
           // 亚毫秒）会让父最大时间戳显得略早于截止点。fork 元数据带有
           // forked_from_ordinal_exclusive 时，按父线程记录的 ordinal
           // 核验覆盖范围；ordinal 允许跳号，也可能分布在多个 rollout 文件。
-          // 旧格式日志没有 ordinal 时回退到时间戳容差（1 秒）。
+          // 旧格式日志没有 ordinal 时回退到时间戳容差（1 秒 = 1_000_000_000ns）。
           const parentMaxOrdinal = parent
             ? parent.files.reduce<number | null>(
                 (max, rollout) =>
@@ -710,11 +768,7 @@ export class CodexParser implements IParser {
             ? file.forkOrdinalExclusive !== null && parentMaxOrdinal !== null
               ? parentMaxOrdinal >= file.forkOrdinalExclusive - 1
               : cutoff !== null &&
-                // 父最大时间戳落后不超过 1 秒，或父内容完全早于截止点
-                // 且父最早行时间戳也早于截止点（父在截止前已停止写入）。
-                (parent.latestTimestampOrder >= cutoff - 1_000_000n ||
-                  (parent.minLineTimestampOrder !== null &&
-                    parent.minLineTimestampOrder < cutoff))
+                parent.latestTimestampOrder >= cutoff - 1_000_000_000n
             : false;
           if (
             file.parentConflict ||
@@ -836,6 +890,8 @@ export class CodexParser implements IParser {
       return {
         buckets: aggregateToBuckets(entries),
         sessions: extractSessions(sessionEvents, entries),
+        ...(partial ? { partial: true } : {}),
+        ...(incomplete ? { incomplete: true } : {}),
       };
     }
 
@@ -878,6 +934,7 @@ export class CodexParser implements IParser {
         keptEntries.filter((entry) => !withheldSessionIds.has(entry.sessionId)),
       ),
       partial: true,
+      ...(incomplete ? { incomplete: true } : {}),
     };
   }
 }

@@ -347,4 +347,81 @@ describe("QoderCliParser", () => {
     expect(result.buckets).toEqual([]);
     expect(result.sessions).toEqual([]);
   });
+
+  it("extracts Windows cwd leaf from manifest, flags partial on corrupt transcript/manifest, and distinguishes IDE-only projects in isInstalled()", async () => {
+    const root = makeTempDir("tokenarena-qoder-edge-");
+    const projectsDir = join(root, "projects");
+    const runsDir = join(root, "runs");
+    const ideDir = join(projectsDir, "-Users-dev-ideonly");
+    mkdirSync(ideDir, { recursive: true });
+    writeFileSync(
+      join(ideDir, "ide.jsonl"),
+      JSON.stringify({
+        type: "user",
+        timestamp: "2026-07-24T10:00:00.000Z",
+        entrypoint: "acp",
+      }),
+      "utf-8",
+    );
+
+    const ideOnlyParser = new QoderCliParser(
+      projectsDir,
+      join(root, "missing-logs"),
+      join(root, "missing-runs"),
+    );
+    expect(ideOnlyParser.isInstalled()).toBe(false);
+
+    // Add CLI transcript with a corrupt line + two runs with Windows cwd and corrupt manifest
+    writeFileSync(
+      join(ideDir, "cli.jsonl"),
+      [
+        JSON.stringify({
+          type: "user",
+          timestamp: "2026-07-24T10:00:00.000Z",
+          entrypoint: "cli",
+          message: { role: "user", content: "hi" },
+        }),
+        "{broken",
+      ].join("\n"),
+      "utf-8",
+    );
+    expect(ideOnlyParser.isInstalled()).toBe(true);
+
+    for (const [runId, used, ts, manifestText] of [
+      [
+        "run-1",
+        50,
+        "2026-07-24T09:00:00.000Z",
+        JSON.stringify({ run_id: "run-1", cwd: "C:\\work\\WinQoder\\" }),
+      ],
+      [
+        "run-2",
+        80,
+        "2026-07-24T09:05:00.000Z",
+        JSON.stringify({ run_id: "run-2", cwd: "C:\\work\\WinQoder\\" }),
+      ],
+    ] as const) {
+      const runPath = join(runsDir, runId);
+      mkdirSync(runPath, { recursive: true });
+      writeFileSync(join(runPath, "manifest.json"), manifestText, "utf-8");
+      writeFileSync(
+        join(runPath, "qodercli.log"),
+        `${ts} INFO quota/usage response: ${JSON.stringify({ userQuota: { used } })}\n`,
+        "utf-8",
+      );
+    }
+
+    const result = await new QoderCliParser(
+      projectsDir,
+      join(root, "missing-logs"),
+      runsDir,
+    ).parse();
+    expect(result.partial).toBe(true);
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]).toMatchObject({
+      project: "WinQoder",
+      inputTokens: 30,
+      totalTokens: 30,
+    });
+  });
 });

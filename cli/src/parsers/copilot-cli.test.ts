@@ -312,4 +312,72 @@ describe("CopilotCliParser", () => {
     expect(result.sessions).toHaveLength(1);
     expect(result.sessions[0].messageCount).toBe(2);
   });
+
+  it("preserves currentProject on context-less session.resume, updates when context is provided, and handles Windows paths", async () => {
+    const sessionDir = join(testDir, "session-resume-project");
+    mkdirSync(sessionDir);
+
+    writeEventsFile(sessionDir, [
+      {
+        type: "session.start",
+        timestamp: "2026-01-01T00:00:00Z",
+        data: { context: { gitRoot: "C:\\Users\\dev\\alpha-repo\\" } },
+      },
+      { type: "session.resume", timestamp: "2026-01-01T00:05:00Z" },
+      {
+        type: "session.resume",
+        timestamp: "2026-01-01T00:06:00Z",
+        data: { context: {} },
+      },
+      {
+        type: "session.shutdown",
+        timestamp: "2026-01-01T00:10:00Z",
+        data: {
+          modelMetrics: {
+            "gpt-5": { usage: { inputTokens: 100, outputTokens: 20 } },
+          },
+        },
+      },
+      {
+        type: "session.resume",
+        timestamp: "2026-01-01T00:35:00Z",
+        data: { context: { cwd: "D:\\work\\beta-repo\\" } },
+      },
+      {
+        type: "session.shutdown",
+        timestamp: "2026-01-01T00:40:00Z",
+        data: {
+          modelMetrics: {
+            "gpt-5": { usage: { inputTokens: 150, outputTokens: 30 } },
+          },
+        },
+      },
+      {
+        type: "session.shutdown",
+        timestamp: "1999-01-01T00:00:00Z",
+        data: {
+          modelMetrics: {
+            "gpt-5": { usage: { inputTokens: 999, outputTokens: 999 } },
+          },
+        },
+      },
+    ]);
+
+    const result = await parser.parse();
+    expect(result.buckets).toHaveLength(2);
+    expect(
+      result.buckets.find((b) => b.project === "alpha-repo"),
+    ).toMatchObject({
+      inputTokens: 100,
+      outputTokens: 20,
+      totalTokens: 120,
+    });
+    expect(result.buckets.find((b) => b.project === "beta-repo")).toMatchObject(
+      {
+        inputTokens: 50,
+        outputTokens: 10,
+        totalTokens: 60,
+      },
+    );
+  });
 });

@@ -358,4 +358,56 @@ describe("QoderCnParser", () => {
       createHash("sha256").update("session-real").digest("hex").slice(0, 16),
     );
   });
+
+  it("sets partial on invalid token counts, rejects <=0 timestamps, and drops unidentified chunk when 2+ identified requests exist", async () => {
+    const configDir = makeTempDir();
+    writeJsonl(configDir, "host-project/session-edge.jsonl", [
+      // Invalid negative token count -> must set partial: true
+      assistant({
+        uuid: "bad-count",
+        messageId: "msg-bad",
+        requestId: "req-bad",
+        usage: { input_tokens: -5, output_tokens: 10 },
+      }),
+      // Zero timestamp -> ignored
+      {
+        type: "assistant",
+        uuid: "zero-ts",
+        requestId: "req-zero",
+        timestamp: 0,
+        message: {
+          id: "msg-zero",
+          model: "qwen3-coder-plus",
+          usage: { input_tokens: 999, output_tokens: 1 },
+        },
+      },
+      // Same messageId with 1 unidentified chunk + 2 identified requests
+      assistant({
+        uuid: "u-anon",
+        messageId: "msg-multi",
+        requestId: "",
+        usage: { input_tokens: 50, output_tokens: 5 },
+      }),
+      assistant({
+        uuid: "u-req1",
+        messageId: "msg-multi",
+        requestId: "req-1",
+        stopReason: "tool_use",
+        usage: { input_tokens: 100, output_tokens: 20 },
+      }),
+      assistant({
+        uuid: "u-req2",
+        messageId: "msg-multi",
+        requestId: "req-2",
+        stopReason: "end_turn",
+        usage: { input_tokens: 200, output_tokens: 30 },
+      }),
+    ]);
+
+    const result = await new QoderCnParser(configDir).parse();
+    expect(result.partial).toBe(true);
+    expect(result.buckets).toHaveLength(1);
+    // Only req-1 (120) + req-2 (230) = 350; unidentified chunk (55) is dropped!
+    expect(result.buckets[0]?.totalTokens).toBe(350);
+  });
 });

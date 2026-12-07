@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { dirname, join } from "node:path";
 import { aggregateToBuckets } from "../domain/aggregator";
 import { extractSessions } from "../domain/session-extractor";
 import type {
@@ -8,8 +8,13 @@ import type {
   SessionEvent,
   TokenUsageEntry,
 } from "../domain/types";
-import { readSqliteRowsReadonly } from "../infrastructure/sqlite";
+import { withSqliteReadonlySession } from "../infrastructure/sqlite";
 import { registerParser } from "./registry";
+import {
+  extractProjectLeaf,
+  parseOptionalTokenCount,
+  safeTimestamp,
+} from "./shared/parsing-utils";
 import type { IParser, ParseCacheInputs, ToolDefinition } from "./types";
 
 const TOOL_ID = "crush";
@@ -19,23 +24,39 @@ const DEFAULT_HOME_DIR = join(homedir(), ".local", "share", "crush");
 const PROJECTS_FILE = "projects.json";
 const DB_FILENAME = "crush.db";
 
+const SESSIONS_QUERY = `SELECT
+      id,
+      parent_session_id as parentSessionId,
+      prompt_tokens as promptTokens,
+      completion_tokens as completionTokens,
+      updated_at as updatedAt
+      FROM sessions`;
+
+const MESSAGES_QUERY = `SELECT
+      session_id as sessionId,
+      role,
+      model,
+      created_at as createdAt
+      FROM messages
+      WHERE role IN ('user', 'assistant')`;
+
 interface CrushProject {
   path?: unknown;
   data_dir?: unknown;
 }
 interface CrushSessionRow {
-  id: string;
-  parentSessionId: string | null;
-  promptTokens: number | null;
-  completionTokens: number | null;
-  updatedAt: number | null;
+  id: unknown;
+  parentSessionId: unknown;
+  promptTokens: unknown;
+  completionTokens: unknown;
+  updatedAt: unknown;
 }
 
 interface CrushMessageRow {
-  sessionId: string;
-  role: string;
-  model: string | null;
-  createdAt: number | null;
+  sessionId: unknown;
+  role: unknown;
+  model: unknown;
+  createdAt: unknown;
 }
 
 function getCrushHomeDirs(env: NodeJS.ProcessEnv = process.env): string[] {
@@ -50,9 +71,17 @@ function getCrushHomeDirs(env: NodeJS.ProcessEnv = process.env): string[] {
   return Array.from(new Set(dirs));
 }
 
-function asNonNegativeNumber(value: unknown): number | null {
-  const n = Number(value);
-  return Number.isFinite(n) && n >= 0 ? n : null;
+function getCrushProjectsFiles(
+  resolveHomeDirs: () => string[] = getCrushHomeDirs,
+): string[] {
+  const files: string[] = [];
+  for (const homeDir of resolveHomeDirs()) {
+    const projectsPath = join(homeDir, PROJECTS_FILE);
+    if (existsSync(projectsPath)) {
+      files.push(projectsPath);
+    }
+  }
+  return files;
 }
 
 function readProjectsFile(path: string): CrushProject[] {
@@ -139,25 +168,22 @@ export function resolveCrushProjectName(
   indexedProjectPath?: string,
 ): string {
   if (indexedProjectPath) {
-    const trimmed = indexedProjectPath.replace(/[\\/]+$/, "");
-    const leaf = basename(trimmed);
-    if (leaf && !/^[A-Za-z]:$/.test(leaf)) {
+    const leaf = extractProjectLeaf(indexedProjectPath, "");
+    if (leaf) {
       return leaf;
     }
   }
 
   const dataDir = dirname(dbPath);
-  const dataDirName = basename(dataDir);
+  const dataDirName = extractProjectLeaf(dataDir, "");
   if (dataDirName === ".crush") {
-    const parentName = basename(dirname(dataDir));
-    if (parentName && !/^[A-Za-z]:$/.test(parentName)) {
+    const parentName = extractProjectLeaf(dirname(dataDir), "");
+    if (parentName) {
       return parentName;
     }
   }
 
-  return dataDirName && !/^[A-Za-z]:$/.test(dataDirName)
-    ? dataDirName
-    : "unknown";
+  return dataDirName || "unknown";
 }
 
 export class CrushParser implements IParser {
@@ -174,6 +200,7 @@ export class CrushParser implements IParser {
     ) => Promise<unknown[]>,
     private readonly resolveProjectMap: () => Map<string, string> = () =>
       getCrushProjectMap(),
+    private readonly resolveHomeDirs: () => string[] = getCrushHomeDirs,
   ) {
     this.tool = {
       id: TOOL_ID,
@@ -215,8 +242,11 @@ export class CrushParser implements IParser {
   }
 
   listCacheInputs(): ParseCacheInputs {
+    const files = getCrushProjectsFiles(this.resolveHomeDirs);
+    const sqliteDbs = this.resolveDbPaths().filter((path) => existsSync(path));
     return {
-      sqliteDbs: this.resolveDbPaths().filter((path) => existsSync(path)),
+      ...(files.length > 0 ? { files } : {}),
+      sqliteDbs,
     };
   }
 
@@ -227,44 +257,86 @@ export class CrushParser implements IParser {
     entries: TokenUsageEntry[];
     sessionEvents: SessionEvent[];
   }> {
-    const rows = await this.querySessions(dbPath);
-    const messages = await this.queryMessages(dbPath);
+    const { rows, messages } = this.queryRows
+      ? {
+          rows: (await this.queryRows(
+            dbPath,
+            SESSIONS_QUERY,
+          )) as CrushSessionRow[],
+          messages: (await this.queryRows(
+            dbPath,
+            MESSAGES_QUERY,
+          )) as CrushMessageRow[],
+        }
+      : await withSqliteReadonlySession(dbPath, (session) => ({
+          rows: session.query<CrushSessionRow>(SESSIONS_QUERY),
+          messages: session.query<CrushMessageRow>(MESSAGES_QUERY),
+        }));
 
     const project = resolveCrushProjectName(dbPath, projectMap.get(dbPath));
 
     const modelBySession = new Map<string, string>();
-    const lastAssistantAtBySession = new Map<string, number>();
+    const lastAssistantAtBySession = new Map<string, Date>();
+    const sessionsWithMessageEvents = new Set<string>();
+    const entries: TokenUsageEntry[] = [];
+    const sessionEvents: SessionEvent[] = [];
+
     for (const message of messages) {
-      if (message.role !== "assistant") continue;
-      if (message.model) {
-        modelBySession.set(message.sessionId, message.model);
+      const sessionId =
+        typeof message.sessionId === "string" && message.sessionId.trim()
+          ? message.sessionId
+          : null;
+      if (!sessionId) continue;
+
+      const role =
+        message.role === "user" || message.role === "assistant"
+          ? message.role
+          : null;
+      if (!role) continue;
+
+      const createdAt = safeTimestamp(message.createdAt);
+      if (createdAt) {
+        sessionsWithMessageEvents.add(sessionId);
+        sessionEvents.push({
+          sessionId,
+          source: TOOL_ID,
+          project,
+          timestamp: createdAt,
+          role,
+        });
       }
-      const createdAt = asNonNegativeNumber(message.createdAt);
-      if (createdAt !== null) {
-        const current = lastAssistantAtBySession.get(message.sessionId);
-        if (current === undefined || createdAt >= current) {
-          lastAssistantAtBySession.set(message.sessionId, createdAt);
+
+      if (role !== "assistant") continue;
+      if (typeof message.model === "string" && message.model.trim()) {
+        modelBySession.set(sessionId, message.model.trim());
+      }
+      if (createdAt) {
+        const current = lastAssistantAtBySession.get(sessionId);
+        if (current === undefined || createdAt.getTime() >= current.getTime()) {
+          lastAssistantAtBySession.set(sessionId, createdAt);
         }
       }
     }
 
-    const entries: TokenUsageEntry[] = [];
-    const sessionEvents: SessionEvent[] = [];
-
     for (const row of rows) {
-      const updatedAt = asNonNegativeNumber(row.updatedAt);
-      if (updatedAt !== null) {
+      const sessionId =
+        typeof row.id === "string" && row.id.trim() ? row.id : null;
+      if (!sessionId) continue;
+
+      const updatedAt = safeTimestamp(row.updatedAt);
+      if (updatedAt && !sessionsWithMessageEvents.has(sessionId)) {
         sessionEvents.push({
-          sessionId: row.id,
+          sessionId,
           source: TOOL_ID,
           project,
-          timestamp: new Date(updatedAt * 1000),
+          timestamp: updatedAt,
           role: "assistant",
         });
       }
 
-      const promptTokens = asNonNegativeNumber(row.promptTokens) ?? 0;
-      const completionTokens = asNonNegativeNumber(row.completionTokens) ?? 0;
+      const promptTokens = parseOptionalTokenCount(row.promptTokens) ?? 0;
+      const completionTokens =
+        parseOptionalTokenCount(row.completionTokens) ?? 0;
       if (promptTokens === 0 && completionTokens === 0) continue;
 
       // Crush stores per-session snapshot counters, not a per-turn ledger:
@@ -273,14 +345,13 @@ export class CrushParser implements IParser {
       // overwritten after every request, with no breakdown of reasoning or
       // cache buckets. Attribute the snapshot to the session's last activity
       // so the 30-minute bucket lands where the session actually ended.
-      const lastAssistantAt = lastAssistantAtBySession.get(row.id);
-      const timestamp = new Date((lastAssistantAt ?? updatedAt ?? 0) * 1000);
-      if (Number.isNaN(timestamp.getTime())) continue;
+      const timestamp = lastAssistantAtBySession.get(sessionId) ?? updatedAt;
+      if (!timestamp) continue;
 
       entries.push({
-        sessionId: row.id,
+        sessionId,
         source: TOOL_ID,
-        model: modelBySession.get(row.id) || "unknown",
+        model: modelBySession.get(sessionId) || "unknown",
         project,
         timestamp,
         inputTokens: promptTokens,
@@ -291,39 +362,6 @@ export class CrushParser implements IParser {
     }
 
     return { entries, sessionEvents };
-  }
-
-  private async runQuery<T>(dbPath: string, query: string): Promise<T[]> {
-    if (this.queryRows) {
-      return (await this.queryRows(dbPath, query)) as T[];
-    }
-    return readSqliteRowsReadonly<T>(dbPath, query);
-  }
-
-  private async querySessions(dbPath: string): Promise<CrushSessionRow[]> {
-    return this.runQuery<CrushSessionRow>(
-      dbPath,
-      `SELECT
-      id,
-      parent_session_id as parentSessionId,
-      prompt_tokens as promptTokens,
-      completion_tokens as completionTokens,
-      updated_at as updatedAt
-      FROM sessions`,
-    );
-  }
-
-  private async queryMessages(dbPath: string): Promise<CrushMessageRow[]> {
-    return this.runQuery<CrushMessageRow>(
-      dbPath,
-      `SELECT
-      session_id as sessionId,
-      role,
-      model,
-      created_at as createdAt
-      FROM messages
-      WHERE role IN ('user', 'assistant')`,
-    );
   }
 }
 

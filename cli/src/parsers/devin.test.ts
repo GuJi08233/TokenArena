@@ -401,4 +401,93 @@ describe("DevinParser", () => {
     }).parse();
     expect(result.buckets[0].project).toBe("DbProject");
   });
+
+  it("updates request metrics for progressive/streaming nodes with the same request_id in the same session", async () => {
+    const { parser } = databaseParser(
+      [
+        {
+          id: "s-stream",
+          working_directory: "/work/StreamApp",
+          last_activity_at: at / 1000,
+        },
+      ],
+      [
+        {
+          session_id: "s-stream",
+          chat_message: {
+            role: "user",
+            message_id: "u-1",
+            metadata: { created_at: new Date(at - 2000).toISOString() },
+          },
+          created_at: (at - 2000) / 1000,
+        },
+        // Early streaming node without final metrics
+        {
+          session_id: "s-stream",
+          chat_message: assistant("req-stream-1", {
+            metrics: {
+              input_tokens: 100,
+              output_tokens: 5,
+              cache_read_tokens: 0,
+              cache_creation_tokens: 0,
+            },
+          }),
+          created_at: at / 1000,
+        },
+        // Final node with the same request_id and larger cumulative metrics
+        {
+          session_id: "s-stream",
+          chat_message: assistant("req-stream-1", {
+            metrics: {
+              input_tokens: 100,
+              output_tokens: 250,
+              cache_read_tokens: 50,
+              cache_creation_tokens: 25,
+            },
+          }),
+          created_at: (at + 1000) / 1000,
+        },
+      ],
+    );
+
+    const result = await parser.parse();
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]).toMatchObject({
+      project: "StreamApp",
+      inputTokens: 100,
+      outputTokens: 250,
+      cachedTokens: 50,
+      cacheCreationTokens: 25,
+      totalTokens: 425,
+    });
+    expect(result.sessions).toHaveLength(1);
+    expect(result.sessions[0]).toMatchObject({
+      userMessageCount: 1,
+      messageCount: 2,
+      totalTokens: 425,
+    });
+  });
+
+  it("never emits 1970-01-01 when session updatedAt is 0 and node timestamps are absent", async () => {
+    const { parser } = databaseParser(
+      [
+        {
+          id: "s-no-ts",
+          working_directory: "/work/NoTs",
+          last_activity_at: 0,
+        },
+      ],
+      [
+        {
+          session_id: "s-no-ts",
+          chat_message: assistant("req-no-ts", { created_at: undefined }),
+          created_at: null,
+        },
+      ],
+    );
+
+    const result = await parser.parse();
+    expect(result.buckets).toEqual([]);
+    expect(result.sessions).toEqual([]);
+  });
 });

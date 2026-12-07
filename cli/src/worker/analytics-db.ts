@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import type { SessionMetadata, TokenBucket } from "../domain/types";
+import { restrictToOwner } from "../infrastructure/fs/private-files";
 import { ensureAppDirs, getStateDir } from "../infrastructure/runtime/paths";
 import { withSuppressedSqliteWarning } from "../infrastructure/sqlite";
 import type { ToolDefinition } from "../parsers/types";
@@ -249,8 +250,8 @@ export async function writeDesktopAnalyticsDb(
   let inTx = false;
 
   try {
-    db.exec("PRAGMA journal_mode = WAL;");
     db.exec("PRAGMA busy_timeout = 5000;");
+    db.exec("PRAGMA journal_mode = WAL;");
     db.exec("PRAGMA synchronous = NORMAL;");
 
     db.exec("BEGIN IMMEDIATE;");
@@ -268,10 +269,7 @@ export async function writeDesktopAnalyticsDb(
       // Fresh database has no meta table yet.
     }
 
-    if (
-      existingSchemaVersion !== null &&
-      existingSchemaVersion !== ANALYTICS_SCHEMA_VERSION
-    ) {
+    if (existingSchemaVersion !== ANALYTICS_SCHEMA_VERSION) {
       db.exec(`
         DROP TABLE IF EXISTS meta;
         DROP TABLE IF EXISTS tools;
@@ -427,6 +425,9 @@ export async function writeDesktopAnalyticsDb(
     throw err;
   } finally {
     db.close();
+    restrictToOwner(dbPath);
+    restrictToOwner(`${dbPath}-wal`);
+    restrictToOwner(`${dbPath}-shm`);
   }
 
   return {

@@ -391,4 +391,99 @@ describe("KimiCodeParser", () => {
       model: "unknown",
     });
   });
+
+  it("handles null entries in workspaces.json, falls back to kimi.json, scans all agents/*/wire.jsonl, and guards latency/placeholder fields", async () => {
+    const rootDir = makeTempDir("tokenarena-kimi-hardening-");
+    const sessionsDir = join(rootDir, "sessions");
+    const mainDir = join(sessionsDir, "wd_1", "sess-1", "agents", "main");
+    const subDir = join(sessionsDir, "wd_1", "sess-1", "agents", "subagent-1");
+    mkdirSync(mainDir, { recursive: true });
+    mkdirSync(subDir, { recursive: true });
+
+    writeFileSync(
+      join(rootDir, "workspaces.json"),
+      JSON.stringify({
+        workspaces: {
+          broken_null: null,
+          broken_num: 42,
+        },
+      }),
+      "utf-8",
+    );
+    writeFileSync(
+      join(rootDir, "kimi.json"),
+      JSON.stringify({
+        workspaces: {
+          wd_1: "/Users/dev/fallback-proj/",
+        },
+      }),
+      "utf-8",
+    );
+
+    writeFileSync(
+      join(mainDir, "wire.jsonl"),
+      [
+        JSON.stringify({
+          type: "context.append_loop_event",
+          event: {
+            type: "step.end",
+            llmFirstTokenLatencyMs: null,
+            llmStreamDurationMs: 500,
+            usage: { inputOther: 100, output: 50 },
+          },
+        }),
+        JSON.stringify({
+          type: "usage.record",
+          model: "kimi-k3",
+          time: 1788972916867,
+          usage: { inputOther: 100, output: 50 },
+        }),
+      ].join("\n"),
+      "utf-8",
+    );
+    writeFileSync(
+      join(subDir, "wire.jsonl"),
+      [
+        JSON.stringify({
+          type: "StatusUpdate",
+          payload: {
+            timestamp: "2026-07-17T10:00:00.000Z",
+            model: "__kimi_env_model__",
+            token_usage: { input_other: 40, output: 10 },
+          },
+        }),
+      ].join("\n"),
+      "utf-8",
+    );
+
+    const parser = new KimiCodeParser({
+      sessionsDir,
+      configPath: join(rootDir, "workspaces.json"),
+    });
+    expect(parser.listSourceFiles()).toEqual(
+      expect.arrayContaining([
+        join(mainDir, "wire.jsonl"),
+        join(subDir, "wire.jsonl"),
+        join(rootDir, "workspaces.json"),
+        join(rootDir, "kimi.json"),
+      ]),
+    );
+
+    const { withRawEntriesCollector } = await import("../domain/aggregator");
+    const collected = await withRawEntriesCollector(() => parser.parse());
+
+    expect(collected.result.buckets).toHaveLength(2);
+    const mainEntry = collected.entries.find((e) => e.model === "kimi-k3");
+    expect(mainEntry?.project).toBe("fallback-proj");
+    // null llmFirstTokenLatencyMs must NOT fabricate ttftMs: 0
+    expect(mainEntry?.ttftMs).toBeUndefined();
+    expect(mainEntry?.durationMs).toBeUndefined();
+
+    const subEntry = collected.entries.find((e) => e.inputTokens === 40);
+    expect(subEntry).toMatchObject({
+      project: "fallback-proj",
+      model: "unknown",
+      outputTokens: 10,
+    });
+  });
 });

@@ -2,7 +2,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { useTempDirs } from "../testing/temp-dir";
-import { CursorParser } from "./cursor";
+import { CursorParser, resolveCursorWebBaseUrl } from "./cursor";
 
 const makeTempDir = useTempDirs();
 
@@ -184,5 +184,87 @@ describe("CursorParser", () => {
   it("isInstalled returns false when db does not exist", () => {
     const parser = new CursorParser({ dbPath: "/nonexistent/state.vscdb" });
     expect(parser.isInstalled()).toBe(false);
+  });
+
+  it("returns incomplete when reading the token DB fails or driver is missing", async () => {
+    const dataDir = makeTempDir("tokenarena-cursor-");
+    const dbPath = join(dataDir, "state.vscdb");
+    writeFileSync(dbPath, "not a sqlite database", "utf-8");
+
+    const fromCorruptDb = await new CursorParser({
+      dbPath,
+      fetchCsv: async () => SAMPLE_CSV,
+    }).parse();
+    expect(fromCorruptDb).toEqual({
+      buckets: [],
+      sessions: [],
+      incomplete: true,
+    });
+
+    const fromMissingDriver = await new CursorParser({
+      dbPath,
+      readToken: async () => {
+        throw new Error("sqlite3 CLI not found");
+      },
+      fetchCsv: async () => SAMPLE_CSV,
+    }).parse();
+    expect(fromMissingDriver).toEqual({
+      buckets: [],
+      sessions: [],
+      incomplete: true,
+    });
+  });
+
+  it("reads the access token readonly via node:sqlite from a real state.vscdb", async () => {
+    const { DatabaseSync } = await import("node:sqlite");
+    const dataDir = makeTempDir("tokenarena-cursor-");
+    const dbPath = join(dataDir, "state.vscdb");
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)");
+      db.prepare("INSERT INTO ItemTable (key, value) VALUES (?, ?)").run(
+        "cursorAuth/accessToken",
+        "real-db-token",
+      );
+    } finally {
+      db.close();
+    }
+
+    let seenToken = "";
+    const parser = new CursorParser({
+      dbPath,
+      fetchCsv: async (t) => {
+        seenToken = t;
+        return SAMPLE_CSV;
+      },
+    });
+
+    const result = await parser.parse();
+    expect(seenToken).toBe("real-db-token");
+    expect(result.buckets).toHaveLength(2);
+    expect(result.incomplete).toBeUndefined();
+  });
+
+  it("validates CURSOR_WEB_BASE_URL against the URL security policy", () => {
+    expect(resolveCursorWebBaseUrl({})).toBe("https://cursor.com");
+    expect(
+      resolveCursorWebBaseUrl({
+        CURSOR_WEB_BASE_URL: "https://proxy.example.com/",
+      }),
+    ).toBe("https://proxy.example.com");
+    expect(
+      resolveCursorWebBaseUrl({
+        CURSOR_WEB_BASE_URL: "http://127.0.0.1:8787/",
+      }),
+    ).toBe("http://127.0.0.1:8787");
+    expect(() =>
+      resolveCursorWebBaseUrl({ CURSOR_WEB_BASE_URL: "http://cursor.com" }),
+    ).toThrow(/Invalid CURSOR_WEB_BASE_URL/);
+    expect(() =>
+      resolveCursorWebBaseUrl({ CURSOR_WEB_BASE_URL: "ftp://cursor.com" }),
+    ).toThrow(/Invalid CURSOR_WEB_BASE_URL/);
+    expect(() =>
+      resolveCursorWebBaseUrl({ CURSOR_WEB_BASE_URL: "not-a-url" }),
+    ).toThrow(/Invalid CURSOR_WEB_BASE_URL/);
   });
 });

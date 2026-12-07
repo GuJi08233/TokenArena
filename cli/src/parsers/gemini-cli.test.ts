@@ -516,4 +516,50 @@ describe("GeminiCliParser", () => {
       outputTokens: 5,
     });
   });
+
+  it("filters zero-token entries, preserves message rows carrying directories, and marks corrupt JSON partial", async () => {
+    const subDir = join(DATA_DIR, "edge1");
+    const chatsDir = join(subDir, "chats");
+    const jsonlFile = join(chatsDir, "session-edge.jsonl");
+    const corruptFile = join(chatsDir, "session-corrupt.json");
+
+    addPath(DATA_DIR);
+    addDir(DATA_DIR, [{ name: "edge1", isDirectory: () => true }]);
+    addPath(chatsDir);
+    addDir(chatsDir, [
+      { name: "session-edge.jsonl", isDirectory: () => false },
+      { name: "session-corrupt.json", isDirectory: () => false },
+    ]);
+
+    addFile(
+      jsonlFile,
+      [
+        JSON.stringify({
+          type: "gemini",
+          timestamp: "2026-01-06T00:00:01Z",
+          model: "gemini-pro",
+          directories: ["C:\\work\\ignored-header"],
+          tokens: { input: 20, output: 5 },
+        }),
+        JSON.stringify({
+          type: "gemini",
+          timestamp: "2026-01-06T00:00:02Z",
+          model: "gemini-zero",
+          tokens: { input: 0, output: 0 },
+        }),
+      ].join("\n"),
+    );
+    addFile(corruptFile, "{bad json");
+
+    const parser = await getParser();
+    const result = await parser.parse();
+
+    expect(result.partial).toBe(true);
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]).toMatchObject({
+      model: "gemini-pro",
+      inputTokens: 20,
+      outputTokens: 5,
+    });
+  });
 });

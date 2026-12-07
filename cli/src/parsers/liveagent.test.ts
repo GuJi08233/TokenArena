@@ -502,4 +502,126 @@ describe("LiveAgentParser", () => {
       resolveLiveAgentDir({ LIVEAGENT_HOME: "C:\\liveagent" }, "C:\\home"),
     ).toBe("C:\\liveagent");
   });
+
+  it("withholds forked sessions with corrupt fork_seq or corrupt stream so parent tokens are not double-counted", async () => {
+    const dataDir = makeTempDir();
+    const copied = usage({ prompt: 1000, completion: 100 });
+
+    // Parent session
+    writeSession(dataDir, "parser/parent", [
+      metaLine(
+        baseMeta({
+          id: "parent",
+          model_usage: { "glm-5.1 @ magpie": copied },
+        }),
+      ),
+      messageLine(2, {
+        role: "assistant",
+        model: "glm-5.1 @ magpie",
+        usage: copied,
+        sent_at: "2026-11-01T09:00:10Z",
+      }),
+    ]);
+
+    // Fork 1: corrupt string fork_seq
+    writeSession(dataDir, "parser/fork-bad-seq", [
+      metaLine(
+        baseMeta({
+          id: "fork-bad-seq",
+          forked_from: "parent",
+          fork_seq: "2",
+          model_usage: { "glm-5.1 @ magpie": copied },
+        }),
+      ),
+      messageLine(2, {
+        role: "assistant",
+        model: "glm-5.1 @ magpie",
+        usage: copied,
+        sent_at: "2026-11-01T09:00:10Z",
+      }),
+    ]);
+
+    // Fork 2: corrupted JSON line inside stream (could have dropped copied prefix)
+    writeSession(dataDir, "parser/fork-corrupt-line", [
+      metaLine(
+        baseMeta({
+          id: "fork-corrupt-line",
+          forked_from: "parent",
+          fork_seq: 2,
+          model_usage: { "glm-5.1 @ magpie": copied },
+        }),
+      ),
+      "{corrupted prefix line",
+    ]);
+
+    const result = await new LiveAgentParser(dataDir).parse();
+    expect(result.partial).toBe(true);
+    // Only the parent's 1100 tokens should be emitted, never the withheld forks!
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]?.totalTokens).toBe(1100);
+    expect(result.sessions).toHaveLength(1);
+  });
+
+  it("normalizes meta.model fallback, resolves multi-hop task chains with cycles, and rejects <= 0 timestamps", async () => {
+    const dataDir = makeTempDir();
+    const counters = usage({ prompt: 500, completion: 50 });
+
+    writeSession(dataDir, "parser/root", [
+      metaLine(
+        baseMeta({
+          id: "root",
+          model: "glm-5.1 @ magpie",
+          model_usage: { "glm-5.1 @ magpie": counters },
+        }),
+      ),
+      messageLine(1, {
+        role: "assistant",
+        // omits message.model -> uses normalized fallbackModel ("glm-5.1") matching model_usage!
+        usage: counters,
+        sent_at: "2026-11-01T09:00:10Z",
+      }),
+      messageLine(2, {
+        role: "assistant",
+        usage: usage({ prompt: 999, completion: 1 }),
+        sent_at: 0, // rejected by safeTimestamp
+      }),
+    ]);
+
+    // Nested task chain: grandchild -> child -> root
+    writeSession(dataDir, "parser/task-child", [
+      metaLine(
+        baseMeta({
+          id: "task-child",
+          forked_from: "root",
+          task_id: "t1",
+        }),
+      ),
+      messageLine(1, {
+        role: "assistant",
+        sent_at: "2026-11-01T09:01:00Z",
+      }),
+    ]);
+    writeSession(dataDir, "parser/task-grandchild", [
+      metaLine(
+        baseMeta({
+          id: "task-grandchild",
+          forked_from: "task-child",
+          task_id: "t2",
+        }),
+      ),
+      messageLine(1, {
+        role: "assistant",
+        sent_at: "2026-11-01T09:02:00Z",
+      }),
+    ]);
+
+    const result = await new LiveAgentParser(dataDir).parse();
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]).toMatchObject({
+      model: "glm-5.1",
+      totalTokens: 550, // no double-counted residual, no 1970 entry
+    });
+    expect(result.sessions).toHaveLength(1);
+    expect(result.sessions[0]?.messageCount).toBe(3);
+  });
 });

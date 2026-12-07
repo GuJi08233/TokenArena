@@ -1,3 +1,5 @@
+import { resolve } from "node:path";
+
 const SERVICE_PATH_FALLBACKS = [
   "/opt/homebrew/bin",
   "/usr/local/bin",
@@ -14,9 +16,23 @@ const SERVICE_ENV_KEYS = [
   "XDG_RUNTIME_DIR",
 ] as const;
 
+const UNSAFE_SERVICE_VALUE_RE = /[\r\n\0]/;
+
+const XML_ILLEGAL_CONTROL_CHARS =
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: stripping XML 1.0 illegal C0 control characters
+  /[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]/g;
+
 export interface ManagedDaemonCommand {
   execPath: string;
   args: string[];
+}
+
+export function assertSafeServiceValue(value: string, label: string): void {
+  if (UNSAFE_SERVICE_VALUE_RE.test(value)) {
+    throw new Error(
+      `${label} contains illegal control characters (CR, LF, or NUL).`,
+    );
+  }
 }
 
 function dedupePaths(paths: string[]): string[] {
@@ -30,13 +46,17 @@ export function getManagedServiceEnvironment(
     ...(env.PATH?.split(":") ?? []),
     ...SERVICE_PATH_FALLBACKS,
   ]);
+  const pathValue = pathEntries.join(":");
+  assertSafeServiceValue(pathValue, "Service environment PATH");
+
   const next: Record<string, string> = {
-    PATH: pathEntries.join(":"),
+    PATH: pathValue,
   };
 
   for (const key of SERVICE_ENV_KEYS) {
     const value = env[key];
     if (value) {
+      assertSafeServiceValue(value, `Service environment ${key}`);
       next[key] = value;
     }
   }
@@ -51,10 +71,15 @@ export function resolveManagedDaemonCommand(
   execPath = process.execPath,
   argv = process.argv,
 ): ManagedDaemonCommand {
-  const scriptPath = argv[1];
-  if (!scriptPath) {
+  const rawScriptPath = argv[1];
+  if (!rawScriptPath) {
     throw new Error("无法解析 CLI 入口路径，请通过 tokenarena 命令重新执行。");
   }
+
+  assertSafeServiceValue(execPath, "Executable path");
+  assertSafeServiceValue(rawScriptPath, "CLI entry path");
+  const scriptPath = resolve(rawScriptPath);
+  assertSafeServiceValue(scriptPath, "CLI entry path");
 
   // The generated unit runs `node <scriptPath>` with no TypeScript loader, so an
   // unbundled entry (`pnpm dev:cli service setup`) would install a service that
@@ -77,6 +102,7 @@ export function escapeDoubleQuotedValue(value: string): string {
 
 export function escapeXml(value: string): string {
   return value
+    .replace(XML_ILLEGAL_CONTROL_CHARS, "")
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")

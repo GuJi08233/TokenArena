@@ -14,12 +14,16 @@ import type {
   SessionEvent,
   TokenUsageEntry,
 } from "../domain/types";
-import { trimTrailingSeparators } from "../infrastructure/fs/utils";
 import {
   type SqliteQueryRows,
   withSqliteReadonlySession,
 } from "../infrastructure/sqlite";
 import { registerParser } from "./registry";
+import {
+  extractProjectLeaf,
+  safeTimestamp,
+  safeTokenCount,
+} from "./shared/parsing-utils";
 import type { IParser, ParseCacheInputs, ToolDefinition } from "./types";
 
 const TOOL_ID = "devin";
@@ -104,41 +108,15 @@ function text(value: unknown): string {
 }
 
 function tokenCount(value: unknown): number {
-  if (typeof value !== "number" && typeof value !== "string") return 0;
-  if (typeof value === "string" && !value.trim()) return 0;
-  const count = Number(value);
-  return Number.isSafeInteger(count) && count >= 0 ? count : 0;
+  return safeTokenCount(value);
 }
 
 function toTimestamp(value: unknown): Date | null {
-  if (typeof value !== "number" && typeof value !== "string") return null;
-  let date: Date;
-  if (typeof value === "number") {
-    if (!Number.isFinite(value)) return null;
-    // Devin's SQLite activity columns are Unix seconds; message metadata is
-    // RFC 3339. Accept milliseconds too for older exported databases.
-    date = new Date(value < 1e12 ? value * 1000 : value);
-  } else {
-    const trimmed = value.trim();
-    if (!trimmed) return null;
-    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
-      const numeric = Number(trimmed);
-      if (!Number.isFinite(numeric)) return null;
-      date = new Date(numeric < 1e12 ? numeric * 1000 : numeric);
-    } else {
-      date = new Date(trimmed);
-    }
-  }
-  return Number.isNaN(date.getTime()) ? null : date;
+  return safeTimestamp(value);
 }
 
 function projectName(value: unknown): string {
-  const path = text(value);
-  if (!path) return "unknown";
-  return (
-    trimTrailingSeparators(path, "/\\").split(/[\\/]/).filter(Boolean).at(-1) ||
-    "unknown"
-  );
+  return extractProjectLeaf(typeof value === "string" ? value : undefined);
 }
 
 function parseMessage(value: unknown): DevinMessage | null {
@@ -265,7 +243,10 @@ export class DevinParser implements IParser {
         if (role !== "user" && role !== "assistant") continue;
         const timestamp = messageTimestamp(
           message,
-          createdAt ?? (source.filePath ? undefined : source.updatedAt),
+          createdAt ??
+            (source.filePath || source.updatedAt <= 0
+              ? undefined
+              : source.updatedAt),
         );
         if (!timestamp) continue;
 
@@ -278,15 +259,16 @@ export class DevinParser implements IParser {
         const eventKey = eventId
           ? `${role}:${eventId}`
           : `${role}:${timestamp.getTime()}`;
-        if (seenEvents.has(eventKey)) continue;
-        seenEvents.add(eventKey);
-        events.push({
-          sessionId: source.id,
-          source: TOOL_ID,
-          project: source.project,
-          timestamp,
-          role,
-        });
+        if (!seenEvents.has(eventKey)) {
+          seenEvents.add(eventKey);
+          events.push({
+            sessionId: source.id,
+            source: TOOL_ID,
+            project: source.project,
+            timestamp,
+            role,
+          });
+        }
 
         if (role !== "assistant" || !requestId) continue;
         const metrics = message.metadata?.metrics;

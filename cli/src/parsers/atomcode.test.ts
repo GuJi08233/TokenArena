@@ -202,6 +202,7 @@ describe("AtomCodeParser", () => {
 
     expect(result.buckets).toHaveLength(0);
     expect(result.sessions).toHaveLength(0);
+    expect(result.partial).toBe(true);
   });
 
   it("reports not installed when dir is missing", () => {
@@ -217,5 +218,71 @@ describe("AtomCodeParser", () => {
     expect(parser.tool.dataDir.endsWith(join(".atomcode", "sessions"))).toBe(
       true,
     );
+  });
+
+  it("resolves per-turn models from meta.turn_stats and emits both user and assistant events on combined rows", async () => {
+    const sessionsDir = makeTempDir("tokenarena-atomcode-turns-");
+    mkdirSync(sessionsDir, { recursive: true });
+
+    writeSession(
+      sessionsDir,
+      "sess-multi",
+      [
+        {
+          v: 1,
+          ts: 1_785_739_543_281,
+          session_id: "sess-multi",
+          turn_id: 1,
+          user: "first",
+          assistant: "reply-1",
+          usage: { prompt: 100, completion: 20, cached: 0 },
+        },
+        {
+          v: 1,
+          ts: 1_785_739_553_281,
+          session_id: "sess-multi",
+          turn_id: 2,
+          user: "second",
+          assistant: "reply-2",
+          usage: { prompt: 200, completion: 40, cached: 0 },
+        },
+        {
+          v: 1,
+          ts: 1_785_739_563_281,
+          session_id: "sess-multi",
+          turn_id: 3,
+          assistant: "reply-3-fallback",
+          usage: { prompt: 50, completion: 10, cached: 0 },
+        },
+      ],
+      {
+        working_dir: "C:\\repos\\win-atom\\",
+        turn_stats: [
+          { turn_id: 1, model_usage: [{ model_id: "model-alpha" }] },
+          { turn_id: 2, model_usage: [{ model_id: "model-beta" }] },
+        ],
+      },
+    );
+
+    const result = await new AtomCodeParser(` ${sessionsDir} `).parse();
+    expect(result.partial).toBeUndefined();
+    expect(result.buckets).toHaveLength(2);
+    expect(result.buckets.find((b) => b.model === "model-alpha")).toMatchObject(
+      {
+        project: "win-atom",
+        inputTokens: 100,
+        outputTokens: 20,
+      },
+    );
+    expect(result.buckets.find((b) => b.model === "model-beta")).toMatchObject({
+      project: "win-atom",
+      inputTokens: 250,
+      outputTokens: 50,
+    });
+    expect(result.sessions).toHaveLength(1);
+    expect(result.sessions[0]).toMatchObject({
+      userMessageCount: 2,
+      messageCount: 5,
+    });
   });
 });

@@ -118,6 +118,7 @@ describe("HermesParser", () => {
 
     expect(result.buckets).toHaveLength(1);
     expect(result.sessions).toEqual([]);
+    expect(result.partial).toBeUndefined();
     expect(result.buckets[0]).toMatchObject({
       source: "hermes",
       model: "gpt-5.4",
@@ -125,6 +126,99 @@ describe("HermesParser", () => {
       outputTokens: 30,
       cachedTokens: 10,
       totalTokens: 130,
+    });
+  });
+
+  it("marks result partial on non-schema messages query errors instead of silently wiping sessions", async () => {
+    const dataDir = makeTempDir("tokenarena-hermes-");
+    const dbPath = join(dataDir, "state.db");
+    writeFileSync(dbPath, "", "utf-8");
+
+    const parser = new HermesParser({
+      dbPath,
+      queryRows: async <TRow>(_targetDbPath: string, query: string) => {
+        if (query.includes("FROM sessions")) {
+          return [
+            {
+              id: "sess-1",
+              model: "gpt-5.4",
+              startedAt: 1713002400,
+              inputTokens: 90,
+              outputTokens: 30,
+              cacheReadTokens: 10,
+              reasoningTokens: 0,
+            },
+          ] as TRow[];
+        }
+        throw new Error("database disk image is malformed");
+      },
+    });
+
+    const result = await parser.parse();
+    expect(result.partial).toBe(true);
+    expect(result.buckets).toHaveLength(1);
+    expect(result.sessions).toEqual([]);
+  });
+
+  it("drops NULL/zero timestamps and clamps negative/invalid token counts to zero", async () => {
+    const dataDir = makeTempDir("tokenarena-hermes-");
+    const dbPath = join(dataDir, "state.db");
+    writeFileSync(dbPath, "", "utf-8");
+
+    const parser = new HermesParser({
+      dbPath,
+      queryRows: async <TRow>(_targetDbPath: string, query: string) => {
+        if (query.includes("FROM sessions")) {
+          return [
+            {
+              id: "sess-null-ts",
+              model: "claude-sonnet-4.5",
+              startedAt: null,
+              inputTokens: 100,
+              outputTokens: 50,
+              cacheReadTokens: 0,
+              reasoningTokens: 0,
+            },
+            {
+              id: "sess-neg-tokens",
+              model: "claude-sonnet-4.5",
+              startedAt: 1713002400,
+              inputTokens: -50,
+              outputTokens: 40,
+              cacheReadTokens: -10,
+              reasoningTokens: true,
+            },
+          ] as TRow[];
+        }
+        return [
+          {
+            sessionId: "sess-neg-tokens",
+            role: "user",
+            timestamp: null,
+          },
+          {
+            sessionId: "sess-neg-tokens",
+            role: "assistant",
+            timestamp: 1713002400,
+          },
+        ] as TRow[];
+      },
+    });
+
+    const result = await parser.parse();
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]).toMatchObject({
+      inputTokens: 0,
+      outputTokens: 40,
+      cachedTokens: 0,
+      reasoningTokens: 0,
+      totalTokens: 40,
+    });
+    expect(result.sessions).toHaveLength(1);
+    expect(result.sessions[0]).toMatchObject({
+      messageCount: 1,
+      userMessageCount: 0,
+      totalTokens: 40,
     });
   });
 });

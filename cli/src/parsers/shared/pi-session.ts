@@ -8,52 +8,54 @@ import type {
   SessionEvent,
   TokenUsageEntry,
 } from "../../domain/types";
-import {
-  findJsonlFiles,
-  readFileSafe,
-  trimTrailingSeparators,
-} from "../../infrastructure/fs/utils";
+import { findJsonlFiles, readFileSafe } from "../../infrastructure/fs/utils";
 import type { IParser, ToolDefinition } from "../types";
 import { normalizeTiming } from "./antigravity-meta";
+import {
+  extractProjectLeaf,
+  safeTimestamp,
+  safeTokenCount,
+  stripUtf8Bom,
+} from "./parsing-utils";
 
 interface PiUsage {
-  input?: number;
-  inputTokens?: number;
-  output?: number;
-  outputTokens?: number;
-  cacheRead?: number;
-  cacheReadTokens?: number;
-  cache_read?: number;
-  cacheWrite?: number;
-  cacheWriteTokens?: number;
-  cache_write?: number;
-  reasoningOutputTokens?: number;
-  thinkingTokens?: number;
-  thoughts?: number;
+  input?: unknown;
+  inputTokens?: unknown;
+  output?: unknown;
+  outputTokens?: unknown;
+  cacheRead?: unknown;
+  cacheReadTokens?: unknown;
+  cache_read?: unknown;
+  cacheWrite?: unknown;
+  cacheWriteTokens?: unknown;
+  cache_write?: unknown;
+  reasoningOutputTokens?: unknown;
+  thinkingTokens?: unknown;
+  thoughts?: unknown;
 }
 
 interface PiEvent {
-  type?: string;
-  id?: string;
-  timestamp?: string | number;
-  cwd?: string;
+  type?: unknown;
+  id?: unknown;
+  timestamp?: unknown;
+  cwd?: unknown;
   usage?: PiUsage;
   summary?: unknown;
   message?: {
-    role?: string;
-    timestamp?: string | number;
-    durationMs?: number;
-    duration?: number;
-    ttft?: number;
-    model?: string;
-    responseModel?: string;
-    provider?: string;
-    responseId?: string;
-    api?: string;
-    toolCallId?: string;
-    toolName?: string;
-    stopReason?: string;
-    errorMessage?: string;
+    role?: unknown;
+    timestamp?: unknown;
+    durationMs?: unknown;
+    duration?: unknown;
+    ttft?: unknown;
+    model?: unknown;
+    responseModel?: unknown;
+    provider?: unknown;
+    responseId?: unknown;
+    api?: unknown;
+    toolCallId?: unknown;
+    toolName?: unknown;
+    stopReason?: unknown;
+    errorMessage?: unknown;
     content?: unknown;
     usage?: PiUsage;
   };
@@ -67,13 +69,8 @@ export interface PiSessionSource {
   projectFromFile?: (filePath: string, directory: string) => string;
 }
 
-function getPathLeaf(value: string): string {
-  const normalized = trimTrailingSeparators(value.replace(/\\/g, "/"));
-  return normalized.split("/").filter(Boolean).pop() || "unknown";
-}
-
 export function extractPiProjectFromCwd(cwd: string): string {
-  return getPathLeaf(cwd);
+  return extractProjectLeaf(cwd);
 }
 
 /** Direct `*.jsonl` discovery for Pi-compatible flat session stores. */
@@ -82,7 +79,18 @@ export function findDirectJsonlFiles(directory: string): string[] {
 
   try {
     return readdirSync(directory, { withFileTypes: true })
-      .filter((entry) => !entry.isDirectory() && entry.name.endsWith(".jsonl"))
+      .filter((entry) => {
+        if (!entry.name.endsWith(".jsonl")) return false;
+        if (entry.isFile()) return true;
+        if (entry.isSymbolicLink()) {
+          try {
+            return statSync(join(directory, entry.name)).isFile();
+          } catch {
+            return false;
+          }
+        }
+        return false;
+      })
       .map((entry) => join(directory, entry.name))
       .sort();
   } catch {
@@ -98,32 +106,19 @@ export function findPiSessionFiles(sources: PiSessionSource[]): string[] {
   return sources.flatMap(findSourceFiles);
 }
 
-function toSafeNumber(value: unknown): number {
-  const numberValue = Number(value);
-  return Number.isFinite(numberValue) && numberValue >= 0
-    ? Math.trunc(numberValue)
-    : 0;
-}
-
 function getUsageNumber(usage: PiUsage, ...keys: Array<keyof PiUsage>): number {
   for (const key of keys) {
     const value = usage[key];
     if (value !== undefined && value !== null) {
-      return toSafeNumber(value);
+      return safeTokenCount(value);
     }
   }
 
   return 0;
 }
 
-function parseTimestamp(value: string | number | undefined): Date | null {
-  if (value === undefined) return null;
-  const timestamp = new Date(
-    typeof value === "number" && Math.abs(value) <= 100_000_000_000
-      ? value * 1000
-      : value,
-  );
-  return Number.isNaN(timestamp.getTime()) ? null : timestamp;
+function parseTimestamp(value: unknown): Date | null {
+  return safeTimestamp(value);
 }
 
 function canonicalJson(value: unknown): string {
@@ -137,12 +132,20 @@ function canonicalJson(value: unknown): string {
   return JSON.stringify(value) ?? "null";
 }
 
-function usageIdentity(row: PiEvent, kind: string, usage: PiUsage) {
+function usageIdentity(
+  row: PiEvent,
+  kind: string,
+  usage: PiUsage,
+  sessionId: string,
+) {
   const message = row.message;
+  const rowId = typeof row.id === "string" && row.id.length > 0 ? row.id : null;
+  const rowTimestamp = row.timestamp ?? message?.timestamp;
   const semantic = createHash("sha256")
     .update(
       canonicalJson({
         kind,
+        ...(rowTimestamp === undefined ? { sessionId } : {}),
         timestamp: row.timestamp,
         messageTimestamp: message?.timestamp,
         provider: message?.provider,
@@ -162,17 +165,51 @@ function usageIdentity(row: PiEvent, kind: string, usage: PiUsage) {
     .digest("hex");
   return {
     semantic,
-    request: row.id
-      ? JSON.stringify([kind, row.id, row.timestamp ?? message?.timestamp])
+    request: rowId
+      ? JSON.stringify([kind, rowId, rowTimestamp ?? sessionId])
       : semantic,
-    hasId: Boolean(row.id),
+    hasId: rowId !== null,
+  };
+}
+
+function nonUsageEventKey(
+  sessionId: string,
+  role: "user" | "assistant",
+  row: PiEvent,
+  timestamp: Date,
+): { key: string; hasId: boolean } {
+  const rowId = typeof row.id === "string" && row.id.length > 0 ? row.id : null;
+  if (rowId) {
+    return {
+      key: JSON.stringify([sessionId, role, "id", rowId, timestamp.getTime()]),
+      hasId: true,
+    };
+  }
+  const contentHash = createHash("sha256")
+    .update(
+      canonicalJson({
+        content: row.message?.content,
+        errorMessage: row.message?.errorMessage,
+        stopReason: row.message?.stopReason,
+      }),
+    )
+    .digest("hex");
+  return {
+    key: JSON.stringify([
+      sessionId,
+      role,
+      "ts",
+      timestamp.getTime(),
+      contentHash,
+    ]),
+    hasId: false,
   };
 }
 
 function parsePiJsonl(content: string): { rows: PiEvent[]; partial: boolean } {
   const rows: PiEvent[] = [];
   let partial = false;
-  for (const line of content.replace(/^\uFEFF/, "").split("\n")) {
+  for (const line of stripUtf8Bom(content).split("\n")) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     let parsed: unknown;
@@ -207,6 +244,8 @@ export function parsePiSessions(
   const seenRequests = new Set<string>();
   const seenSemantics = new Set<string>();
   const legacySemantics = new Set<string>();
+  const seenNonUsageEventIds = new Set<string>();
+  const seenNonUsageEventCounts = new Map<string, number>();
   let partial = false;
 
   for (const { filePath, source } of discovered) {
@@ -230,10 +269,10 @@ export function parsePiSessions(
     for (const row of rows) {
       if (!row || typeof row !== "object") continue;
       if (row.type !== "session") continue;
-      if (row.id) {
+      if (typeof row.id === "string" && row.id.trim()) {
         sessionId = row.id;
       }
-      if (row.cwd) {
+      if (typeof row.cwd === "string" && row.cwd.trim()) {
         project = extractPiProjectFromCwd(row.cwd);
       }
       sessionTimestamp = parseTimestamp(row.timestamp);
@@ -243,11 +282,40 @@ export function parsePiSessions(
     let fallbackTimestamp = sessionTimestamp;
     if (!fallbackTimestamp) {
       try {
-        fallbackTimestamp = statSync(filePath).mtime;
+        fallbackTimestamp = safeTimestamp(statSync(filePath).mtime);
       } catch {
         // 扫描途中被删除的文件只能使用行内时间，不能伪造当前时间。
       }
     }
+
+    const fileNonUsageCounts = new Map<string, number>();
+    const pushDedupedEvent = (
+      role: "user" | "assistant",
+      row: PiEvent,
+      timestamp: Date,
+    ): void => {
+      const eventIdentity = nonUsageEventKey(sessionId, role, row, timestamp);
+      if (eventIdentity.hasId) {
+        if (seenNonUsageEventIds.has(eventIdentity.key)) return;
+        seenNonUsageEventIds.add(eventIdentity.key);
+      } else {
+        const countInFile =
+          (fileNonUsageCounts.get(eventIdentity.key) ?? 0) + 1;
+        fileNonUsageCounts.set(eventIdentity.key, countInFile);
+        const alreadyEmitted =
+          seenNonUsageEventCounts.get(eventIdentity.key) ?? 0;
+        if (countInFile <= alreadyEmitted) return;
+        seenNonUsageEventCounts.set(eventIdentity.key, countInFile);
+      }
+      sessionEvents.push({
+        sessionId,
+        source: toolId,
+        project,
+        timestamp,
+        role,
+      });
+    };
+
     for (const row of rows) {
       if (!row || typeof row !== "object") continue;
       const message = row.message;
@@ -257,13 +325,7 @@ export function parsePiSessions(
         fallbackTimestamp;
       if (!timestamp) continue;
       if (row.type === "message" && message?.role === "user") {
-        sessionEvents.push({
-          sessionId,
-          source: toolId,
-          project,
-          timestamp,
-          role: "user",
-        });
+        pushDedupedEvent("user", row, timestamp);
         continue;
       }
       const kind = row.type === "message" ? message?.role : row.type;
@@ -275,15 +337,10 @@ export function parsePiSessions(
       )
         continue;
       const usage = row.type === "message" ? message?.usage : row.usage;
-      if (!usage) {
-        if (kind === "assistant")
-          sessionEvents.push({
-            sessionId,
-            source: toolId,
-            project,
-            timestamp,
-            role: "assistant",
-          });
+      if (!usage || typeof usage !== "object") {
+        if (kind === "assistant") {
+          pushDedupedEvent("assistant", row, timestamp);
+        }
         continue;
       }
 
@@ -319,20 +376,15 @@ export function parsePiSessions(
         cacheCreationTokens === 0 &&
         reasoningTokens === 0
       ) {
-        if (kind === "assistant")
-          sessionEvents.push({
-            sessionId,
-            source: toolId,
-            project,
-            timestamp,
-            role: "assistant",
-          });
+        if (kind === "assistant") {
+          pushDedupedEvent("assistant", row, timestamp);
+        }
         continue;
       }
 
       // 分叉会话会复制 entry；仅按裸 ID 会误丢同 ID 不同时间的真实请求。
       // 无 ID 的旧格式用语义指纹去重，有不同稳定 ID 的相同用量保留两笔。
-      const identity = usageIdentity(row, kind, usage);
+      const identity = usageIdentity(row, kind, usage, sessionId);
       if (
         seenRequests.has(identity.request) ||
         (identity.hasId ? legacySemantics : seenSemantics).has(
@@ -363,13 +415,17 @@ export function parsePiSessions(
           : undefined;
       const timing = normalizeTiming(rawDur, rawTtft, false);
 
+      const responseModel =
+        typeof message?.responseModel === "string" && message.responseModel
+          ? message.responseModel
+          : typeof message?.model === "string" && message.model
+            ? message.model
+            : "unknown";
+
       entries.push({
         sessionId,
         source: toolId,
-        model:
-          kind === "assistant"
-            ? message?.responseModel || message?.model || "unknown"
-            : "unknown",
+        model: kind === "assistant" ? responseModel : "unknown",
         project,
         timestamp,
         inputTokens,

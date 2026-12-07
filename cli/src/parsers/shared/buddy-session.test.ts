@@ -273,6 +273,76 @@ describe("BuddySessionParser usage", () => {
     expect(result.sessions).toHaveLength(2);
   });
 
+  it("keeps the max-total or latest-timestamp snapshot on duplicate CodeBuddy steps and ignores invalid timestamps", async () => {
+    const projectsDir = makeTempDir();
+    const t1 = Date.parse("2026-12-01T12:00:01.000Z");
+    const t2 = Date.parse("2026-12-01T12:00:05.000Z");
+    const t3 = Date.parse("2026-12-01T12:35:00.000Z");
+    writeSession(projectsDir, "work-project", "s1", [
+      user,
+      {
+        id: "c1-small",
+        sessionId: "s1",
+        timestamp: t1,
+        type: "function_call",
+        providerData: {
+          messageId: "m1",
+          stepSeq: 1,
+          requestModelId: "custom-local:deepseek-flash",
+          rawUsage: { prompt_tokens: 100, completion_tokens: 10 },
+        },
+      },
+      {
+        id: "c1-larger",
+        sessionId: "s1",
+        timestamp: t2,
+        type: "function_call",
+        providerData: {
+          messageId: "m1",
+          stepSeq: 1,
+          requestModelId: "custom-local:deepseek-flash",
+          rawUsage: { prompt_tokens: 180, completion_tokens: 20 },
+        },
+      },
+      {
+        id: "c1-same-total-later",
+        sessionId: "s1",
+        timestamp: t3,
+        type: "function_call",
+        providerData: {
+          messageId: "m1",
+          stepSeq: 1,
+          requestModelId: "custom-local:deepseek-flash",
+          rawUsage: { prompt_tokens: 180, completion_tokens: 20 },
+        },
+      },
+      {
+        id: "c-invalid-ts",
+        sessionId: "s1",
+        timestamp: 0,
+        type: "function_call",
+        providerData: {
+          messageId: "m2",
+          stepSeq: 1,
+          requestModelId: "custom-local:deepseek-flash",
+          rawUsage: { prompt_tokens: 999, completion_tokens: 1 },
+        },
+      },
+    ]);
+
+    const result = await parser(projectsDir, "codebuddy").parse();
+
+    expect(result.partial).toBe(true);
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]).toMatchObject({
+      model: "deepseek-flash",
+      bucketStart: "2026-12-01T12:30:00.000Z",
+      inputTokens: 180,
+      outputTokens: 20,
+      totalTokens: 200,
+    });
+  });
+
   it.each([
     "workbuddy",
     "codebuddy",

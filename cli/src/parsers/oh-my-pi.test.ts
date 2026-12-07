@@ -25,6 +25,27 @@ describe("oh-my-pi project resolution", () => {
       ),
     ).toBe("tokenarena");
   });
+
+  it("returns unknown for top-level session files and matches Windows drive prefixes case-insensitively", () => {
+    expect(
+      extractOhMyPiProjectFromDir(
+        "/tmp/sessions/session-1.jsonl",
+        "/tmp/sessions",
+      ),
+    ).toBe("unknown");
+    expect(
+      extractOhMyPiProjectFromDir(
+        "C:\\Sessions\\%2Fwork%2FTokenArena\\session-1.jsonl",
+        "c:\\sessions\\",
+      ),
+    ).toBe("TokenArena");
+    expect(
+      extractOhMyPiProjectFromDir(
+        "D:\\Sessions\\workspace-MyProject\\session-1.jsonl",
+        "d:\\sessions",
+      ),
+    ).toBe("MyProject");
+  });
 });
 
 describe("OhMyPiParser", () => {

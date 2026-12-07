@@ -12,9 +12,15 @@ import type {
 import { trimTrailingSeparators } from "../infrastructure/fs/utils";
 import {
   type SqliteQueryRows,
-  withSqliteSession,
+  withSqliteReadonlySession,
 } from "../infrastructure/sqlite";
 import { registerParser } from "./registry";
+import {
+  extractProjectLeaf,
+  safeTimestamp,
+  safeTokenCount,
+  stripUtf8Bom,
+} from "./shared/parsing-utils";
 import type { IParser, ParseCacheInputs, ToolDefinition } from "./types";
 
 function getMcodeDataDir(env: NodeJS.ProcessEnv = process.env): string {
@@ -31,18 +37,18 @@ export function getMcodeDbPath(env: NodeJS.ProcessEnv = process.env): string {
 
 interface UsageRow {
   id: string | number;
-  sessionId: string;
+  sessionId: string | null | undefined;
   model: string | null;
-  timestamp: number;
-  inputTokens: number;
-  outputTokens: number;
-  reasoningTokens: number;
-  cachedTokens: number;
-  cacheCreationTokens: number;
+  timestamp: unknown;
+  inputTokens: unknown;
+  outputTokens: unknown;
+  reasoningTokens: unknown;
+  cachedTokens: unknown;
+  cacheCreationTokens: unknown;
 }
 
 interface SessionRow {
-  sessionId: string;
+  sessionId: string | null | undefined;
   directory: string | null;
 }
 
@@ -56,11 +62,6 @@ interface JsonlLedger {
 interface MessageFiles {
   files: string[];
   incomplete: boolean;
-}
-
-function tokenCount(value: unknown): number {
-  const count = Number(value);
-  return Number.isFinite(count) && count >= 0 ? Math.trunc(count) : 0;
 }
 
 function errorMessage(error: unknown): string {
@@ -83,19 +84,11 @@ function normalizeModel(value: unknown): string {
 }
 
 function projectName(directory: string | null): string {
-  if (!directory) return "unknown";
-  return (
-    trimTrailingSeparators(directory, "\\/").split(/[\\/]/).pop() || "unknown"
-  );
+  return extractProjectLeaf(directory);
 }
 
 function timestampFromValue(value: unknown): Date | null {
-  if (value === null || value === undefined || value === "") return null;
-  const numeric = Number(value);
-  const timestamp = new Date(numeric);
-  return Number.isFinite(numeric) && !Number.isNaN(timestamp.getTime())
-    ? timestamp
-    : null;
+  return safeTimestamp(value);
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -239,36 +232,44 @@ interface JsonlUsage {
 
 function readJsonlUsage(value: Record<string, unknown>): JsonlUsage {
   const cache = asRecord(value.cache);
-  const input = tokenCount(
+  const input = safeTokenCount(
     value.input ?? value.input_tokens ?? value.inputTokens,
   );
-  const output = tokenCount(
+  const output = safeTokenCount(
     value.output ?? value.output_tokens ?? value.outputTokens,
   );
-  const hasInputOrOutput = input > 0 || output > 0;
+  const reasoningTokens = safeTokenCount(
+    value.reasoning ?? value.reasoning_tokens ?? value.reasoningTokens,
+  );
+  const cachedTokens = safeTokenCount(
+    value.cacheRead ??
+      cache?.read ??
+      value.cache_read ??
+      value.cache_read_tokens ??
+      value.cachedTokens,
+  );
+  const cacheCreationTokens = safeTokenCount(
+    value.cacheWrite ??
+      cache?.write ??
+      value.cache_write ??
+      value.cache_write_tokens ??
+      value.cacheCreationTokens,
+  );
+  const hasComponentTokens =
+    input > 0 ||
+    output > 0 ||
+    reasoningTokens > 0 ||
+    cachedTokens > 0 ||
+    cacheCreationTokens > 0;
   return {
     // Match MiniMax's native SQLite projection for older total-only records.
-    inputTokens: hasInputOrOutput
+    inputTokens: hasComponentTokens
       ? input
-      : tokenCount(value.total_tokens ?? value.totalTokens),
-    outputTokens: hasInputOrOutput ? output : 0,
-    reasoningTokens: tokenCount(
-      value.reasoning ?? value.reasoning_tokens ?? value.reasoningTokens,
-    ),
-    cachedTokens: tokenCount(
-      value.cacheRead ??
-        cache?.read ??
-        value.cache_read ??
-        value.cache_read_tokens ??
-        value.cachedTokens,
-    ),
-    cacheCreationTokens: tokenCount(
-      value.cacheWrite ??
-        cache?.write ??
-        value.cache_write ??
-        value.cache_write_tokens ??
-        value.cacheCreationTokens,
-    ),
+      : safeTokenCount(value.total_tokens ?? value.totalTokens),
+    outputTokens: hasComponentTokens ? output : 0,
+    reasoningTokens,
+    cachedTokens,
+    cacheCreationTokens,
   };
 }
 
@@ -299,7 +300,7 @@ function parseJsonlLedger(sessionsDir: string | null): JsonlLedger {
       continue;
     }
 
-    const lines = content.replace(/^\uFEFF/, "").split(/\r?\n/);
+    const lines = stripUtf8Bom(content).split(/\r?\n/);
     for (let index = 0; index < lines.length; index++) {
       const line = lines[index];
       if (!line.trim()) continue;
@@ -463,7 +464,7 @@ export class McodeParser implements IParser {
       const customQueryRows = this.customQueryRows;
       const loaded = customQueryRows
         ? await readDb((sql) => customQueryRows(this.dbPath, sql))
-        : await withSqliteSession(this.dbPath, (session) =>
+        : await withSqliteReadonlySession(this.dbPath, (session) =>
             readDb((sql) => session.query(sql)),
           );
       rows = loaded.usageRows;
@@ -479,35 +480,38 @@ export class McodeParser implements IParser {
 
     const projects = new Map<string, string>();
     for (const row of sessions) {
+      const sessionId =
+        typeof row.sessionId === "string" ? row.sessionId.trim() : "";
+      if (!sessionId) continue;
       const project = projectName(row.directory);
-      if (project !== "unknown") projects.set(row.sessionId, project);
+      if (project !== "unknown") projects.set(sessionId, project);
     }
 
     const entries: TokenUsageEntry[] = [];
     const events: SessionEvent[] = [];
     const seen = new Set<string>();
     for (const row of rows) {
-      if (row.timestamp === null || row.timestamp === undefined) continue;
-      const timestamp = new Date(Number(row.timestamp));
-      if (
-        !Number.isFinite(Number(row.timestamp)) ||
-        Number.isNaN(timestamp.getTime())
-      )
-        continue;
-      const key = JSON.stringify([row.sessionId, row.id]);
+      const timestamp = timestampFromValue(row.timestamp);
+      if (!timestamp) continue;
+      const sessionId =
+        typeof row.sessionId === "string" && row.sessionId.trim().length > 0
+          ? row.sessionId.trim()
+          : null;
+      const key = JSON.stringify([sessionId, row.id]);
       if (seen.has(key)) continue;
       seen.add(key);
+      const project = (sessionId && projects.get(sessionId)) || "unknown";
       const entry: TokenUsageEntry = {
-        sessionId: row.sessionId,
+        ...(sessionId ? { sessionId } : {}),
         source: "mcode",
-        project: projects.get(row.sessionId) || "unknown",
+        project,
         model: normalizeModel(row.model),
         timestamp,
-        inputTokens: tokenCount(row.inputTokens),
-        outputTokens: tokenCount(row.outputTokens),
-        reasoningTokens: tokenCount(row.reasoningTokens),
-        cachedTokens: tokenCount(row.cachedTokens),
-        cacheCreationTokens: tokenCount(row.cacheCreationTokens),
+        inputTokens: safeTokenCount(row.inputTokens),
+        outputTokens: safeTokenCount(row.outputTokens),
+        reasoningTokens: safeTokenCount(row.reasoningTokens),
+        cachedTokens: safeTokenCount(row.cachedTokens),
+        cacheCreationTokens: safeTokenCount(row.cacheCreationTokens),
       };
       if (
         entry.inputTokens +
@@ -519,13 +523,15 @@ export class McodeParser implements IParser {
       )
         continue;
       entries.push(entry);
-      events.push({
-        sessionId: row.sessionId,
-        source: "mcode",
-        project: entry.project,
-        timestamp,
-        role: "assistant",
-      });
+      if (sessionId) {
+        events.push({
+          sessionId,
+          source: "mcode",
+          project: entry.project,
+          timestamp,
+          role: "assistant",
+        });
+      }
     }
 
     // SQLite is authoritative whenever it is readable. JSONL is consulted only

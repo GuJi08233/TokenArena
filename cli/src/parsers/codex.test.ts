@@ -975,4 +975,88 @@ describe("Codex usage and replay regressions", () => {
       totalTokens: 120,
     });
   });
+
+  it("uses 1-second fork tolerance and defers forks whose parent stopped far before cutoff", async () => {
+    const dirWithin1s = makeTempDir("tokenarena-codex-tol-ok-");
+    writeFixture(dirWithin1s, "parent", [
+      metadata("parent"),
+      {
+        ...tokenEvent(1, counters(100)),
+        timestamp: "2026-07-10T03:00:04.500Z",
+      },
+    ]);
+    writeFixture(dirWithin1s, "child", [
+      {
+        ...metadata("child", { forked_from_id: "parent" }),
+        timestamp: "2026-07-10T03:00:05.000Z",
+      },
+      tokenEvent(6, counters(100)),
+      tokenEvent(7, counters(150)),
+    ]);
+    const ok = await new CodexParser(dirWithin1s).parse();
+    expect(ok.partial).toBeUndefined();
+    expect(bucketTotal(ok)).toBe(150);
+
+    const dirStaleParent = makeTempDir("tokenarena-codex-tol-stale-");
+    writeFixture(dirStaleParent, "parent", [
+      metadata("parent"),
+      {
+        ...tokenEvent(1, counters(100)),
+        timestamp: "2026-07-10T02:00:00.000Z",
+      },
+    ]);
+    writeFixture(dirStaleParent, "child", [
+      {
+        ...metadata("child", { forked_from_id: "parent" }),
+        timestamp: "2026-07-10T03:00:05.000Z",
+      },
+      tokenEvent(6, counters(100)),
+      tokenEvent(7, counters(150)),
+    ]);
+    const warning = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    try {
+      const deferred = await new CodexParser(dirStaleParent).parse();
+      expect(deferred.partial).toBe(true);
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
+  it("honors process.env.CODEX_HOME and marks corrupt rollouts partial without caching them", async () => {
+    const codexHome = makeTempDir("tokenarena-codex-home-");
+    const sessionsDir = join(codexHome, "sessions");
+    writeFixture(sessionsDir, "healthy", [
+      metadata("t-home"),
+      tokenEvent(1, counters(100)),
+    ]);
+    const corruptPath = join(sessionsDir, "corrupt.jsonl");
+    writeFileSync(
+      corruptPath,
+      [
+        JSON.stringify(metadata("t-corrupt")),
+        JSON.stringify(tokenEvent(2, counters(50))),
+        "{truncated json",
+      ].join("\n"),
+    );
+
+    vi.stubEnv("CODEX_HOME", codexHome);
+    try {
+      const parser = new CodexParser();
+      expect(parser.isInstalled()).toBe(true);
+      const cachedKeys: string[] = [];
+      const result = await parser.parseWithFileCache({
+        get: () => undefined,
+        set: (key) => {
+          cachedKeys.push(key);
+        },
+        prune: () => {},
+        flush: () => {},
+      });
+      expect(result.partial).toBe(true);
+      expect(bucketTotal(result)).toBe(150);
+      expect(cachedKeys).not.toContain(corruptPath);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 });

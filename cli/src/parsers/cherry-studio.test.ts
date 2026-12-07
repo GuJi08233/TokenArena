@@ -480,4 +480,119 @@ describe("getCherryStudioDbPaths", () => {
     expect(paths).toHaveLength(1);
     expect(paths[0]).toContain(join("CherryStudio", "Data"));
   });
+
+  it("matches .sqlite extension case-insensitively", () => {
+    const explicit = join(tmpdir(), "custom", "CherryStudio.SQLITE");
+    const paths = getCherryStudioDbPaths({
+      TOKEN_ARENA_CHERRY_STUDIO_DB: explicit,
+    } as NodeJS.ProcessEnv);
+
+    expect(paths[0]).toBe(resolve(explicit));
+  });
+});
+
+describe("CherryStudioParser hardening", () => {
+  it("treats blank or boolean noCacheTokens as null and falls back to arithmetic", async () => {
+    const dbPath = makeDbPath();
+    const parser = makeParser({
+      dbPath,
+      usageRows: [
+        {
+          modelId: "claude-sonnet-4",
+          noCacheTokens: "",
+          inputTokens: 500,
+          outputTokens: 100,
+          reasoningTokens: 0,
+          cacheReadTokens: 200,
+          cacheWriteTokens: 0,
+          createdAt: 1788812951390,
+          sessionId: null,
+        },
+        {
+          modelId: "claude-sonnet-4",
+          noCacheTokens: false,
+          inputTokens: 400,
+          outputTokens: 50,
+          reasoningTokens: 0,
+          cacheReadTokens: 100,
+          cacheWriteTokens: 0,
+          createdAt: 1788812951390,
+          sessionId: null,
+        },
+      ],
+    });
+
+    const result = await parser.parse();
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]).toMatchObject({
+      inputTokens: 600,
+      outputTokens: 150,
+      cachedTokens: 300,
+      totalTokens: 1050,
+    });
+  });
+
+  it("falls back to join-free ai_usage_record query when message table is missing", async () => {
+    const dbPath = makeDbPath();
+    const parser = new CherryStudioParser({
+      dbPath,
+      queryRows: async <TRow>(_targetDbPath: string, query: string) => {
+        if (query.includes("LEFT JOIN message")) {
+          throw new Error("no such table: message");
+        }
+        return [
+          {
+            modelId: "gpt-5",
+            noCacheTokens: 80,
+            inputTokens: 100,
+            outputTokens: 40,
+            reasoningTokens: 0,
+            cacheReadTokens: 20,
+            cacheWriteTokens: 0,
+            createdAt: 1788812951390,
+            sessionId: null,
+          },
+        ] as TRow[];
+      },
+    });
+
+    const result = await parser.parse();
+    expect(result.partial).toBeUndefined();
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]).toMatchObject({
+      model: "gpt-5",
+      inputTokens: 80,
+      outputTokens: 40,
+      cachedTokens: 20,
+      totalTokens: 140,
+    });
+  });
+
+  it("sets partial: true on non-schema MESSAGES_QUERY failures", async () => {
+    const dbPath = makeDbPath();
+    const parser = makeParser({
+      dbPath,
+      usageRows: [
+        {
+          modelId: "gpt-5",
+          noCacheTokens: 100,
+          inputTokens: 100,
+          outputTokens: 50,
+          reasoningTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          createdAt: 1788812951390,
+          sessionId: "topic-1",
+        },
+      ],
+      messageRows: () => {
+        throw new Error("database disk image is malformed");
+      },
+    });
+
+    const result = await parser.parse();
+    expect(result.partial).toBe(true);
+    expect(result.buckets).toHaveLength(1);
+    expect(result.sessions).toEqual([]);
+  });
 });

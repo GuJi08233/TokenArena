@@ -222,10 +222,16 @@ export async function runAllParsers(
       );
     }
 
-    if (buckets.length > 0) allBuckets.push(...buckets);
-    if (sessions.length > 0) allSessions.push(...sessions);
-    if (captureEntries && outcome.entries && outcome.entries.length > 0) {
-      allEntries.push(...outcome.entries);
+    for (const bucket of buckets) {
+      allBuckets.push(bucket);
+    }
+    for (const session of sessions) {
+      allSessions.push(session);
+    }
+    if (captureEntries && outcome.entries) {
+      for (const entry of outcome.entries) {
+        allEntries.push(entry);
+      }
     }
 
     if (buckets.length > 0 || sessions.length > 0) {

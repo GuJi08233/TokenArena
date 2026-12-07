@@ -4,6 +4,7 @@ import type {
   ApiSettings,
   DeviceMetadata,
   SessionMetadata,
+  SessionModelUsage,
   TokenBucket,
   UploadSessionMetadata,
   UploadTokenBucket,
@@ -11,6 +12,10 @@ import type {
 import {
   buildUploadManifestScope,
   diffUploadManifest,
+  getUploadBucketContentHash,
+  getUploadBucketManifestKey,
+  getUploadSessionContentHash,
+  getUploadSessionManifestKey,
   type UploadManifest,
   type UploadManifestScopeChange,
 } from "../domain/upload-manifest";
@@ -39,9 +44,12 @@ import { runAllParsers } from "./parser-service";
 
 const BATCH_SIZE = 100;
 const SESSION_BATCH_SIZE = 500;
-// Keep this in sync with web/lib/usage/contracts.ts. The server rejects a
-// larger body before parsing it, so the CLI must split by serialized size too.
+// Keep these in sync with web/lib/usage/contracts.ts. The server rejects
+// oversized payloads or out-of-range records before ingesting the batch.
 export const MAX_INGEST_PAYLOAD_BYTES = 8 * 1024 * 1024;
+const INGEST_MIN_TIMESTAMP_MS = Date.UTC(2020, 0, 1);
+const INGEST_FUTURE_TOLERANCE_MS = 15 * 60 * 60 * 1000;
+const INGEST_MAX_SESSION_MODEL_USAGES = 100;
 /** Bounded parallelism for intermediate (non-achievement) upload batches. */
 const UPLOAD_CONCURRENCY = 3;
 const PROGRESS_THROTTLE_MS = 50;
@@ -105,6 +113,9 @@ export function resolveSnapshotResetDeviceId(input: {
   ) {
     return null;
   }
+  if (input.previous.pendingResetDeviceId) {
+    return input.previous.pendingResetDeviceId;
+  }
   if (
     input.scopeChangedReasons.includes("project_identity") ||
     input.scopeChangedReasons.includes("snapshot_protocol")
@@ -154,10 +165,119 @@ export interface SyncResult {
   skipped?: "locked";
 }
 
+function stripNul(value: string): string {
+  return value.includes("\u0000") ? value.replaceAll("\u0000", "") : value;
+}
+
 function toDeviceMetadata(config: Config): DeviceMetadata {
+  const rawHost = stripNul(hostname().replace(/\.local$/, "")).trim();
   return {
     deviceId: getOrCreateDeviceId(config),
-    hostname: hostname().replace(/\.local$/, ""),
+    hostname: rawHost || "unknown",
+  };
+}
+
+function capSessionModelUsages(
+  usages: SessionModelUsage[],
+): SessionModelUsage[] {
+  const cleaned = usages.map((usage) => ({
+    ...usage,
+    model: stripNul(usage.model),
+    cacheCreationTokens: usage.cacheCreationTokens ?? 0,
+  }));
+
+  if (cleaned.length <= INGEST_MAX_SESSION_MODEL_USAGES) {
+    return cleaned;
+  }
+
+  const head = cleaned.slice(0, INGEST_MAX_SESSION_MODEL_USAGES - 1);
+  const overflow = cleaned.slice(INGEST_MAX_SESSION_MODEL_USAGES - 1);
+  const existingOther = head.find((item) => item.model === "other");
+  const target: SessionModelUsage = existingOther ?? {
+    model: "other",
+    inputTokens: 0,
+    outputTokens: 0,
+    reasoningTokens: 0,
+    cachedTokens: 0,
+    cacheCreationTokens: 0,
+    totalTokens: 0,
+  };
+
+  for (const item of overflow) {
+    target.inputTokens += item.inputTokens;
+    target.outputTokens += item.outputTokens;
+    target.reasoningTokens += item.reasoningTokens;
+    target.cachedTokens += item.cachedTokens;
+    target.cacheCreationTokens =
+      (target.cacheCreationTokens ?? 0) + (item.cacheCreationTokens ?? 0);
+    target.totalTokens += item.totalTokens;
+  }
+
+  return existingOther ? head : [...head, target];
+}
+
+function isIngestTimestampValid(iso: string, maxMs: number): boolean {
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) && ms >= INGEST_MIN_TIMESTAMP_MS && ms <= maxMs;
+}
+
+export function filterValidUploadRecords(
+  buckets: UploadTokenBucket[],
+  sessions: UploadSessionMetadata[],
+  nowMs = Date.now(),
+): {
+  buckets: UploadTokenBucket[];
+  sessions: UploadSessionMetadata[];
+  skippedBuckets: number;
+  skippedSessions: number;
+} {
+  const maxMs = nowMs + INGEST_FUTURE_TOLERANCE_MS;
+  const validBuckets: UploadTokenBucket[] = [];
+  let skippedBuckets = 0;
+
+  for (const bucket of buckets) {
+    if (
+      bucket.source.trim().length === 0 ||
+      !isIngestTimestampValid(bucket.bucketStart, maxMs)
+    ) {
+      skippedBuckets++;
+      continue;
+    }
+    validBuckets.push(bucket);
+  }
+
+  const validSessions: UploadSessionMetadata[] = [];
+  let skippedSessions = 0;
+
+  for (const session of sessions) {
+    const firstMs = Date.parse(session.firstMessageAt);
+    const lastMs = Date.parse(session.lastMessageAt);
+    if (
+      session.source.trim().length === 0 ||
+      session.sessionHash.trim().length === 0 ||
+      !Number.isFinite(firstMs) ||
+      !Number.isFinite(lastMs) ||
+      firstMs < INGEST_MIN_TIMESTAMP_MS ||
+      firstMs > maxMs ||
+      lastMs < INGEST_MIN_TIMESTAMP_MS ||
+      lastMs > maxMs ||
+      firstMs > lastMs
+    ) {
+      skippedSessions++;
+      continue;
+    }
+    validSessions.push(
+      session.userMessageCount > session.messageCount
+        ? { ...session, userMessageCount: session.messageCount }
+        : session,
+    );
+  }
+
+  return {
+    buckets: validBuckets,
+    sessions: validSessions,
+    skippedBuckets,
+    skippedSessions,
   };
 }
 
@@ -165,7 +285,7 @@ function createProjectIdentityResolver(settings: ApiSettings) {
   const identities = new Map<string, ReturnType<typeof toProjectIdentity>>();
 
   return (project: string) => {
-    const name = project || "unknown";
+    const name = stripNul(project) || "unknown";
     let identity = identities.get(name);
     if (!identity) {
       identity = toProjectIdentity({
@@ -190,13 +310,18 @@ export function toUploadBuckets(
   ),
 ): UploadTokenBucket[] {
   const aggregated = new Map<string, UploadTokenBucket>();
+  const safeHostname = stripNul(device.hostname).trim() || "unknown";
 
   for (const bucket of buckets) {
+    const source = stripNul(bucket.source);
+    const model = stripNul(bucket.model);
     const project = resolveProject(bucket.project);
+    const projectKey = stripNul(project.projectKey);
+    const projectLabel = stripNul(project.projectLabel);
     const key = [
-      bucket.source,
-      bucket.model,
-      project.projectKey,
+      source,
+      model,
+      projectKey,
       bucket.bucketStart,
       device.deviceId,
     ].join("|");
@@ -214,13 +339,13 @@ export function toUploadBuckets(
     }
 
     aggregated.set(key, {
-      source: bucket.source,
-      model: bucket.model,
-      projectKey: project.projectKey,
-      projectLabel: project.projectLabel,
+      source,
+      model,
+      projectKey,
+      projectLabel,
       bucketStart: bucket.bucketStart,
       deviceId: device.deviceId,
-      hostname: device.hostname,
+      hostname: safeHostname,
       inputTokens: bucket.inputTokens,
       outputTokens: bucket.outputTokens,
       reasoningTokens: bucket.reasoningTokens || 0,
@@ -241,16 +366,18 @@ export function toUploadSessions(
     settings,
   ),
 ): UploadSessionMetadata[] {
+  const safeHostname = stripNul(device.hostname).trim() || "unknown";
+
   return sessions.map((session) => {
     const project = resolveProject(session.project);
 
     return {
-      source: session.source,
-      projectKey: project.projectKey,
-      projectLabel: project.projectLabel,
-      sessionHash: session.sessionHash,
+      source: stripNul(session.source),
+      projectKey: stripNul(project.projectKey),
+      projectLabel: stripNul(project.projectLabel),
+      sessionHash: stripNul(session.sessionHash),
       deviceId: device.deviceId,
-      hostname: device.hostname,
+      hostname: safeHostname,
       firstMessageAt: session.firstMessageAt,
       lastMessageAt: session.lastMessageAt,
       durationSeconds: session.durationSeconds,
@@ -263,8 +390,8 @@ export function toUploadSessions(
       cachedTokens: session.cachedTokens,
       cacheCreationTokens: session.cacheCreationTokens ?? 0,
       totalTokens: session.totalTokens,
-      primaryModel: session.primaryModel,
-      modelUsages: session.modelUsages,
+      primaryModel: stripNul(session.primaryModel),
+      modelUsages: capSessionModelUsages(session.modelUsages ?? []),
     };
   });
 }
@@ -273,9 +400,10 @@ class SyncFailure extends Error {
   constructor(
     message: string,
     readonly kind: "auth_error" | "error",
-    readonly causeError?: Error,
+    causeError?: Error,
   ) {
-    super(message);
+    super(message, causeError ? { cause: causeError } : undefined);
+    this.name = "SyncFailure";
   }
 }
 
@@ -408,7 +536,6 @@ export async function runSync(
       ? `Another sync is already running (${detail}). Skipping.`
       : "Another sync is already running. Skipping.";
 
-    markSyncFailed(source, message, "skipped_locked");
     logger.info(message);
     emitEvent({ type: "stage", stage: "skipped", message });
     return {
@@ -470,6 +597,12 @@ export async function runSync(
           "error",
         );
       }
+      if (failedSources.length > 0) {
+        throw new SyncFailure(
+          `Sync failed: no usage data collected and parsers failed (${failedSources.join(", ")}).`,
+          "error",
+        );
+      }
       if (!quiet) {
         logger.info("No new usage data found.");
       }
@@ -518,7 +651,11 @@ export async function runSync(
         );
       }
 
-      settings = null;
+      throw new SyncFailure(
+        `Could not fetch usage settings: ${(error as Error).message}`,
+        "error",
+        error as Error,
+      );
     }
 
     if (!settings) {
@@ -536,21 +673,66 @@ export async function runSync(
       settings,
     });
     const resolveProject = createProjectIdentityResolver(settings);
-    const uploadBuckets = toUploadBuckets(
+    const rawUploadBuckets = toUploadBuckets(
       allBuckets,
       settings,
       device,
       resolveProject,
     );
-    const uploadSessions = toUploadSessions(
+    const rawUploadSessions = toUploadSessions(
       allSessions,
       settings,
       device,
       resolveProject,
     );
+    const validated = filterValidUploadRecords(
+      rawUploadBuckets,
+      rawUploadSessions,
+    );
+    if (validated.skippedBuckets > 0 || validated.skippedSessions > 0) {
+      const skippedParts: string[] = [];
+      if (validated.skippedBuckets > 0) {
+        skippedParts.push(`${validated.skippedBuckets} buckets`);
+      }
+      if (validated.skippedSessions > 0) {
+        skippedParts.push(`${validated.skippedSessions} sessions`);
+      }
+      logger.warn(
+        `Skipped ${skippedParts.join(" + ")} with invalid or out-of-range timestamps before uploading.`,
+      );
+    }
+    const uploadBuckets = validated.buckets;
+    const uploadSessions = validated.sessions;
+
+    if (uploadBuckets.length === 0 && uploadSessions.length === 0) {
+      if (rebuild) {
+        throw new SyncFailure(
+          "Cannot rebuild: no valid usage records remain after validation. Remote history has not been changed.",
+          "error",
+        );
+      }
+      if (failedSources.length > 0) {
+        throw new SyncFailure(
+          `Sync failed: no valid usage data remained and parsers failed (${failedSources.join(", ")}).`,
+          "error",
+        );
+      }
+      if (!quiet) {
+        logger.info("No valid usage data to upload.");
+      }
+      markSyncSucceeded(source, { buckets: 0, sessions: 0 });
+      emitEvent({
+        type: "stage",
+        stage: "completed",
+        message: "No valid usage data to upload.",
+      });
+      return { buckets: 0, sessions: 0 };
+    }
+
     const previousManifest = loadUploadManifest();
     const uploadDiff = diffUploadManifest({
       buckets: uploadBuckets,
+      failedSources,
       previous: previousManifest,
       scope: manifestScope,
       sessions: uploadSessions,
@@ -662,7 +844,7 @@ export async function runSync(
       0,
     );
     if (snapshotResetDeviceId) {
-      // 清空本地指纹必须先落盘；删除或上传中断后，普通 sync 才会补传所有记录。
+      // 清空本地指纹并记录待删除设备必须先落盘；删除或上传中断后，普通 sync 才会重试删除或补传。
       // 此处不能使用会吞掉写盘错误的 persistUploadManifest。
       saveUploadManifest({
         ...uploadDiff.nextManifest,
@@ -671,15 +853,46 @@ export async function runSync(
           !rebuild && previousManifest ? previousManifest.scope : manifestScope,
         buckets: {},
         sessions: {},
+        pendingResetDeviceId: snapshotResetDeviceId,
       });
       snapshotResetAttempted = true;
       const deleted = await apiClient.deleteDeviceData(snapshotResetDeviceId);
+      // Clear pendingResetDeviceId right after remote deletion succeeds so an
+      // interrupted upload resumes without deleting newly uploaded batches.
+      persistUploadManifest(
+        {
+          ...uploadDiff.nextManifest,
+          scope: manifestScope,
+          buckets: {},
+          sessions: {},
+        },
+        quiet,
+      );
       if (!quiet) {
         logger.info(
           `Replacing the device snapshot (${deleted.deletedBuckets} buckets and ${deleted.deletedSessions} sessions cleared).`,
         );
       }
     }
+
+    const checkpointManifest: UploadManifest =
+      snapshotResetDeviceId ||
+      !previousManifest ||
+      uploadDiff.scopeChangedReasons.length > 0
+        ? {
+            version: uploadDiff.nextManifest.version,
+            scope: manifestScope,
+            buckets: {},
+            sessions: {},
+            updatedAt: uploadDiff.nextManifest.updatedAt,
+          }
+        : {
+            version: uploadDiff.nextManifest.version,
+            scope: manifestScope,
+            buckets: { ...previousManifest.buckets },
+            sessions: { ...previousManifest.sessions },
+            updatedAt: uploadDiff.nextManifest.updatedAt,
+          };
 
     if (!quiet) {
       const parts: string[] = [];
@@ -705,6 +918,57 @@ export async function runSync(
     let completedBatches = 0;
     let lastProgressWriteAt = 0;
     emitEvent({ type: "stage", stage: "uploading" });
+
+    const uploadSingleBatch = async (batchIdx: number) => {
+      const uploadBatch = uploadBatches[batchIdx];
+      if (!uploadBatch) {
+        throw new SyncFailure("Upload batch planning failed.", "error");
+      }
+      const { buckets: batch, sessions: batchSessions } = uploadBatch;
+      const result = await apiClient.ingest(
+        device,
+        batch,
+        batchSessions.length > 0 ? batchSessions : undefined,
+        quiet && !onEvent
+          ? undefined
+          : (sent, total) => reportProgress(batchIdx, sent, total),
+        {
+          syncAchievements: shouldSyncAchievementsForBatch(
+            batchIdx,
+            totalBatches,
+          ),
+        },
+      );
+
+      totalIngested += result.ingested ?? batch.length;
+      totalSessionsSynced += result.sessions ?? batchSessions.length;
+      batchSentBytes[batchIdx] = batchPayloadSizes[batchIdx] ?? 0;
+      completedBatches += 1;
+
+      for (const item of batch) {
+        checkpointManifest.buckets[getUploadBucketManifestKey(item)] =
+          getUploadBucketContentHash(item);
+      }
+      for (const item of batchSessions) {
+        checkpointManifest.sessions[getUploadSessionManifestKey(item)] =
+          getUploadSessionContentHash(item);
+      }
+      if (totalBatches > 1 && batchIdx < totalBatches - 1) {
+        checkpointManifest.updatedAt = new Date().toISOString();
+        persistUploadManifest(checkpointManifest, quiet);
+      }
+
+      emitEvent({
+        type: "progress",
+        sentBytes: Math.min(
+          batchSentBytes.reduce((sum, n) => sum + n, 0),
+          totalPayloadBytes,
+        ),
+        totalBytes: totalPayloadBytes,
+        batch: completedBatches,
+        totalBatches,
+      });
+    };
 
     const reportProgress = (
       batchIdx: number,
@@ -741,43 +1005,6 @@ export async function runSync(
           totalBatches,
         );
       }
-    };
-
-    const uploadSingleBatch = async (batchIdx: number) => {
-      const uploadBatch = uploadBatches[batchIdx];
-      if (!uploadBatch) {
-        throw new SyncFailure("Upload batch planning failed.", "error");
-      }
-      const { buckets: batch, sessions: batchSessions } = uploadBatch;
-      const result = await apiClient.ingest(
-        device,
-        batch,
-        batchSessions.length > 0 ? batchSessions : undefined,
-        quiet && !onEvent
-          ? undefined
-          : (sent, total) => reportProgress(batchIdx, sent, total),
-        {
-          syncAchievements: shouldSyncAchievementsForBatch(
-            batchIdx,
-            totalBatches,
-          ),
-        },
-      );
-
-      totalIngested += result.ingested ?? batch.length;
-      totalSessionsSynced += result.sessions ?? batchSessions.length;
-      batchSentBytes[batchIdx] = batchPayloadSizes[batchIdx] ?? 0;
-      completedBatches += 1;
-      emitEvent({
-        type: "progress",
-        sentBytes: Math.min(
-          batchSentBytes.reduce((sum, n) => sum + n, 0),
-          totalPayloadBytes,
-        ),
-        totalBytes: totalPayloadBytes,
-        batch: completedBatches,
-        totalBatches,
-      });
     };
 
     // Upload intermediate batches (syncAchievements: false) with bounded
@@ -818,7 +1045,12 @@ export async function runSync(
       await uploadSingleBatch(totalBatches - 1);
     }
 
-    if (!quiet && (totalBatches > 1 || changedBuckets.length > 0)) {
+    if (
+      !quiet &&
+      (totalBatches > 1 ||
+        changedBuckets.length > 0 ||
+        changedSessions.length > 0)
+    ) {
       writeUploadProgress(
         totalPayloadBytes,
         totalPayloadBytes,
@@ -910,7 +1142,7 @@ export async function runSync(
           " did not finish. Run tokenarena sync to retry. " +
           caughtError.message,
         caughtError.kind,
-        caughtError.causeError,
+        caughtError.cause instanceof Error ? caughtError.cause : undefined,
       );
     }
     markSyncFailed(source, caughtError.message, caughtError.kind);
@@ -928,7 +1160,7 @@ export async function runSync(
 
   logger.error(caughtError.message);
   if (throws) {
-    throw caughtError.causeError ?? caughtError;
+    throw caughtError;
   }
   process.exit(1);
 }

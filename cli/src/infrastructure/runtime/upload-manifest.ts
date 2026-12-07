@@ -38,6 +38,8 @@ function isUploadManifest(value: unknown): value is ParsedUploadManifest {
     typeof manifest.scope.projectHashSaltHash === "string" &&
     (manifest.scope.snapshotProtocolVersion === undefined ||
       typeof manifest.scope.snapshotProtocolVersion === "number") &&
+    (manifest.pendingResetDeviceId === undefined ||
+      typeof manifest.pendingResetDeviceId === "string") &&
     typeof manifest.updatedAt === "string" &&
     isRecordOfStrings(manifest.buckets) &&
     isRecordOfStrings(manifest.sessions)

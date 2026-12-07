@@ -10,10 +10,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const EXTENSION_ID = "rooveterinaryinc.roo-cline";
 const darwinRoot = join(homedir(), "Library", "Application Support", "Code");
+const cursorRoot = join(homedir(), "Library", "Application Support", "Cursor");
 const extDir = join(darwinRoot, "User", "globalStorage", EXTENSION_ID);
+const cursorExtDir = join(cursorRoot, "User", "globalStorage", EXTENSION_ID);
 
 // A map from absolute path → file content the mocked readFileSync returns.
 const fileContents = new Map<string, string>();
+// Optional file metadata (mtimeMs, size) for mocked statSync on files.
+const fileStats = new Map<string, { mtimeMs: number; size: number }>();
+// Optional realpath mappings for mocked realpathSync.
+const realPaths = new Map<string, string>();
 // A set of paths that statSync reports as existing directories.
 const directoryPaths = new Set<string>();
 // A map from absolute dir path → Dirent-like objects for readdirSync.
@@ -32,7 +38,18 @@ vi.mock("node:fs", async (importOriginal) => {
           isDirectory: () => true,
         } as ReturnType<typeof actual.statSync>;
       }
+      const stat = fileStats.get(path);
+      if (stat) {
+        return {
+          isDirectory: () => false,
+          mtimeMs: stat.mtimeMs,
+          size: stat.size,
+        } as ReturnType<typeof actual.statSync>;
+      }
       throw new Error(`ENOENT: no such file or directory, statSync '${path}'`);
+    },
+    realpathSync(path: string) {
+      return realPaths.get(path) ?? path;
     },
     readFileSync(path: string, _encoding: string) {
       if (fileContents.has(path)) return fileContents.get(path);
@@ -87,6 +104,8 @@ async function getParser() {
 describe("RooCodeParser", () => {
   beforeEach(() => {
     fileContents.clear();
+    fileStats.clear();
+    realPaths.clear();
     directoryPaths.clear();
     dirEntries.clear();
   });
@@ -403,6 +422,161 @@ describe("RooCodeParser", () => {
 
     // Verify there are user events (from "ask" and "user_feedback")
     expect(session.userMessageCount).toBeGreaterThanOrEqual(1);
+  });
+
+  it("ignores out-of-range/0/null timestamps without throwing and handles Windows workspace paths", async () => {
+    setupExtDir();
+    const taskId = "task-ts";
+    const tasksDir = join(extDir, "tasks");
+    addFile(
+      join(tasksDir, "_index.json"),
+      JSON.stringify({
+        entries: [
+          { id: taskId, workspace: "C:\\Users\\Dev\\RooProj\\" },
+          { id: "../../etc/passwd", workspace: "/bad" },
+        ],
+      }),
+    );
+    addFile(
+      join(tasksDir, taskId, "ui_messages.json"),
+      JSON.stringify([
+        {
+          type: "say",
+          say: "api_req_started",
+          ts: 1e20, // overflow Date -> Invalid Date previously crashed!
+          text: JSON.stringify({ tokensIn: 999, tokensOut: 1 }),
+        },
+        {
+          type: "say",
+          say: "api_req_started",
+          ts: null,
+          text: JSON.stringify({ tokensIn: 999, tokensOut: 1 }),
+        },
+        {
+          type: "say",
+          say: "api_req_started",
+          ts: 0,
+          text: JSON.stringify({ tokensIn: 999, tokensOut: 1 }),
+        },
+        {
+          type: "say",
+          say: "api_req_started",
+          ts: 1712880000000,
+          text: JSON.stringify({
+            tokensIn: 120,
+            tokensOut: 30,
+            model: "claude-sonnet-4",
+          }),
+        },
+      ]),
+    );
+
+    const result = await (await getParser()).parse();
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]).toMatchObject({
+      project: "RooProj",
+      inputTokens: 120,
+      outputTokens: 30,
+      totalTokens: 150,
+    });
+    expect(result.sessions).toHaveLength(1);
+    expect(result.sessions[0]?.firstMessageAt).not.toContain("1970-01-01");
+  });
+
+  it("deduplicates tasks across IDE hosts keeping the newest/largest ui_messages.json and falls back when _index.json is empty", async () => {
+    directoryPaths.add(extDir);
+    directoryPaths.add(cursorExtDir);
+
+    const taskId = "task-shared";
+    // Code has empty _index.json -> falls back to scanning tasks/
+    addFile(
+      join(extDir, "tasks", "_index.json"),
+      JSON.stringify({ entries: [] }),
+    );
+    addDirEntries(join(extDir, "tasks"), [
+      { name: taskId, isDirectory: () => true },
+    ]);
+    addFile(
+      join(extDir, "tasks", taskId, "history_item.json"),
+      JSON.stringify({ id: taskId, workspace: "/work/shared" }),
+    );
+    const oldUiPath = join(extDir, "tasks", taskId, "ui_messages.json");
+    addFile(
+      oldUiPath,
+      JSON.stringify([
+        {
+          type: "say",
+          say: "api_req_started",
+          ts: 1712880000000,
+          text: JSON.stringify({
+            tokensIn: 100,
+            tokensOut: 50,
+            model: "gpt-4o",
+          }),
+        },
+      ]),
+    );
+    fileStats.set(oldUiPath, { mtimeMs: 1000, size: 100 });
+
+    // Cursor has newer copy of the same taskId with an extra message
+    addFile(
+      join(cursorExtDir, "tasks", "_index.json"),
+      JSON.stringify({
+        entries: [{ id: taskId, workspace: "/work/shared" }],
+      }),
+    );
+    const newUiPath = join(cursorExtDir, "tasks", taskId, "ui_messages.json");
+    addFile(
+      newUiPath,
+      JSON.stringify([
+        {
+          type: "say",
+          say: "api_req_started",
+          ts: 1712880000000,
+          text: JSON.stringify({
+            tokensIn: 100,
+            tokensOut: 50,
+            model: "gpt-4o",
+          }),
+        },
+        {
+          type: "say",
+          say: "api_req_started",
+          ts: 1712880010000,
+          text: JSON.stringify({
+            tokensIn: 200,
+            tokensOut: 80,
+            model: "gpt-4o",
+          }),
+        },
+      ]),
+    );
+    fileStats.set(newUiPath, { mtimeMs: 2000, size: 250 });
+
+    const result = await (await getParser()).parse();
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]).toMatchObject({
+      inputTokens: 300,
+      outputTokens: 130,
+      totalTokens: 430,
+    });
+    expect(result.sessions).toHaveLength(1);
+  });
+
+  it("propagates partial when ui_messages.json is corrupt", async () => {
+    setupExtDir();
+    const tasksDir = join(extDir, "tasks");
+    addFile(
+      join(tasksDir, "_index.json"),
+      JSON.stringify({
+        entries: [{ id: "bad-task", workspace: "/work/app" }],
+      }),
+    );
+    addFile(join(tasksDir, "bad-task", "ui_messages.json"), "{broken");
+
+    const result = await (await getParser()).parse();
+    expect(result.partial).toBe(true);
+    expect(result.buckets).toEqual([]);
   });
 });
 

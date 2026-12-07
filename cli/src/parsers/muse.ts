@@ -5,6 +5,7 @@ import { aggregateToBuckets } from "../domain/aggregator";
 import type { ParseResult, TokenUsageEntry } from "../domain/types";
 import { readFileSafe } from "../infrastructure/fs/utils";
 import { registerParser } from "./registry";
+import { stripUtf8Bom } from "./shared/parsing-utils";
 import type { IParser, ToolDefinition } from "./types";
 
 const TOOL_ID = "muse";
@@ -66,7 +67,9 @@ function tokenCount(value: unknown): number | null {
 
 /** Validate one parsed JSONL value; returns null for anything unusable. */
 export function parseMuseRecord(value: unknown): MuseUsageRecord | null {
-  if (typeof value !== "object" || value === null) return null;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return null;
+  }
   const raw = value as Record<string, unknown>;
   const ts = raw.ts;
   if (
@@ -79,9 +82,11 @@ export function parseMuseRecord(value: unknown): MuseUsageRecord | null {
   }
   const inputTokens = tokenCount(raw.inputTokens);
   const outputTokens = tokenCount(raw.outputTokens);
-  const messageId = typeof raw.messageId === "string" ? raw.messageId : "";
-  const sessionId = typeof raw.sessionId === "string" ? raw.sessionId : "";
-  const agentId = typeof raw.agentId === "string" ? raw.agentId : "";
+  const messageId =
+    typeof raw.messageId === "string" ? raw.messageId.trim() : "";
+  const sessionId =
+    typeof raw.sessionId === "string" ? raw.sessionId.trim() : "";
+  const agentId = typeof raw.agentId === "string" ? raw.agentId.trim() : "";
   if (inputTokens === null || outputTokens === null) return null;
   if (!messageId || !sessionId || !agentId) return null;
   const model =
@@ -132,6 +137,7 @@ export function museRecordsToEntries(
   const seen = new Set<string>();
   const entries: TokenUsageEntry[] = [];
   for (const record of records) {
+    if (record.inputTokens + record.outputTokens === 0) continue;
     // JSON-encode the pair so the key is unambiguous: there is no separator
     // byte to lose, and ("ab", "c") can never collide with ("a", "bc").
     const key = JSON.stringify([record.sessionId, record.messageId]);
@@ -186,7 +192,7 @@ export class MuseParser implements IParser {
 
     const records: MuseUsageRecord[] = [];
     let partial = false;
-    for (const line of content.split("\n")) {
+    for (const line of stripUtf8Bom(content).split("\n")) {
       const trimmed = line.trim();
       if (!trimmed) continue;
       let parsed: unknown;

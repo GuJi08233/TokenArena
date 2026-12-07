@@ -16,6 +16,11 @@ import {
   trimTrailingSeparators,
 } from "../infrastructure/fs/utils";
 import { registerParser } from "./registry";
+import {
+  extractProjectLeaf,
+  safeTimestamp,
+  stripUtf8Bom,
+} from "./shared/parsing-utils";
 import type { IParser, ToolDefinition } from "./types";
 
 const TOOL_ID = "qodercli";
@@ -71,6 +76,9 @@ function createToolDefinition(projectsDir: string): ToolDefinition {
 }
 
 function toSafeNumber(value: unknown): number {
+  if (typeof value === "boolean" || value === null || value === undefined) {
+    return 0;
+  }
   const numberValue = Number(value);
   return Number.isFinite(numberValue) && numberValue > 0 ? numberValue : 0;
 }
@@ -106,7 +114,7 @@ export function classifyQoderEntrypoint(
   let hasCli = false;
   let hasAcp = false;
 
-  for (const line of content.split("\n")) {
+  for (const line of stripUtf8Bom(content).split("\n")) {
     if (!line.trim()) continue;
     try {
       const obj = JSON.parse(line) as { entrypoint?: string };
@@ -138,9 +146,7 @@ function projectFromEncodedSlug(slug: string): string {
 }
 
 function projectFromCwd(cwd: string | undefined): string {
-  if (!cwd) return "unknown";
-  const leaf = basename(trimTrailingSeparators(cwd, "\\/"));
-  return leaf || "unknown";
+  return extractProjectLeaf(cwd);
 }
 
 interface QuotaBucket {
@@ -185,12 +191,18 @@ interface RunManifest {
   project_id?: string;
 }
 
-function parseRunManifest(content: string | null): RunManifest | null {
-  if (!content) return null;
+function parseRunManifest(content: string | null): {
+  manifest: RunManifest | null;
+  corrupt: boolean;
+} {
+  if (!content) return { manifest: null, corrupt: false };
   try {
-    return JSON.parse(content) as RunManifest;
+    return {
+      manifest: JSON.parse(stripUtf8Bom(content)) as RunManifest,
+      corrupt: false,
+    };
   } catch {
-    return null;
+    return { manifest: null, corrupt: true };
   }
 }
 
@@ -211,7 +223,7 @@ export function extractCreditSnapshotsFromLog(
   let sessionId = meta.defaultSessionId || meta.runId;
   let model = meta.defaultModel || CREDIT_MODEL_FALLBACK;
 
-  for (const line of logContent.split("\n")) {
+  for (const line of stripUtf8Bom(logContent).split("\n")) {
     if (!line.trim()) continue;
 
     // session.config.loaded ... session=<id> ... model="efficient"
@@ -236,8 +248,8 @@ export function extractCreditSnapshotsFromLog(
       continue;
     }
 
-    const timestamp = new Date(tsMatch[1]);
-    if (Number.isNaN(timestamp.getTime())) continue;
+    const timestamp = safeTimestamp(tsMatch[1]);
+    if (!timestamp) continue;
 
     snapshots.push({
       timestamp,
@@ -325,24 +337,36 @@ export class QoderCliParser implements IParser {
     const sessionEvents: SessionEvent[] = [];
 
     // Sessions from cli transcripts (timing only — no token usage on disk).
-    this.parseProjectSessions(sessionEvents);
+    const sessionsPartial = this.parseProjectSessions(sessionEvents);
 
     // Credits from quota snapshots in run logs (not tokens).
-    entries.push(...this.parseCreditDeltas());
+    const credits = this.parseCreditDeltas();
+    entries.push(...credits.entries);
+
+    const partial = sessionsPartial || credits.partial;
 
     return {
       buckets: aggregateToBuckets(entries),
       sessions: extractSessions(sessionEvents, entries),
+      ...(partial ? { partial: true } : {}),
     };
   }
 
-  private parseProjectSessions(sessionEvents: SessionEvent[]): void {
-    if (!existsSync(this.projectsDir)) return;
+  private parseProjectSessions(sessionEvents: SessionEvent[]): boolean {
+    if (!existsSync(this.projectsDir)) return false;
+
+    let partial = false;
 
     for (const filePath of findJsonlFiles(this.projectsDir)) {
       if (basename(filePath).startsWith("verified-")) continue;
 
-      const content = readFileSafe(filePath);
+      const rawContent = readFileSafe(filePath);
+      if (rawContent === null) {
+        partial = true;
+        continue;
+      }
+
+      const content = stripUtf8Bom(rawContent);
       if (!content) continue;
 
       // Shared ~/.qoder/projects holds both qodercli and Qoder IDE (acp).
@@ -356,21 +380,15 @@ export class QoderCliParser implements IParser {
         try {
           const obj = JSON.parse(line) as Record<string, unknown> & {
             type?: string;
-            timestamp?: string | number;
+            timestamp?: unknown;
             entrypoint?: string;
           };
 
           if (obj.entrypoint === IDE_ENTRYPOINT) continue;
           if (obj.type !== "user" && obj.type !== "assistant") continue;
 
-          const timestamp = obj.timestamp;
-          if (timestamp == null) continue;
-          const ts = new Date(
-            typeof timestamp === "number" && timestamp < 1e12
-              ? timestamp * 1000
-              : timestamp,
-          );
-          if (Number.isNaN(ts.getTime())) continue;
+          const ts = safeTimestamp(obj.timestamp);
+          if (!ts) continue;
 
           sessionEvents.push({
             sessionId,
@@ -380,18 +398,23 @@ export class QoderCliParser implements IParser {
             role: isHumanPromptRecord(obj) ? "user" : "assistant",
           });
         } catch {
-          // Ignore malformed lines
+          partial = true;
         }
       }
     }
+
+    return partial;
   }
 
   /**
    * Parse credit consumption from run logs.
    * There is no token data here — only quota/usage credit totals.
    */
-  private parseCreditDeltas(): TokenUsageEntry[] {
-    if (!existsSync(this.runsDir)) return [];
+  private parseCreditDeltas(): {
+    entries: TokenUsageEntry[];
+    partial: boolean;
+  } {
+    if (!existsSync(this.runsDir)) return { entries: [], partial: false };
 
     let runDirs: import("node:fs").Dirent[];
     try {
@@ -399,10 +422,11 @@ export class QoderCliParser implements IParser {
         d.isDirectory(),
       );
     } catch {
-      return [];
+      return { entries: [], partial: true };
     }
 
     const allSnapshots: CreditSnapshot[] = [];
+    let partial = false;
 
     for (const dir of runDirs) {
       const runPath = join(this.runsDir, dir.name);
@@ -410,13 +434,28 @@ export class QoderCliParser implements IParser {
       if (!existsSync(logPath)) continue;
 
       const logContent = readFileSafe(logPath);
-      if (!logContent?.includes("quota/usage response:")) {
+      if (logContent === null) {
+        partial = true;
+        continue;
+      }
+      if (!logContent.includes("quota/usage response:")) {
         continue;
       }
 
-      const manifest = parseRunManifest(
-        readFileSafe(join(runPath, "manifest.json")),
-      );
+      const manifestPath = join(runPath, "manifest.json");
+      let manifest: RunManifest | null = null;
+      if (existsSync(manifestPath)) {
+        const manifestContent = readFileSafe(manifestPath);
+        if (manifestContent === null) {
+          partial = true;
+        } else {
+          const parsedManifest = parseRunManifest(manifestContent);
+          manifest = parsedManifest.manifest;
+          if (parsedManifest.corrupt) {
+            partial = true;
+          }
+        }
+      }
       const project = manifest?.project_id
         ? projectFromEncodedSlug(manifest.project_id)
         : projectFromCwd(manifest?.cwd);
@@ -430,7 +469,7 @@ export class QoderCliParser implements IParser {
 
     // Global chronological delta across all runs so we capture usage between
     // process starts (each run usually logs quota once at startup).
-    return creditSnapshotsToEntries(allSnapshots);
+    return { entries: creditSnapshotsToEntries(allSnapshots), partial };
   }
 
   listSourceFiles(): string[] {
@@ -463,13 +502,26 @@ export class QoderCliParser implements IParser {
     return files;
   }
 
+  private hasCliProjectTranscript(): boolean {
+    if (!existsSync(this.projectsDir)) return false;
+    for (const filePath of findJsonlFiles(this.projectsDir)) {
+      if (basename(filePath).startsWith("verified-")) continue;
+      const content = readFileSafe(filePath);
+      if (content && classifyQoderEntrypoint(content) === CLI_ENTRYPOINT) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   isInstalled(): boolean {
-    // Prefer CLI-specific markers; plain ~/.qoder also exists for the IDE alone.
+    // Prefer CLI-specific markers; plain ~/.qoder/projects also exists for the
+    // Qoder IDE (acp) alone, so inspect transcripts before reporting installed.
     return (
       isQodercliBinaryPresent() ||
       existsSync(this.runsDir) ||
       existsSync(this.logsDir) ||
-      existsSync(this.projectsDir)
+      this.hasCliProjectTranscript()
     );
   }
 }

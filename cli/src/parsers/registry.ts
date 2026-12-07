@@ -7,7 +7,10 @@ const parsers = new Map<string, IParser>();
 
 export function registerParser(parser: IParser): void {
   parsers.set(parser.tool.id, parser);
-  if (!TOOLS.find((tool) => tool.id === parser.tool.id)) {
+  const existingIndex = TOOLS.findIndex((tool) => tool.id === parser.tool.id);
+  if (existingIndex >= 0) {
+    TOOLS[existingIndex] = parser.tool;
+  } else {
     TOOLS.push(parser.tool);
   }
 }
@@ -23,15 +26,30 @@ export function getAllParsers(): IParser[] {
 export function isToolInstalled(toolId: string): boolean {
   const parser = parsers.get(toolId);
   if (parser?.isInstalled) {
-    return parser.isInstalled();
+    try {
+      return parser.isInstalled();
+    } catch {
+      return false;
+    }
   }
 
   const tool = TOOLS.find((candidate) => candidate.id === toolId);
-  return tool ? existsSync(tool.dataDir) : false;
+  if (!tool) return false;
+  try {
+    return existsSync(tool.dataDir);
+  } catch {
+    return false;
+  }
 }
 
 export function detectInstalledTools(): ToolDefinition[] {
-  return TOOLS.filter((tool) => isToolInstalled(tool.id));
+  return TOOLS.filter((tool) => {
+    try {
+      return isToolInstalled(tool.id);
+    } catch {
+      return false;
+    }
+  });
 }
 
 export function getAllTools(): ToolDefinition[] {

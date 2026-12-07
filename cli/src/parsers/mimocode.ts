@@ -8,8 +8,16 @@ import type {
   SessionEvent,
   TokenUsageEntry,
 } from "../domain/types";
-import { readSqliteRows } from "../infrastructure/sqlite";
+import {
+  type SqliteReadonlySession,
+  withSqliteReadonlySession,
+} from "../infrastructure/sqlite";
 import { registerParser } from "./registry";
+import {
+  extractProjectLeaf,
+  safeTimestamp,
+  safeTokenCount,
+} from "./shared/parsing-utils";
 import type { IParser, ParseCacheInputs, ToolDefinition } from "./types";
 
 const TOOL_ID = "mimocode";
@@ -171,24 +179,22 @@ interface MimocodeSessionRow {
   directory?: unknown;
 }
 
-function getMimocodeDbPaths(): string[] {
+export function getMimocodeDbPaths(
+  env: NodeJS.ProcessEnv = process.env,
+): string[] {
   const paths = [
-    process.env.TOKEN_ARENA_MIMOCODE_DB,
+    env.TOKEN_ARENA_MIMOCODE_DB,
+    env.XDG_DATA_HOME
+      ? join(env.XDG_DATA_HOME, "mimocode", "mimocode.db")
+      : undefined,
     DEFAULT_DB_PATH,
-    process.env.LOCALAPPDATA
-      ? join(process.env.LOCALAPPDATA, "mimocode", "mimocode.db")
+    env.LOCALAPPDATA
+      ? join(env.LOCALAPPDATA, "mimocode", "mimocode.db")
       : undefined,
-    process.env.APPDATA
-      ? join(process.env.APPDATA, "mimocode", "mimocode.db")
-      : undefined,
+    env.APPDATA ? join(env.APPDATA, "mimocode", "mimocode.db") : undefined,
   ].filter((value): value is string => Boolean(value));
 
   return Array.from(new Set(paths));
-}
-
-function toSafeNumber(value: unknown): number {
-  const n = Number(value);
-  return Number.isFinite(n) && n >= 0 ? Math.round(n) : 0;
 }
 
 function getNonEmptyString(value: unknown): string | undefined {
@@ -209,15 +215,6 @@ function seenMessage(
   return false;
 }
 
-function extractProject(directory: unknown): string {
-  if (typeof directory !== "string" || !directory) return "unknown";
-  const parts = directory
-    .replace(/[/\\]+$/, "")
-    .split(/[/\\]/)
-    .filter(Boolean);
-  return parts.length > 0 ? parts[parts.length - 1] : "unknown";
-}
-
 function isMissingSchemaError(error: unknown): boolean {
   const message =
     error instanceof Error
@@ -228,14 +225,14 @@ function isMissingSchemaError(error: unknown): boolean {
   );
 }
 
-async function queryWithSchemaFallback<TRow>(
-  dbPath: string,
+function queryWithSchemaFallback<TRow>(
+  session: SqliteReadonlySession,
   queries: readonly string[],
-): Promise<TRow[]> {
+): TRow[] {
   let lastError: unknown;
   for (let i = 0; i < queries.length; i++) {
     try {
-      return await readSqliteRows<TRow>(dbPath, queries[i]);
+      return session.query<TRow>(queries[i]);
     } catch (error) {
       lastError = error;
       if (i < queries.length - 1 && isMissingSchemaError(error)) {
@@ -245,28 +242,6 @@ async function queryWithSchemaFallback<TRow>(
     }
   }
   throw lastError;
-}
-
-function toTimestamp(value: unknown): Date | null {
-  if (typeof value === "number") {
-    if (!Number.isFinite(value) || value <= 0) return null;
-    // MiMoCode stores timestamps in milliseconds
-    const d = new Date(value > 1e12 ? value : value * 1000);
-    return Number.isNaN(d.getTime()) ? null : d;
-  }
-  if (typeof value === "string") {
-    const trimmed = value.trim();
-    if (!trimmed) return null;
-    const n = Number(trimmed);
-    if (Number.isFinite(n)) {
-      if (n <= 0) return null;
-      const d = new Date(n > 1e12 ? n : n * 1000);
-      return Number.isNaN(d.getTime()) ? null : d;
-    }
-    const d = new Date(trimmed);
-    return Number.isNaN(d.getTime()) ? null : d;
-  }
-  return null;
 }
 
 export class MimocodeParser implements IParser {
@@ -333,13 +308,18 @@ export class MimocodeParser implements IParser {
     seenSessionMessages: Set<string>,
     projectBySession: Map<string, string>,
   ): Promise<{ entries: TokenUsageEntry[]; sessionEvents: SessionEvent[] }> {
-    const messageRows = await queryWithSchemaFallback<MimocodeMessageRow>(
+    const { messageRows, sessionRows } = await withSqliteReadonlySession(
       dbPath,
-      MESSAGES_QUERIES,
-    );
-    const sessionRows = await queryWithSchemaFallback<MimocodeSessionRow>(
-      dbPath,
-      SESSIONS_QUERIES,
+      (session) => ({
+        messageRows: queryWithSchemaFallback<MimocodeMessageRow>(
+          session,
+          MESSAGES_QUERIES,
+        ),
+        sessionRows: queryWithSchemaFallback<MimocodeSessionRow>(
+          session,
+          SESSIONS_QUERIES,
+        ),
+      }),
     );
 
     const entries: TokenUsageEntry[] = [];
@@ -350,22 +330,24 @@ export class MimocodeParser implements IParser {
       const rawSessionId = getNonEmptyString(row.sessionId);
       const sessionId = rawSessionId ?? "unknown";
       const messageId = getNonEmptyString(row.messageId);
-      const project = extractProject(row.directory);
+      const project = extractProjectLeaf(
+        typeof row.directory === "string" ? row.directory : null,
+      );
       if (rawSessionId && project !== "unknown") {
         projectBySession.set(rawSessionId, project);
       }
 
       const timestamp =
-        toTimestamp(row.timeCreated) ?? toTimestamp(row.timeCompleted);
+        safeTimestamp(row.timeCreated) ?? safeTimestamp(row.timeCompleted);
       if (!timestamp) continue;
 
       const model = getNonEmptyString(row.modelID) ?? "unknown";
 
-      const inputTokens = toSafeNumber(row.inputTokens);
-      const outputTokens = toSafeNumber(row.outputTokens);
-      const reasoningTokens = toSafeNumber(row.reasoningTokens);
-      const cachedTokens = toSafeNumber(row.cacheReadTokens);
-      const cacheCreationTokens = toSafeNumber(row.cacheWriteTokens);
+      const inputTokens = safeTokenCount(row.inputTokens);
+      const outputTokens = safeTokenCount(row.outputTokens);
+      const reasoningTokens = safeTokenCount(row.reasoningTokens);
+      const cachedTokens = safeTokenCount(row.cacheReadTokens);
+      const cacheCreationTokens = safeTokenCount(row.cacheWriteTokens);
 
       if (
         inputTokens +
@@ -399,7 +381,7 @@ export class MimocodeParser implements IParser {
     // Parse session events for session extraction
     for (const row of sessionRows) {
       const timestamp =
-        toTimestamp(row.timeCreated) ?? toTimestamp(row.timeCompleted);
+        safeTimestamp(row.timeCreated) ?? safeTimestamp(row.timeCompleted);
       const rawSessionId = getNonEmptyString(row.sessionId);
       const sessionId = rawSessionId ?? "unknown";
       const messageId = getNonEmptyString(row.messageId);
@@ -411,7 +393,9 @@ export class MimocodeParser implements IParser {
         continue;
       }
 
-      const rowProject = extractProject(row.directory);
+      const rowProject = extractProjectLeaf(
+        typeof row.directory === "string" ? row.directory : null,
+      );
       const project =
         rowProject !== "unknown"
           ? rowProject

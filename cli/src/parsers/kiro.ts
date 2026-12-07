@@ -1,19 +1,21 @@
-import { execFileSync } from "node:child_process";
 import {
-  copyFileSync,
+  type Dirent,
   existsSync,
-  mkdtempSync,
   readdirSync,
   readFileSync,
-  rmSync,
   statSync,
 } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { aggregateToBuckets } from "../domain/aggregator";
 import type { ParseResult, TokenUsageEntry } from "../domain/types";
-import { getSqliteCliCandidates } from "../infrastructure/sqlite";
+import { readSqliteRowsReadonly } from "../infrastructure/sqlite";
 import { registerParser } from "./registry";
+import {
+  safeTimestamp,
+  safeTokenCount,
+  stripUtf8Bom,
+} from "./shared/parsing-utils";
 import type { IParser, ParseCacheInputs, ToolDefinition } from "./types";
 
 const KIROAGENT_RELATIVE = join("User", "globalStorage", "kiro.kiroagent");
@@ -38,12 +40,6 @@ function getDefaultBasePath(): string {
   return join(xdgConfigHome, "Kiro", KIROAGENT_RELATIVE);
 }
 
-const TOOL: ToolDefinition = {
-  id: "kiro",
-  name: "Kiro",
-  dataDir: getDefaultBasePath(),
-};
-
 function getKiroBasePath(): string | null {
   const explicit = process.env.KIRO_BASE_PATH?.trim();
   if (explicit) {
@@ -54,116 +50,95 @@ function getKiroBasePath(): string | null {
   return existsSync(def) ? def : null;
 }
 
-function isLockError(err: unknown): boolean {
-  return (
-    err instanceof Error &&
-    typeof err.message === "string" &&
-    /database is locked/i.test(err.message)
-  );
-}
-
 const TOKENS_SQL =
   "SELECT id, model, tokens_prompt, tokens_generated, timestamp " +
   "FROM tokens_generated " +
   "WHERE tokens_prompt > 0 OR tokens_generated > 0 " +
   "ORDER BY id ASC";
 
-function queryDb(dbPath: string, sql: string): unknown[] {
-  const [command] = getSqliteCliCandidates();
-  if (!command) {
-    // Same shape as the spawn error, which `parse()` turns into a hint.
-    throw new Error("spawnSync sqlite3 ENOENT");
-  }
-
-  const out = execFileSync(command, ["-json", dbPath, sql], {
-    encoding: "utf-8",
-    maxBuffer: 100 * 1024 * 1024,
-    timeout: 30000,
-  });
-  const trimmed = out.trim();
-  if (!trimmed || trimmed === "[]") return [];
-  return JSON.parse(trimmed) as unknown[];
-}
-
 interface DbRow {
-  id: number;
-  model: string;
-  tokens_prompt: number;
-  tokens_generated: number;
-  timestamp: string;
+  id?: unknown;
+  model?: unknown;
+  tokens_prompt?: unknown;
+  tokens_generated?: unknown;
+  timestamp?: unknown;
 }
 
-function readDb(dbPath: string): DbRow[] {
-  try {
-    return queryDb(dbPath, TOKENS_SQL) as DbRow[];
-  } catch (err) {
-    if (!isLockError(err)) throw err;
-    const snapshotDir = mkdtempSync(join(tmpdir(), "vibe-usage-kiro-"));
-    const queryPath = join(snapshotDir, "devdata.sqlite");
-    copyFileSync(dbPath, queryPath);
-    for (const suffix of ["-shm", "-wal"]) {
-      const companion = `${dbPath}${suffix}`;
-      if (existsSync(companion))
-        copyFileSync(companion, `${queryPath}${suffix}`);
-    }
-    try {
-      return queryDb(queryPath, TOKENS_SQL) as DbRow[];
-    } finally {
-      rmSync(snapshotDir, { recursive: true, force: true });
-    }
-  }
+async function readDb(dbPath: string): Promise<DbRow[]> {
+  return readSqliteRowsReadonly<DbRow>(dbPath, TOKENS_SQL);
 }
 
 interface JsonlRow {
-  model?: string;
-  promptTokens?: number;
-  generatedTokens?: number;
+  model?: unknown;
+  promptTokens?: unknown;
+  generatedTokens?: unknown;
+  tokens_prompt?: unknown;
+  tokens_generated?: unknown;
+  timestamp?: unknown;
+  createdAt?: unknown;
+  created_at?: unknown;
+  time?: unknown;
 }
 
-function readJsonl(jsonlPath: string): DbRow[] {
+function readJsonl(jsonlPath: string): { rows: DbRow[]; partial: boolean } {
   let raw: string;
   try {
     raw = readFileSync(jsonlPath, "utf-8");
   } catch {
-    return [];
+    return { rows: [], partial: existsSync(jsonlPath) };
   }
-  const lines = raw
+  const lines = stripUtf8Bom(raw)
     .split("\n")
     .map((l) => l.trim())
     .filter(Boolean);
-  if (lines.length === 0) return [];
+  if (lines.length === 0) return { rows: [], partial: false };
 
-  let mtime: Date;
+  let fallbackTimestamp: string | null = null;
   try {
-    mtime = statSync(jsonlPath).mtime;
+    const mtime = safeTimestamp(statSync(jsonlPath).mtime);
+    if (mtime) {
+      fallbackTimestamp = mtime.toISOString();
+    }
   } catch {
-    mtime = new Date();
+    // Never fabricate Date.now(); only rows with an explicit timestamp survive.
   }
-  const ts = mtime
-    .toISOString()
-    .replace("T", " ")
-    .replace("Z", "")
-    .slice(0, 19);
 
   const rows: DbRow[] = [];
+  let partial = false;
   for (let i = 0; i < lines.length; i++) {
     try {
-      const obj = JSON.parse(lines[i]) as JsonlRow;
+      const parsed: unknown = JSON.parse(lines[i]);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        partial = true;
+        continue;
+      }
+      const obj = parsed as JsonlRow;
+      const timestamp =
+        obj.timestamp ??
+        obj.createdAt ??
+        obj.created_at ??
+        obj.time ??
+        fallbackTimestamp;
       rows.push({
         id: i + 1,
-        model: obj.model || "agent",
-        tokens_prompt: obj.promptTokens || 0,
-        tokens_generated: obj.generatedTokens || 0,
-        timestamp: ts,
+        model:
+          typeof obj.model === "string" && obj.model.trim()
+            ? obj.model
+            : "agent",
+        tokens_prompt: safeTokenCount(obj.promptTokens ?? obj.tokens_prompt),
+        tokens_generated: safeTokenCount(
+          obj.generatedTokens ?? obj.tokens_generated,
+        ),
+        timestamp,
       });
     } catch {
-      // skip malformed lines
+      partial = true;
     }
   }
-  return rows;
+  return { rows, partial };
 }
 
-interface ModelWindow {
+export interface ModelWindow {
   startMs: number;
   endMs: number;
   /** Running maximum of `endMs` over indices `0..i` for pruned interval lookup. */
@@ -175,7 +150,7 @@ const MODEL_WINDOW_TOLERANCE_MS = 10 * 60 * 1000;
 
 function buildModelTimeline(base: string): ModelWindow[] {
   const timeline: ModelWindow[] = [];
-  let entries: import("node:fs").Dirent[];
+  let entries: Dirent[];
   try {
     entries = readdirSync(base, { withFileTypes: true });
   } catch {
@@ -196,9 +171,11 @@ function buildModelTimeline(base: string): ModelWindow[] {
         const data = JSON.parse(readFileSync(join(dirPath, file), "utf-8"));
         const meta = data?.metadata;
         if (!meta?.modelId || !meta?.startTime) continue;
-        const startMs = Number(meta.startTime);
-        const endMs = Number(meta.endTime || meta.startTime);
-        if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) continue;
+        const startDate = parseDbTimestamp(meta.startTime);
+        if (!startDate) continue;
+        const startMs = startDate.getTime();
+        const endDate = parseDbTimestamp(meta.endTime ?? meta.startTime);
+        const endMs = endDate ? Math.max(startMs, endDate.getTime()) : startMs;
         timeline.push({
           startMs,
           endMs,
@@ -221,7 +198,7 @@ function buildModelTimeline(base: string): ModelWindow[] {
   return timeline;
 }
 
-function resolveModel(timeline: ModelWindow[], ts: Date): string | null {
+export function resolveModel(timeline: ModelWindow[], ts: Date): string | null {
   if (!timeline.length) return null;
   const t = ts.getTime();
   if (!Number.isFinite(t)) return null;
@@ -252,12 +229,11 @@ function resolveModel(timeline: ModelWindow[], ts: Date): string | null {
       bestDist = 0;
     } else if (enclosingModel === null) {
       const d = Math.min(Math.abs(t - e.startMs), Math.abs(t - e.endMs));
-      if (d <= bestDist) {
-        // Break ties in favor of earlier index to match linear-scan order.
-        if (d < bestDist || best === null) {
-          bestDist = d;
-          best = e.model;
-        }
+      if (d < MODEL_WINDOW_TOLERANCE_MS && d <= bestDist) {
+        // Scanning right-to-left: overwrite on equal distance so ties break in
+        // favor of the earlier index, matching linear-scan order.
+        bestDist = d;
+        best = e.model;
       }
     }
   }
@@ -266,7 +242,8 @@ function resolveModel(timeline: ModelWindow[], ts: Date): string | null {
     return enclosingModel;
   }
 
-  // Check windows starting after t that are within bestDist.
+  // Check windows starting after t that are within bestDist (strict `<` so
+  // ties break in favor of earlier indices).
   for (let i = lo; i < timeline.length; i++) {
     const e = timeline[i];
     const d = e.startMs - t;
@@ -278,42 +255,78 @@ function resolveModel(timeline: ModelWindow[], ts: Date): string | null {
   return bestDist < MODEL_WINDOW_TOLERANCE_MS ? best : null;
 }
 
-function normalizeModelName(raw: string | null | undefined): string | null {
+export function normalizeModelName(
+  raw: string | null | undefined,
+): string | null {
   if (!raw || typeof raw !== "string") return null;
   const trimmed = raw.trim();
   if (!trimmed) return null;
-  if (trimmed === trimmed.toLowerCase() && trimmed.includes("-"))
-    return trimmed;
+  if (trimmed === trimmed.toLowerCase() && trimmed.includes("-")) {
+    const cleaned = trimmed
+      .replace(/-\d{8}-v\d+(?::\d+)?$/i, "")
+      .replace(/-v\d+:\d+$/i, "");
+    return cleaned || null;
+  }
   const cleaned = trimmed
-    .replace(/_\d{8}_V\d+_\d+$/i, "")
-    .replace(/_V\d+$/i, "")
+    .replace(/_\d{8}_V\d+(?:[_:]\d+)?$/i, "")
+    .replace(/_V\d+(?:[_:]\d+)?$/i, "")
     .toLowerCase()
     .replace(/_/g, "-");
   return cleaned || null;
 }
 
-function parseDbTimestamp(value: string | null | undefined): Date | null {
-  if (!value) return null;
-  const d = new Date(`${String(value).trim().replace(" ", "T")}Z`);
-  return Number.isNaN(d.getTime()) ? null : d;
+export function parseDbTimestamp(value: unknown): Date | null {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(trimmed)) {
+      return safeTimestamp(`${trimmed.replace(" ", "T")}Z`);
+    }
+    return safeTimestamp(trimmed);
+  }
+  return safeTimestamp(value);
 }
 
-class KiroParser implements IParser {
-  readonly tool = TOOL;
+export interface KiroParserOptions {
+  basePath?: string;
+}
+
+export class KiroParser implements IParser {
+  readonly tool: ToolDefinition;
+  private readonly explicitBasePath?: string;
+
+  constructor(options: KiroParserOptions = {}) {
+    this.explicitBasePath = options.basePath;
+    this.tool = {
+      id: "kiro",
+      name: "Kiro",
+      dataDir: options.basePath ?? getDefaultBasePath(),
+    };
+  }
+
+  private resolveBasePath(): string | null {
+    if (this.explicitBasePath !== undefined) {
+      return existsSync(this.explicitBasePath) ? this.explicitBasePath : null;
+    }
+    return getKiroBasePath();
+  }
 
   async parse(): Promise<ParseResult> {
-    const base = getKiroBasePath();
+    const base = this.resolveBasePath();
     if (!base) return { buckets: [], sessions: [] };
 
     const dbPath = join(base, "dev_data", "devdata.sqlite");
     const jsonlPath = join(base, "dev_data", "tokens_generated.jsonl");
 
     let rows: DbRow[];
+    let partial = false;
     try {
       if (existsSync(dbPath)) {
-        rows = readDb(dbPath);
+        rows = await readDb(dbPath);
       } else if (existsSync(jsonlPath)) {
-        rows = readJsonl(jsonlPath);
+        const jsonlResult = readJsonl(jsonlPath);
+        rows = jsonlResult.rows;
+        partial = jsonlResult.partial;
       } else {
         return { buckets: [], sessions: [] };
       }
@@ -330,21 +343,27 @@ class KiroParser implements IParser {
       throw err;
     }
 
-    if (!rows.length) return { buckets: [], sessions: [] };
+    if (!rows.length) {
+      return {
+        buckets: [],
+        sessions: [],
+        ...(partial ? { partial: true } : {}),
+      };
+    }
 
     const timeline = buildModelTimeline(base);
     const entries: TokenUsageEntry[] = [];
 
     for (const row of rows) {
-      const inputTokens = Math.max(0, Number(row.tokens_prompt) || 0);
-      const outputTokens = Math.max(0, Number(row.tokens_generated) || 0);
+      const inputTokens = safeTokenCount(row.tokens_prompt);
+      const outputTokens = safeTokenCount(row.tokens_generated);
       if (inputTokens === 0 && outputTokens === 0) continue;
       const timestamp = parseDbTimestamp(row.timestamp);
       if (!timestamp) continue;
 
       let model = normalizeModelName(resolveModel(timeline, timestamp));
       if (!model) {
-        const literal = (row.model || "").trim();
+        const literal = typeof row.model === "string" ? row.model.trim() : "";
         if (literal && literal.toLowerCase() !== "agent") {
           model = normalizeModelName(literal);
         }
@@ -363,15 +382,19 @@ class KiroParser implements IParser {
       });
     }
 
-    return { buckets: aggregateToBuckets(entries), sessions: [] };
+    return {
+      buckets: aggregateToBuckets(entries),
+      sessions: [],
+      ...(partial ? { partial: true } : {}),
+    };
   }
 
   isInstalled(): boolean {
-    return getKiroBasePath() !== null;
+    return this.resolveBasePath() !== null;
   }
 
   listCacheInputs(): ParseCacheInputs {
-    const base = getKiroBasePath();
+    const base = this.resolveBasePath();
     if (!base) return { sqliteDbs: [], files: [] };
 
     const dbPath = join(base, "dev_data", "devdata.sqlite");

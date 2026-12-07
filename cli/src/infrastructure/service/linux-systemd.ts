@@ -13,6 +13,7 @@ import {
 import { promptConfirm } from "../ui/prompts";
 import type { ServiceBackend, ServiceSupport } from "./types";
 import {
+  assertSafeServiceValue,
   escapeDoubleQuotedValue,
   getManagedServiceEnvironment,
   resolveManagedDaemonCommand,
@@ -26,28 +27,58 @@ export interface SystemdServiceDefinitionOptions {
   args: string[];
 }
 
-export function getLinuxSystemdServiceDir(homePath = homedir()): string {
-  return posix.join(homePath, ".config", "systemd", "user");
+export function getLinuxSystemdServiceDir(
+  homePath?: string,
+  env?: NodeJS.ProcessEnv,
+): string {
+  const effectiveEnv =
+    env ?? (homePath === undefined ? process.env : undefined);
+  const configHome =
+    effectiveEnv?.XDG_CONFIG_HOME ||
+    posix.join(homePath ?? homedir(), ".config");
+  return posix.join(configHome, "systemd", "user");
 }
 
-export function getLinuxSystemdServiceFile(homePath = homedir()): string {
+export function getLinuxSystemdServiceFile(
+  homePath?: string,
+  env?: NodeJS.ProcessEnv,
+): string {
   return posix.join(
-    getLinuxSystemdServiceDir(homePath),
+    getLinuxSystemdServiceDir(homePath, env),
     `${SYSTEMD_SERVICE_NAME}.service`,
   );
+}
+
+function escapeSystemdEnvironmentPart(value: string): string {
+  return escapeDoubleQuotedValue(value).replaceAll("%", "%%");
+}
+
+function escapeSystemdExecArg(value: string): string {
+  return escapeDoubleQuotedValue(value)
+    .replaceAll("%", "%%")
+    .replaceAll("$", () => "$$");
 }
 
 export function buildSystemdServiceContent(
   options: SystemdServiceDefinitionOptions,
 ): string {
+  assertSafeServiceValue(options.execPath, "ExecStart executable path");
+  for (const arg of options.args) {
+    assertSafeServiceValue(arg, "ExecStart argument");
+  }
+
   const envLines = Object.entries(options.environment)
-    .map(
-      ([key, value]) =>
-        `Environment="${escapeDoubleQuotedValue(key)}=${escapeDoubleQuotedValue(value)}"`,
-    )
+    .map(([key, value]) => {
+      assertSafeServiceValue(key, "Environment key");
+      if (key.includes("=")) {
+        throw new Error(`Environment key "${key}" must not contain '='.`);
+      }
+      assertSafeServiceValue(value, `Environment value for ${key}`);
+      return `Environment="${escapeSystemdEnvironmentPart(key)}=${escapeSystemdEnvironmentPart(value)}"`;
+    })
     .join("\n");
   const execArgs = [options.execPath, ...options.args]
-    .map((value) => `"${escapeDoubleQuotedValue(value)}"`)
+    .map((value) => `"${escapeSystemdExecArg(value)}"`)
     .join(" ");
 
   return `[Unit]

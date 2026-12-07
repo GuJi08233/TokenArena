@@ -261,4 +261,60 @@ describe("MuseParser", () => {
     expect(result.buckets[0]?.inputTokens).toBe(100);
     expect(result.sessions).toEqual([]);
   });
+
+  it("trims IDs, rejects whitespace-only IDs, filters all-zero token rows, and strips UTF-8 BOM", async () => {
+    expect(
+      parseMuseRecord({
+        ts: BASE_TS,
+        messageId: "  m1  ",
+        sessionId: " s1 ",
+        agentId: " a1 ",
+        inputTokens: 10,
+        outputTokens: 5,
+      }),
+    ).toEqual({
+      ts: BASE_TS,
+      messageId: "m1",
+      sessionId: "s1",
+      agentId: "a1",
+      model: undefined,
+      inputTokens: 10,
+      outputTokens: 5,
+    });
+    expect(
+      parseMuseRecord({
+        ts: BASE_TS,
+        messageId: "   ",
+        sessionId: "s1",
+        agentId: "a1",
+        inputTokens: 10,
+        outputTokens: 5,
+      }),
+    ).toBeNull();
+    expect(
+      museRecordsToEntries([
+        record({ messageId: "zero", inputTokens: 0, outputTokens: 0 }),
+        record({ messageId: "nonzero", inputTokens: 12, outputTokens: 3 }),
+      ]),
+    ).toHaveLength(1);
+
+    const dir = makeTempDir();
+    const filePath = join(dir, "token-usage.jsonl");
+    writeFileSync(
+      filePath,
+      `\uFEFF${[
+        JSON.stringify(
+          record({ messageId: "m-zero", inputTokens: 0, outputTokens: 0 }),
+        ),
+        JSON.stringify(
+          record({ messageId: "m-ok", inputTokens: 40, outputTokens: 10 }),
+        ),
+      ].join("\n")}\n`,
+    );
+
+    const result = await new MuseParser({ filePath }).parse();
+    expect(result.partial).toBeUndefined();
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]?.totalTokens).toBe(50);
+  });
 });

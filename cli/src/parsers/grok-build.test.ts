@@ -288,4 +288,70 @@ describe("GrokBuildParser", () => {
     expect(result.buckets).toEqual([]);
     expect(result.sessions).toEqual([]);
   });
+
+  it("does not wipe non-empty usage on empty replay, deduplicates active vs archived anonymous sessions, and scopes isInstalled", async () => {
+    const root = makeTempDir("tokenarena-grok-edge-");
+    const active = join(root, "sessions");
+    const archived = join(root, "archived_sessions");
+
+    const activeSess = join(active, "C%3A%5Cwork%5Cwin-proj", "dup-sess");
+    const archivedSess = join(archived, "C%3A%5Cwork%5Cwin-proj", "dup-sess");
+    mkdirSync(activeSess, { recursive: true });
+    mkdirSync(archivedSess, { recursive: true });
+
+    const rows = [
+      JSON.stringify({
+        method: "_x.ai/session/update",
+        timestamp: 1784875700,
+        params: {
+          update: {
+            sessionUpdate: "turn_completed",
+            prompt_id: "p1",
+            usage: { inputTokens: 100, outputTokens: 20 },
+          },
+        },
+      }),
+      // Later empty replay for same prompt_id must NOT overwrite p1
+      JSON.stringify({
+        method: "_x.ai/session/update",
+        timestamp: 1784875705,
+        params: {
+          update: {
+            sessionUpdate: "turn_completed",
+            prompt_id: "p1",
+            usage: { inputTokens: 0, outputTokens: 0 },
+          },
+        },
+      }),
+      // Anonymous turn present in both active & archived should be counted once
+      JSON.stringify({
+        method: "_x.ai/session/update",
+        timestamp: 1784875710,
+        params: {
+          update: {
+            sessionUpdate: "turn_completed",
+            usage: { inputTokens: 30, outputTokens: 10 },
+          },
+        },
+      }),
+    ].join("\n");
+
+    writeFileSync(join(activeSess, "updates.jsonl"), rows);
+    writeFileSync(join(archivedSess, "updates.jsonl"), rows);
+
+    const parser = new GrokBuildParser(active, archived);
+    const result = await parser.parse();
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]).toMatchObject({
+      project: "win-proj",
+      inputTokens: 130,
+      outputTokens: 30,
+      totalTokens: 160,
+    });
+
+    // Scoped isInstalled returns false for nonexistent custom dataDir
+    expect(new GrokBuildParser(join(root, "missing")).isInstalled()).toBe(
+      false,
+    );
+  });
 });

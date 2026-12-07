@@ -10,7 +10,10 @@ export default defineConfig({
     passWithNoTests: true,
     coverage: {
       reporter: ["text", "json-summary", "lcov"],
+      include: ["src/**/*.ts"],
       exclude: [
+        "src/**/*.test.ts",
+        "src/testing/**",
         "src/infrastructure/service/linux-systemd.ts",
         "src/infrastructure/service/macos-launchd.ts",
         "src/infrastructure/api/client.ts",

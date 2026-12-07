@@ -4,9 +4,21 @@ type StdoutWrite = typeof process.stdout.write;
 
 let installed = false;
 let rawStdoutWrite: StdoutWrite = process.stdout.write.bind(process.stdout);
+let inFlightWrites = 0;
+const flushWaiters: Array<() => void> = [];
 
 function writeStderrLine(...args: unknown[]): void {
   process.stderr.write(`${format(...args)}\n`);
+}
+
+function resolveFlushWaitersIfIdle(): void {
+  if (inFlightWrites > 0) {
+    return;
+  }
+  while (flushWaiters.length > 0) {
+    const waiter = flushWaiters.shift();
+    waiter?.();
+  }
 }
 
 /**
@@ -40,5 +52,34 @@ export function installWorkerStdoutGuard(): void {
 }
 
 export function writeNdjsonLine(payload: unknown): void {
-  rawStdoutWrite(`${JSON.stringify(payload)}\n`, "utf-8");
+  inFlightWrites += 1;
+  let completed = false;
+  const finish = () => {
+    if (completed) {
+      return;
+    }
+    completed = true;
+    inFlightWrites = Math.max(0, inFlightWrites - 1);
+    resolveFlushWaitersIfIdle();
+  };
+
+  try {
+    rawStdoutWrite(`${JSON.stringify(payload)}\n`, "utf-8", finish);
+  } catch (err) {
+    finish();
+    throw err;
+  }
+}
+
+/**
+ * Waits until all queued `writeNdjsonLine` callbacks have settled on the
+ * underlying stdout stream before process termination.
+ */
+export function flushWorkerStdout(): Promise<void> {
+  if (inFlightWrites === 0) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    flushWaiters.push(resolve);
+  });
 }

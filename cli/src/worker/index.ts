@@ -1,10 +1,4 @@
-import { installWorkerStdoutGuard, writeNdjsonLine } from "./stdout-guard";
-
-// Install stdout isolation before evaluating any parser/logger modules when
-// running as the standalone worker process.
-if (!process.env.VITEST) {
-  installWorkerStdoutGuard();
-}
+import "./install-stdout-guard";
 
 import type { ApiSettings } from "../domain/types";
 import { ApiClient } from "../infrastructure/api/client";
@@ -21,6 +15,7 @@ import { runAllParsers } from "../services/parser-service";
 import { ensureParsersRegistered } from "../services/register-parsers";
 import { runSync, type SyncProgressEvent } from "../services/sync-service";
 import { writeDesktopAnalyticsDb } from "./analytics-db";
+import { flushWorkerStdout, writeNdjsonLine } from "./stdout-guard";
 
 export type WorkerResponse =
   | { type: "event"; event: SyncProgressEvent }
@@ -47,7 +42,15 @@ function readStdinUtf8(): Promise<string> {
 
 function classifyErrorCode(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
-  if (message === "UNAUTHORIZED" || message.includes("Invalid API key")) {
+  const causeMessage =
+    error instanceof Error && error.cause instanceof Error
+      ? error.cause.message
+      : "";
+  if (
+    message === "UNAUTHORIZED" ||
+    causeMessage === "UNAUTHORIZED" ||
+    message.includes("Invalid API key")
+  ) {
     return "auth_error";
   }
   if (message.includes("Not configured")) {
@@ -138,9 +141,9 @@ export async function runWorkerCommand(
 
       case "verify": {
         const raw = (await readStdin()).trim();
-        let parsedInput: Partial<WorkerVerifyInput>;
+        let parsedJson: unknown;
         try {
-          parsedInput = JSON.parse(raw) as Partial<WorkerVerifyInput>;
+          parsedJson = JSON.parse(raw);
         } catch {
           emit({
             type: "result",
@@ -151,8 +154,44 @@ export async function runWorkerCommand(
           return 1;
         }
 
-        const apiKey = parsedInput.apiKey?.trim() ?? "";
-        const apiUrl = parsedInput.apiUrl?.trim() || getDefaultApiUrl();
+        if (
+          !parsedJson ||
+          typeof parsedJson !== "object" ||
+          Array.isArray(parsedJson)
+        ) {
+          emit({
+            type: "result",
+            ok: false,
+            error: "Verify input JSON must be an object.",
+            code: "invalid_input",
+          });
+          return 1;
+        }
+
+        const parsedInput = parsedJson as Record<string, unknown>;
+        if (
+          (parsedInput.apiKey !== undefined &&
+            typeof parsedInput.apiKey !== "string") ||
+          (parsedInput.apiUrl !== undefined &&
+            typeof parsedInput.apiUrl !== "string")
+        ) {
+          emit({
+            type: "result",
+            ok: false,
+            error: "Verify input fields apiKey and apiUrl must be strings.",
+            code: "invalid_input",
+          });
+          return 1;
+        }
+
+        const apiKey =
+          typeof parsedInput.apiKey === "string"
+            ? parsedInput.apiKey.trim()
+            : "";
+        const apiUrl =
+          typeof parsedInput.apiUrl === "string" && parsedInput.apiUrl.trim()
+            ? parsedInput.apiUrl.trim()
+            : getDefaultApiUrl();
 
         if (!validateApiKey(apiKey)) {
           emit({
@@ -176,7 +215,25 @@ export async function runWorkerCommand(
         }
 
         const client = new ApiClient(apiUrl, apiKey);
-        const settings: ApiSettings | null = await client.fetchSettings();
+        let settings: ApiSettings | null;
+        try {
+          settings = await client.fetchSettings();
+        } catch (err) {
+          if (err instanceof Error && err.message === "UNAUTHORIZED") {
+            throw err;
+          }
+          emit({
+            type: "result",
+            ok: false,
+            error:
+              err instanceof Error
+                ? err.message
+                : "Could not reach server or invalid response.",
+            code: "unreachable",
+          });
+          return 1;
+        }
+
         if (!settings) {
           emit({
             type: "result",
@@ -224,16 +281,20 @@ const isEntrypoint =
 
 if (isEntrypoint) {
   runWorkerCommand(process.argv.slice(2))
-    .then((code) => {
+    .then(async (code) => {
+      process.exitCode = code;
+      await flushWorkerStdout();
       process.exit(code);
     })
-    .catch((err) => {
+    .catch(async (err) => {
       writeNdjsonLine({
         type: "result",
         ok: false,
         error: err instanceof Error ? err.message : String(err),
         code: "fatal",
       });
+      process.exitCode = 1;
+      await flushWorkerStdout();
       process.exit(1);
     });
 }

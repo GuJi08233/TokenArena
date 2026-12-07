@@ -383,4 +383,98 @@ describe("AlmaParser", () => {
       totalTokens: 120,
     });
   });
+
+  it("uses explicit columns instead of SELECT *, preserves colons in plugin model IDs, captures standalone reasoning_tokens, and ignores invalid timestamps", async () => {
+    const { parser, queryRows } = parserFor({
+      threads: [
+        { id: "s1", created_at: new Date(at).toISOString() },
+        { id: "s-bad-ts", created_at: 0 },
+      ],
+      messages: [
+        {
+          id: "m-bad-ts",
+          thread_id: "s-bad-ts",
+          message: JSON.stringify({ role: "user", parts: [] }),
+          timestamp: 0,
+        },
+        message("m-good", "user", at),
+      ],
+      usage: [
+        {
+          id: "u-colon",
+          thread_id: "s1",
+          model: "plugin:ollama-auth:ollama:qwen3:32b",
+          provider_id: "plugin",
+          input_tokens: 100,
+          output_tokens: 20,
+          timestamp: new Date(at + 1000).toISOString(),
+        },
+        {
+          id: "u-reasoning-only",
+          thread_id: "s1",
+          model: "openai:o3",
+          provider_id: "openai",
+          input_tokens: 0,
+          output_tokens: 0,
+          reasoning_tokens: 15,
+          timestamp: new Date(at + 2000).toISOString(),
+        },
+        {
+          id: "u-bad-ts",
+          thread_id: "s-bad-ts",
+          model: "openai:o3",
+          input_tokens: 50,
+          output_tokens: 10,
+          timestamp: "1999-01-01T00:00:00Z",
+        },
+      ],
+      missingAux: true,
+    });
+
+    const result = await parser.parse();
+    for (const call of queryRows.mock.calls) {
+      expect(call[1]).not.toMatch(/SELECT\s+\*/i);
+    }
+
+    expect(result.buckets.find((b) => b.model === "qwen3:32b")).toMatchObject({
+      inputTokens: 100,
+      outputTokens: 20,
+      totalTokens: 120,
+    });
+    expect(result.buckets.find((b) => b.model === "o3")).toMatchObject({
+      inputTokens: 0,
+      outputTokens: 0,
+      reasoningTokens: 15,
+      totalTokens: 15,
+    });
+  });
+
+  it("reads minimal old schemas via real SQLite PRAGMA column introspection without SELECT *", async () => {
+    const { DatabaseSync } = await import("node:sqlite");
+    const dbPath = join(temp(), "real-alma-old.db");
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE chat_threads (id TEXT PRIMARY KEY, created_at TEXT, unused_blob TEXT);
+        CREATE TABLE chat_messages (thread_id TEXT, message TEXT, created_at TEXT);
+        CREATE TABLE usage_records (thread_id TEXT, model TEXT, input_tokens INTEGER, output_tokens INTEGER, date TEXT);
+        INSERT INTO chat_threads VALUES ('t1', '2026-10-01T10:00:00Z', 'ignored');
+        INSERT INTO chat_messages VALUES ('t1', '{"role":"user"}', '2026-10-01T10:00:00Z');
+        INSERT INTO usage_records VALUES ('t1', 'plugin:a:b:model:v2', 80, 12, '2026-10-01');
+      `);
+    } finally {
+      db.close();
+    }
+
+    const result = await new AlmaParser({ dbPath }).parse();
+    expect(result.incomplete).toBeUndefined();
+    expect(result.partial).toBeUndefined();
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]).toMatchObject({
+      model: "model:v2",
+      inputTokens: 80,
+      outputTokens: 12,
+      totalTokens: 92,
+    });
+  });
 });

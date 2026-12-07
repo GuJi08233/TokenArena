@@ -10,13 +10,17 @@ import type {
   SessionModelUsage,
   TokenUsageEntry,
 } from "../domain/types";
-import { trimTrailingSeparators } from "../infrastructure/fs/utils";
 import {
   type SqliteQueryRows,
   withSqliteReadonlySession,
 } from "../infrastructure/sqlite";
 import { registerParser } from "./registry";
 import { normalizeTiming } from "./shared/antigravity-meta";
+import {
+  extractProjectLeaf,
+  safeTimestamp,
+  safeTokenCount,
+} from "./shared/parsing-utils";
 import type { IParser, ParseCacheInputs, ToolDefinition } from "./types";
 
 const TOOL_ID = "zcode";
@@ -79,7 +83,8 @@ const LEGACY_SESSION_QUERY = `SELECT
 const MESSAGE_QUERY = `SELECT
   session_id as sessionId,
   time_created as timeCreated,
-  data
+  json_extract(data, '$.role') as role,
+  json_extract(data, '$.time.created') as dataTimeCreated
   FROM message
   ORDER BY time_created`;
 
@@ -114,6 +119,8 @@ interface ZCodeSessionRow {
 interface ZCodeMessageRow {
   sessionId?: unknown;
   timeCreated?: unknown;
+  role?: unknown;
+  dataTimeCreated?: unknown;
   data?: unknown;
 }
 
@@ -156,7 +163,13 @@ function createToolDefinition(dbPath: string): ToolDefinition {
   };
 }
 
-function toSafeNumber(value: unknown): number {
+function toPositiveDurationMs(value: unknown): number {
+  if (typeof value === "boolean" || value === null || value === undefined) {
+    return 0;
+  }
+  if (typeof value === "string" && value.trim().length === 0) {
+    return 0;
+  }
   const numberValue = Number(value);
   return Number.isFinite(numberValue) && numberValue > 0 ? numberValue : 0;
 }
@@ -166,23 +179,19 @@ function getString(value: unknown): string | null {
 }
 
 function parseUnixMillis(value: unknown): Date | null {
-  const numberValue = Number(value);
-  if (!Number.isFinite(numberValue)) {
-    return null;
-  }
-
-  const timestamp = new Date(numberValue);
-  return Number.isNaN(timestamp.getTime()) ? null : timestamp;
+  return safeTimestamp(value);
 }
 
-function getPathLeaf(value: string | null): string {
-  if (!value) {
-    return "unknown";
-  }
-
-  const normalized = trimTrailingSeparators(value.replace(/\\/g, "/"));
-  const leaf = normalized.split("/").filter(Boolean).pop();
-  return leaf || "unknown";
+function isMissingSchemaError(error: unknown): boolean {
+  const message =
+    error instanceof Error
+      ? error.message.toLowerCase()
+      : String(error).toLowerCase();
+  return (
+    message.includes("no such table") ||
+    message.includes("no such column") ||
+    message.includes("table missing")
+  );
 }
 
 function parseMessageData(value: unknown): ZCodeMessageData | null {
@@ -364,7 +373,7 @@ function buildSessions(input: {
 
     const rootId = resolveRoot(sessionId);
     const isRoot = rootId === sessionId;
-    const project = getPathLeaf(getString(row.directory));
+    const project = extractProjectLeaf(getString(row.directory));
     const draft = getOrCreateDraft(drafts, rootId, project);
     if (isRoot && project !== "unknown") {
       draft.project = project;
@@ -392,15 +401,24 @@ function buildSessions(input: {
       continue;
     }
 
-    const data = parseMessageData(row.data);
-    const role =
-      data?.role === "user" || data?.role === "assistant" ? data.role : null;
+    const data =
+      row.role === undefined &&
+      row.dataTimeCreated === undefined &&
+      row.data !== undefined
+        ? parseMessageData(row.data)
+        : null;
+    const rawRole = row.role ?? data?.role;
+    const role = rawRole === "user" || rawRole === "assistant" ? rawRole : null;
     if (!role) {
       continue;
     }
 
+    const rawCreated =
+      row.dataTimeCreated !== undefined
+        ? row.dataTimeCreated
+        : data?.time?.created;
     const timestamp =
-      parseUnixMillis(data?.time?.created) ?? parseUnixMillis(row.timeCreated);
+      parseUnixMillis(rawCreated) ?? parseUnixMillis(row.timeCreated);
     if (!timestamp) {
       continue;
     }
@@ -437,7 +455,9 @@ function buildSessions(input: {
     }
 
     const draft = getOrCreateDraft(drafts, resolveRoot(sessionId), "unknown");
-    draft.activeSeconds += Math.round(toSafeNumber(row.durationMs) / 1000);
+    draft.activeSeconds += Math.round(
+      toPositiveDurationMs(row.durationMs) / 1000,
+    );
   }
 
   const usageBySession = buildSessionUsage(input.entries, resolveRoot);
@@ -539,6 +559,7 @@ export class ZCodeParser implements IParser {
       messageRows: ZCodeMessageRow[];
       turnRows: ZCodeTurnUsageRow[];
     } | null;
+    incomplete: boolean;
   }> {
     if (this.customQueryRows) {
       const queryRows = this.customQueryRows;
@@ -569,9 +590,14 @@ export class ZCodeParser implements IParser {
         return {
           usageRows,
           sessionDetails: { sessionRows, messageRows, turnRows },
+          incomplete: false,
         };
-      } catch {
-        return { usageRows, sessionDetails: null };
+      } catch (error) {
+        return {
+          usageRows,
+          sessionDetails: null,
+          incomplete: !isMissingSchemaError(error),
+        };
       }
     }
 
@@ -606,9 +632,14 @@ export class ZCodeParser implements IParser {
         return {
           usageRows,
           sessionDetails: { sessionRows, messageRows, turnRows },
+          incomplete: false,
         };
-      } catch {
-        return { usageRows, sessionDetails: null };
+      } catch (error) {
+        return {
+          usageRows,
+          sessionDetails: null,
+          incomplete: !isMissingSchemaError(error),
+        };
       }
     });
   }
@@ -618,7 +649,8 @@ export class ZCodeParser implements IParser {
       return { buckets: [], sessions: [] };
     }
 
-    const { usageRows, sessionDetails } = await this.loadDatabaseRows();
+    const { usageRows, sessionDetails, incomplete } =
+      await this.loadDatabaseRows();
     const entries: TokenUsageEntry[] = [];
 
     for (const row of usageRows) {
@@ -631,16 +663,16 @@ export class ZCodeParser implements IParser {
       // cache reads and writes, and output_tokens already includes reasoning
       // (ZCode's own computed_total_tokens is just input + output). Split the
       // subsets out so they are not counted twice.
-      const cachedTokens = toSafeNumber(row.cacheReadInputTokens);
-      const cacheCreationTokens = toSafeNumber(row.cacheCreationInputTokens);
+      const cachedTokens = safeTokenCount(row.cacheReadInputTokens);
+      const cacheCreationTokens = safeTokenCount(row.cacheCreationInputTokens);
       const inputTokens = Math.max(
         0,
-        toSafeNumber(row.inputTokens) - cachedTokens - cacheCreationTokens,
+        safeTokenCount(row.inputTokens) - cachedTokens - cacheCreationTokens,
       );
-      const reasoningTokens = toSafeNumber(row.reasoningTokens);
+      const reasoningTokens = safeTokenCount(row.reasoningTokens);
       const outputTokens = Math.max(
         0,
-        toSafeNumber(row.outputTokens) - reasoningTokens,
+        safeTokenCount(row.outputTokens) - reasoningTokens,
       );
 
       if (
@@ -668,7 +700,7 @@ export class ZCodeParser implements IParser {
         sessionId: getString(row.sessionId) ?? undefined,
         source: TOOL_ID,
         model: getString(row.model) ?? "unknown",
-        project: getPathLeaf(getString(row.directory)),
+        project: extractProjectLeaf(getString(row.directory)),
         timestamp,
         inputTokens,
         outputTokens,
@@ -686,6 +718,7 @@ export class ZCodeParser implements IParser {
       return {
         buckets: aggregateToBuckets(entries),
         sessions: [],
+        ...(incomplete ? { incomplete: true } : {}),
       };
     }
 

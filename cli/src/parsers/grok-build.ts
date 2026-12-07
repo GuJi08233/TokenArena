@@ -1,6 +1,6 @@
 import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { aggregateToBuckets } from "../domain/aggregator";
 import { extractSessions } from "../domain/session-extractor";
 import type {
@@ -8,11 +8,14 @@ import type {
   SessionEvent,
   TokenUsageEntry,
 } from "../domain/types";
-import {
-  readFileSafe,
-  trimTrailingSeparators,
-} from "../infrastructure/fs/utils";
+import { readFileSafe } from "../infrastructure/fs/utils";
 import { registerParser } from "./registry";
+import {
+  extractProjectLeaf,
+  safeTimestamp,
+  safeTokenCount,
+  stripUtf8Bom,
+} from "./shared/parsing-utils";
 import type { IParser, ToolDefinition } from "./types";
 
 const TOOL_ID = "grok-build";
@@ -44,60 +47,40 @@ function createToolDefinition(dataDir: string): ToolDefinition {
   };
 }
 
-function toSafeNumber(value: unknown): number {
-  const numberValue = Number(value);
-  return Number.isFinite(numberValue) && numberValue >= 0
-    ? Math.trunc(numberValue)
-    : 0;
-}
-
 export function projectFromEncodedCwd(encoded: string): string {
   try {
-    const decoded = decodeURIComponent(encoded);
-    const leaf = basename(trimTrailingSeparators(decoded, "\\/"));
-    return leaf || "unknown";
+    return extractProjectLeaf(decodeURIComponent(encoded));
   } catch {
-    const leaf = basename(encoded);
-    return leaf || "unknown";
+    return extractProjectLeaf(encoded);
   }
 }
 
 function resolveTimestamp(obj: {
-  timestamp?: number | string;
-  params?: { update?: { _meta?: { agentTimestampMs?: number } } };
-  _meta?: { agentTimestampMs?: number };
+  timestamp?: unknown;
+  params?: { update?: { _meta?: { agentTimestampMs?: unknown } } };
+  _meta?: { agentTimestampMs?: unknown };
 }): Date | null {
   const ms =
     obj._meta?.agentTimestampMs ?? obj.params?.update?._meta?.agentTimestampMs;
-  if (typeof ms === "number" && Number.isFinite(ms)) {
-    const timestamp = new Date(ms);
-    return Number.isNaN(timestamp.getTime()) ? null : timestamp;
-  }
+  const agentTs = safeTimestamp(ms);
+  if (agentTs) return agentTs;
 
-  const raw = obj.timestamp;
-  if (raw == null) return null;
-  if (typeof raw === "number") {
-    // Grok uses unix seconds for top-level timestamp
-    const timestamp = new Date(raw < 1e12 ? raw * 1000 : raw);
-    return Number.isNaN(timestamp.getTime()) ? null : timestamp;
-  }
-  const ts = new Date(raw);
-  return Number.isNaN(ts.getTime()) ? null : ts;
+  return safeTimestamp(obj.timestamp);
 }
 
 interface GrokModelUsage {
-  inputTokens?: number;
-  outputTokens?: number;
-  totalTokens?: number;
-  cachedReadTokens?: number;
-  reasoningTokens?: number;
-  modelCalls?: number;
-  apiDurationMs?: number;
+  inputTokens?: unknown;
+  outputTokens?: unknown;
+  totalTokens?: unknown;
+  cachedReadTokens?: unknown;
+  reasoningTokens?: unknown;
+  modelCalls?: unknown;
+  apiDurationMs?: unknown;
 }
 
 interface GrokTurnUsage extends GrokModelUsage {
   modelUsage?: Record<string, GrokModelUsage>;
-  numTurns?: number;
+  numTurns?: unknown;
 }
 
 function pushUsageEntries(
@@ -123,10 +106,10 @@ function pushUsageEntries(
   const modelEntries: TokenUsageEntry[] = [];
   for (const [model, mu] of models) {
     if (!mu || typeof mu !== "object") continue;
-    const cached = toSafeNumber(mu.cachedReadTokens);
-    const rawInput = toSafeNumber(mu.inputTokens);
-    const rawOutput = toSafeNumber(mu.outputTokens);
-    const reasoning = Math.min(rawOutput, toSafeNumber(mu.reasoningTokens));
+    const cached = safeTokenCount(mu.cachedReadTokens);
+    const rawInput = safeTokenCount(mu.inputTokens);
+    const rawOutput = safeTokenCount(mu.outputTokens);
+    const reasoning = Math.min(rawOutput, safeTokenCount(mu.reasoningTokens));
     const inputTokens = Math.max(0, rawInput - cached);
     const outputTokens = Math.max(0, rawOutput - reasoning);
 
@@ -151,20 +134,22 @@ function pushUsageEntries(
       cachedTokens: cached,
     });
   }
+  // Empty replay snapshots must not wipe out previously recorded usage.
+  if (modelEntries.length === 0 && (entries.get(eventKey)?.length ?? 0) > 0) {
+    return;
+  }
   // 重放完整快照时整体替换，不能留下旧快照中已消失的模型条目。
   entries.set(eventKey, modelEntries);
 }
 
-function findSessionDirs(dataDir: string): Array<{
+interface DiscoveredGrokSession {
   sessionDir: string;
   project: string;
   sessionId: string;
-}> {
-  const results: Array<{
-    sessionDir: string;
-    project: string;
-    sessionId: string;
-  }> = [];
+}
+
+function findSessionDirs(dataDir: string): DiscoveredGrokSession[] {
+  const results: DiscoveredGrokSession[] = [];
   if (!existsSync(dataDir)) return results;
 
   let projectDirs: import("node:fs").Dirent[];
@@ -209,7 +194,9 @@ function readFallbackModel(sessionDir: string): string {
   const content = readFileSafe(summaryPath);
   if (!content) return "unknown";
   try {
-    const summary = JSON.parse(content) as { current_model_id?: string };
+    const summary = JSON.parse(stripUtf8Bom(content)) as {
+      current_model_id?: string;
+    };
     return summary.current_model_id || "unknown";
   } catch {
     return "unknown";
@@ -218,23 +205,42 @@ function readFallbackModel(sessionDir: string): string {
 
 export class GrokBuildParser implements IParser {
   readonly tool: ToolDefinition;
+  private readonly useDefaultInstallProbe: boolean;
+  private readonly dataDir: string;
+  private readonly archiveDir?: string;
 
-  constructor(
-    private readonly dataDir = DEFAULT_DATA_DIR,
-    private readonly archiveDir = dataDir === DEFAULT_DATA_DIR
-      ? DEFAULT_ARCHIVE_DIR
-      : undefined,
-  ) {
-    this.tool = createToolDefinition(dataDir);
+  constructor(dataDir?: string, archiveDir?: string) {
+    this.useDefaultInstallProbe = dataDir === undefined;
+    this.dataDir = dataDir ?? DEFAULT_DATA_DIR;
+    this.archiveDir =
+      archiveDir ?? (dataDir === undefined ? DEFAULT_ARCHIVE_DIR : undefined);
+    this.tool = createToolDefinition(this.dataDir);
+  }
+
+  private discoverSessions(): DiscoveredGrokSession[] {
+    const bySessionId = new Map<string, DiscoveredGrokSession>();
+    // Active sessions take precedence over archived copies with the same sessionId.
+    for (const session of findSessionDirs(this.dataDir)) {
+      if (!bySessionId.has(session.sessionId)) {
+        bySessionId.set(session.sessionId, session);
+      }
+    }
+    if (this.archiveDir) {
+      for (const session of findSessionDirs(this.archiveDir)) {
+        if (!bySessionId.has(session.sessionId)) {
+          bySessionId.set(session.sessionId, session);
+        }
+      }
+    }
+    return Array.from(bySessionId.values()).sort((a, b) =>
+      a.sessionDir.localeCompare(b.sessionDir),
+    );
   }
 
   async parse(): Promise<ParseResult> {
     const entries = new Map<string, TokenUsageEntry[]>();
     const sessionEvents = new Map<string, SessionEvent>();
-    const sessions = [
-      ...(this.archiveDir ? findSessionDirs(this.archiveDir) : []),
-      ...findSessionDirs(this.dataDir),
-    ];
+    const sessions = this.discoverSessions();
 
     for (const { sessionDir, project, sessionId } of sessions) {
       const updatesPath = join(sessionDir, "updates.jsonl");
@@ -246,11 +252,13 @@ export class GrokBuildParser implements IParser {
       const seenUserPrompts = new Set<string>();
       const ANON_USER_OPEN = "__anon_user_open";
 
-      for (const [lineNumber, line] of content.split("\n").entries()) {
+      for (const [lineNumber, line] of stripUtf8Bom(content)
+        .split("\n")
+        .entries()) {
         if (!line.trim()) continue;
         let obj: {
           method?: string;
-          timestamp?: number | string;
+          timestamp?: unknown;
           params?: {
             sessionId?: string;
             update?: {
@@ -261,13 +269,13 @@ export class GrokBuildParser implements IParser {
               model_id?: string;
               content?: unknown;
               _meta?: {
-                agentTimestampMs?: number;
+                agentTimestampMs?: unknown;
                 promptId?: string;
                 updateType?: string;
               };
             };
           };
-          _meta?: { agentTimestampMs?: number };
+          _meta?: { agentTimestampMs?: unknown };
         };
         try {
           obj = JSON.parse(line);
@@ -362,11 +370,7 @@ export class GrokBuildParser implements IParser {
 
   listSourceFiles(): string[] {
     const files: string[] = [];
-    const sessions = [
-      ...(this.archiveDir ? findSessionDirs(this.archiveDir) : []),
-      ...findSessionDirs(this.dataDir),
-    ];
-    for (const { sessionDir } of sessions) {
+    for (const { sessionDir } of this.discoverSessions()) {
       files.push(join(sessionDir, "updates.jsonl"));
       const summaryPath = join(sessionDir, "summary.json");
       if (existsSync(summaryPath)) {
@@ -377,9 +381,16 @@ export class GrokBuildParser implements IParser {
   }
 
   isInstalled(): boolean {
-    return (
+    if (
       existsSync(this.dataDir) ||
-      Boolean(this.archiveDir && existsSync(this.archiveDir)) ||
+      (this.archiveDir && existsSync(this.archiveDir))
+    ) {
+      return true;
+    }
+    if (!this.useDefaultInstallProbe) {
+      return false;
+    }
+    return (
       existsSync(join(homedir(), ".grok")) ||
       existsSync(join(homedir(), ".local", "bin", "grok"))
     );

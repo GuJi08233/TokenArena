@@ -1,6 +1,6 @@
 import { type Dirent, existsSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { aggregateToBuckets } from "../domain/aggregator";
 import { extractSessions } from "../domain/session-extractor";
 import type {
@@ -11,6 +11,12 @@ import type {
 import { readSqliteRowsReadonly } from "../infrastructure/sqlite";
 import { registerParser } from "./registry";
 import { normalizeTiming } from "./shared/antigravity-meta";
+import {
+  extractProjectLeaf,
+  parseOptionalTokenCount,
+  safeTimestamp,
+  stripUtf8Bom,
+} from "./shared/parsing-utils";
 import type { IParser, ParseCacheInputs, ToolDefinition } from "./types";
 
 const DEFAULT_DATA_DIR = join(homedir(), ".local", "share", "opencode");
@@ -28,13 +34,13 @@ interface OpenCodeMessage {
   created?: string | number;
   modelID?: string;
   tokens?: {
-    input?: number;
-    output?: number;
+    input?: unknown;
+    output?: unknown;
     cache?: {
-      read?: number;
-      write?: number;
+      read?: unknown;
+      write?: unknown;
     };
-    reasoning?: number;
+    reasoning?: unknown;
   };
   path?: {
     root?: string;
@@ -50,22 +56,74 @@ interface SqliteRow {
   sessionID: string;
   parentSessionID?: string | null;
   role: string;
-  created: string | number;
+  created: string | number | null | undefined;
   completed?: string | number | null;
   modelID: string | null;
   tokens: string | null;
   rootPath: string | null;
 }
 
+interface RootParseOutcome {
+  entries: TokenUsageEntry[];
+  sessionEvents: SessionEvent[];
+  incomplete?: boolean;
+  partial?: boolean;
+}
+
+interface ParsedTokens {
+  inputTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  cachedTokens: number;
+  cacheCreationTokens: number;
+}
+
+function parseTokenField(value: unknown): number | null {
+  if (value === undefined || value === null) return 0;
+  return parseOptionalTokenCount(value);
+}
+
 // OpenCode 的 input、output、reasoning 和缓存读写均为独立计数。
-function hasTokens(tokens: NonNullable<OpenCodeMessage["tokens"]>): boolean {
-  return [
-    tokens.input,
-    tokens.output,
-    tokens.reasoning,
-    tokens.cache?.read,
-    tokens.cache?.write,
-  ].some((value) => typeof value === "number" && value !== 0);
+// Reject entries with any malformed present counter (negative, float, boolean, unsafe).
+function parseOpenCodeTokens(
+  tokens: OpenCodeMessage["tokens"] | null | undefined,
+): ParsedTokens | null {
+  if (!tokens || typeof tokens !== "object") return null;
+
+  const inputTokens = parseTokenField(tokens.input);
+  const outputTokens = parseTokenField(tokens.output);
+  const reasoningTokens = parseTokenField(tokens.reasoning);
+  const cachedTokens = parseTokenField(tokens.cache?.read);
+  const cacheCreationTokens = parseTokenField(tokens.cache?.write);
+
+  if (
+    inputTokens === null ||
+    outputTokens === null ||
+    reasoningTokens === null ||
+    cachedTokens === null ||
+    cacheCreationTokens === null
+  ) {
+    return null;
+  }
+
+  if (
+    inputTokens +
+      outputTokens +
+      reasoningTokens +
+      cachedTokens +
+      cacheCreationTokens ===
+    0
+  ) {
+    return null;
+  }
+
+  return {
+    inputTokens,
+    outputTokens,
+    reasoningTokens,
+    cachedTokens,
+    cacheCreationTokens,
+  };
 }
 
 function seenMessage(
@@ -98,7 +156,7 @@ const SQLITE_MESSAGE_WITH_SESSION_QUERY = `SELECT
   m.session_id as sessionID,
   s.parent_id as parentSessionID,
   json_extract(m.data, '$.role') as role,
-  json_extract(m.data, '$.time.created') as created,
+  COALESCE(json_extract(m.data, '$.time.created'), json_extract(m.data, '$.created')) as created,
   json_extract(m.data, '$.time.completed') as completed,
   json_extract(m.data, '$.modelID') as modelID,
   json_extract(m.data, '$.tokens') as tokens,
@@ -110,7 +168,7 @@ const SQLITE_LEGACY_MESSAGE_QUERY = `SELECT
   id as messageId,
   session_id as sessionID,
   json_extract(data, '$.role') as role,
-  json_extract(data, '$.time.created') as created,
+  COALESCE(json_extract(data, '$.time.created'), json_extract(data, '$.created')) as created,
   json_extract(data, '$.time.completed') as completed,
   json_extract(data, '$.modelID') as modelID,
   json_extract(data, '$.tokens') as tokens,
@@ -174,23 +232,30 @@ export class OpenCodeParser implements IParser {
   ) {}
 
   async parse(): Promise<ParseResult> {
-    const buckets: ParseResult["buckets"] = [];
-    const sessions: ParseResult["sessions"] = [];
+    const allEntries: TokenUsageEntry[] = [];
+    const allSessionEvents: SessionEvent[] = [];
     const seen = new Set<string>();
     let incomplete = false;
+    let partial = false;
 
     for (const rootDir of new Set(this.resolveRoots())) {
       const result = await this.parseRoot(rootDir, seen);
       incomplete ||= Boolean(result.incomplete);
-      if (result.buckets.length > 0) {
-        buckets.push(...result.buckets);
+      partial ||= Boolean(result.partial);
+      if (result.entries.length > 0) {
+        allEntries.push(...result.entries);
       }
-      if (result.sessions.length > 0) {
-        sessions.push(...result.sessions);
+      if (result.sessionEvents.length > 0) {
+        allSessionEvents.push(...result.sessionEvents);
       }
     }
 
-    return { buckets, sessions, ...(incomplete ? { incomplete: true } : {}) };
+    return {
+      buckets: aggregateToBuckets(allEntries),
+      sessions: extractSessions(allSessionEvents, allEntries),
+      ...(incomplete ? { incomplete: true } : {}),
+      ...(partial ? { partial: true } : {}),
+    };
   }
 
   isInstalled(): boolean {
@@ -235,7 +300,7 @@ export class OpenCodeParser implements IParser {
   private async parseRoot(
     rootDir: string,
     seen: Set<string>,
-  ): Promise<ParseResult> {
+  ): Promise<RootParseOutcome> {
     const dbPath = join(rootDir, "opencode.db");
     const messagesDir = join(rootDir, "storage", "message");
 
@@ -276,11 +341,11 @@ export class OpenCodeParser implements IParser {
   private async parseFromSqlite(
     dbPath: string,
     seen: Set<string>,
-  ): Promise<ParseResult> {
+  ): Promise<RootParseOutcome> {
     const rows = await this.querySqliteMessages(dbPath);
 
     if (rows.length === 0) {
-      return { buckets: [], sessions: [] };
+      return { entries: [], sessionEvents: [] };
     }
 
     const parentBySession = new Map<string, string>();
@@ -300,12 +365,13 @@ export class OpenCodeParser implements IParser {
 
     const entries: TokenUsageEntry[] = [];
     const sessionEvents: SessionEvent[] = [];
+    let partial = false;
 
     for (const row of rows) {
-      const timestamp = new Date(row.created);
-      if (Number.isNaN(timestamp.getTime())) continue;
+      const timestamp = safeTimestamp(row.created);
+      if (!timestamp) continue;
 
-      const project = row.rootPath ? basename(row.rootPath) : "unknown";
+      const project = extractProjectLeaf(row.rootPath);
       const rawSessionId = row.sessionID || "unknown";
       const rootSessionId =
         rawSessionId === "unknown" ? rawSessionId : resolveRoot(rawSessionId);
@@ -326,27 +392,25 @@ export class OpenCodeParser implements IParser {
 
       if (row.role !== "assistant") continue;
 
-      let tokens: OpenCodeMessage["tokens"];
+      let rawTokens: OpenCodeMessage["tokens"];
       try {
-        tokens =
+        rawTokens =
           typeof row.tokens === "string" ? JSON.parse(row.tokens) : row.tokens;
       } catch {
+        partial = true;
         continue;
       }
-      if (!tokens || !hasTokens(tokens)) continue;
+      const parsedTokens = parseOpenCodeTokens(rawTokens);
+      if (!parsedTokens) continue;
 
-      const completedAt =
-        row.completed !== null && row.completed !== undefined
-          ? new Date(row.completed)
-          : null;
-      const timing =
-        completedAt && !Number.isNaN(completedAt.getTime())
-          ? normalizeTiming(
-              completedAt.getTime() - timestamp.getTime(),
-              undefined,
-              false,
-            )
-          : {};
+      const completedAt = safeTimestamp(row.completed);
+      const timing = completedAt
+        ? normalizeTiming(
+            completedAt.getTime() - timestamp.getTime(),
+            undefined,
+            false,
+          )
+        : {};
 
       entries.push({
         sessionId: rootSessionId,
@@ -354,11 +418,7 @@ export class OpenCodeParser implements IParser {
         model: row.modelID || "unknown",
         project,
         timestamp,
-        inputTokens: tokens.input || 0,
-        outputTokens: tokens.output || 0,
-        reasoningTokens: tokens.reasoning || 0,
-        cachedTokens: tokens.cache?.read || 0,
-        cacheCreationTokens: tokens.cache?.write || 0,
+        ...parsedTokens,
         ...(timing.durationMs !== undefined
           ? { durationMs: timing.durationMs }
           : {}),
@@ -366,16 +426,21 @@ export class OpenCodeParser implements IParser {
     }
 
     return {
-      buckets: aggregateToBuckets(entries),
-      sessions: extractSessions(sessionEvents, entries),
+      entries,
+      sessionEvents,
+      ...(partial ? { partial: true } : {}),
     };
   }
 
-  private parseFromJson(messagesDir: string, seen: Set<string>): ParseResult {
-    if (!existsSync(messagesDir)) return { buckets: [], sessions: [] };
+  private parseFromJson(
+    messagesDir: string,
+    seen: Set<string>,
+  ): RootParseOutcome {
+    if (!existsSync(messagesDir)) return { entries: [], sessionEvents: [] };
 
     const entries: TokenUsageEntry[] = [];
     const sessionEvents: SessionEvent[] = [];
+    let partial = false;
 
     let sessionDirs: Dirent[];
     try {
@@ -383,7 +448,7 @@ export class OpenCodeParser implements IParser {
         (dirent) => dirent.isDirectory() && dirent.name.startsWith("ses_"),
       );
     } catch {
-      return { buckets: [], sessions: [] };
+      return { entries: [], sessionEvents: [], partial: true };
     }
 
     for (const sessionDir of sessionDirs) {
@@ -394,6 +459,7 @@ export class OpenCodeParser implements IParser {
           file.endsWith(".json"),
         );
       } catch {
+        partial = true;
         continue;
       }
 
@@ -402,18 +468,20 @@ export class OpenCodeParser implements IParser {
 
         let data: OpenCodeMessage;
         try {
-          data = JSON.parse(readFileSync(filePath, "utf-8"));
+          data = JSON.parse(stripUtf8Bom(readFileSync(filePath, "utf-8")));
         } catch {
+          partial = true;
+          continue;
+        }
+        if (!data || typeof data !== "object") {
+          partial = true;
           continue;
         }
 
-        const created = data.time?.created ?? data.created;
-        if (!created) continue;
-        const timestamp = new Date(created);
-        if (Number.isNaN(timestamp.getTime())) continue;
+        const timestamp = safeTimestamp(data.time?.created ?? data.created);
+        if (!timestamp) continue;
 
-        const rootPath = data.path?.root;
-        const project = rootPath ? basename(rootPath) : "unknown";
+        const project = extractProjectLeaf(data.path?.root);
         if (data.role !== "user" && data.role !== "assistant") continue;
         if (seenMessage(seen, data.sessionID || sessionDir.name, data.id))
           continue;
@@ -427,20 +495,17 @@ export class OpenCodeParser implements IParser {
         });
 
         if (data.role !== "assistant") continue;
-        const tokens = data.tokens;
-        if (!tokens || !hasTokens(tokens)) continue;
+        const parsedTokens = parseOpenCodeTokens(data.tokens);
+        if (!parsedTokens) continue;
 
-        const completedAt = data.time?.completed
-          ? new Date(data.time.completed)
-          : null;
-        const timing =
-          completedAt && !Number.isNaN(completedAt.getTime())
-            ? normalizeTiming(
-                completedAt.getTime() - timestamp.getTime(),
-                undefined,
-                false,
-              )
-            : {};
+        const completedAt = safeTimestamp(data.time?.completed);
+        const timing = completedAt
+          ? normalizeTiming(
+              completedAt.getTime() - timestamp.getTime(),
+              undefined,
+              false,
+            )
+          : {};
 
         entries.push({
           sessionId: sessionDir.name,
@@ -448,11 +513,7 @@ export class OpenCodeParser implements IParser {
           model: data.modelID || "unknown",
           project,
           timestamp,
-          inputTokens: tokens.input || 0,
-          outputTokens: tokens.output || 0,
-          reasoningTokens: tokens.reasoning || 0,
-          cachedTokens: tokens.cache?.read || 0,
-          cacheCreationTokens: tokens.cache?.write || 0,
+          ...parsedTokens,
           ...(timing.durationMs !== undefined
             ? { durationMs: timing.durationMs }
             : {}),
@@ -461,8 +522,9 @@ export class OpenCodeParser implements IParser {
     }
 
     return {
-      buckets: aggregateToBuckets(entries),
-      sessions: extractSessions(sessionEvents, entries),
+      entries,
+      sessionEvents,
+      ...(partial ? { partial: true } : {}),
     };
   }
 }

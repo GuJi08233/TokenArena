@@ -1,5 +1,10 @@
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { homedir, platform } from "node:os";
+import {
+  existsSync,
+  readFileSync,
+  rmdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import {
   deleteConfig,
   getConfigDir,
@@ -20,69 +25,79 @@ import {
 } from "../infrastructure/ui/format";
 import { promptConfirm } from "../infrastructure/ui/prompts";
 import { logger } from "../utils/logger";
+import {
+  type ResolveShellAliasSetupOptions,
+  resolveShellAliasSetup,
+} from "./init";
 
-function removeShellAlias(): void {
-  const shell = process.env.SHELL;
-  if (!shell) return;
+const ALIAS_NAME = "ta";
 
-  const shellName = shell.split("/").pop() ?? "";
-  const aliasName = "ta";
+export function stripShellAlias(content: string): string {
+  const aliasPatterns = [
+    // zsh / bash block: "# TokenArena alias" comment line + alias line
+    new RegExp(
+      `(?:^[ \\t]*\\r?\\n)?^#\\s*TokenArena alias[ \\t]*\\r?\\n[ \\t]*alias\\s+${ALIAS_NAME}\\s*=\\s*"tokenarena"[ \\t]*(?:\\r?\\n|$)`,
+      "gm",
+    ),
+    // fish block: "# TokenArena alias" comment line + alias line
+    new RegExp(
+      `(?:^[ \\t]*\\r?\\n)?^#\\s*TokenArena alias[ \\t]*\\r?\\n[ \\t]*alias\\s+${ALIAS_NAME}\\s+"tokenarena"[ \\t]*(?:\\r?\\n|$)`,
+      "gm",
+    ),
+    // PowerShell block: "# TokenArena alias" comment line + Set-Alias line
+    new RegExp(
+      `(?:^[ \\t]*\\r?\\n)?^#\\s*TokenArena alias[ \\t]*\\r?\\n[ \\t]*Set-Alias\\s+-Name\\s+${ALIAS_NAME}\\s+-Value\\s+"?tokenarena"?[ \\t]*(?:\\r?\\n|$)`,
+      "gim",
+    ),
+    // Loose single-line matches
+    new RegExp(
+      `^[ \\t]*alias\\s+${ALIAS_NAME}\\s*=\\s*"tokenarena"[ \\t]*(?:\\r?\\n|$)`,
+      "gm",
+    ),
+    new RegExp(
+      `^[ \\t]*alias\\s+${ALIAS_NAME}\\s+"tokenarena"[ \\t]*(?:\\r?\\n|$)`,
+      "gm",
+    ),
+    new RegExp(
+      `^[ \\t]*Set-Alias\\s+-Name\\s+${ALIAS_NAME}\\s+-Value\\s+"?tokenarena"?[ \\t]*(?:\\r?\\n|$)`,
+      "gim",
+    ),
+  ];
 
-  let configFile: string;
-
-  switch (shellName) {
-    case "zsh":
-      configFile = `${homedir()}/.zshrc`;
-      break;
-    case "bash":
-      if (platform() === "darwin" && existsSync(`${homedir()}/.bash_profile`)) {
-        configFile = `${homedir()}/.bash_profile`;
-      } else {
-        configFile = `${homedir()}/.bashrc`;
-      }
-      break;
-    case "fish":
-      configFile = `${homedir()}/.config/fish/config.fish`;
-      break;
-    default:
-      return;
+  let next = content;
+  for (const pattern of aliasPatterns) {
+    next = next.replace(pattern, "");
   }
+  return next;
+}
 
-  if (!existsSync(configFile)) return;
+export function removeShellAlias(
+  options?: ResolveShellAliasSetupOptions,
+): boolean {
+  const setup = resolveShellAliasSetup(options);
+  if (!setup) return false;
+
+  const { configFile } = setup;
+  const pathExists = options?.exists ?? existsSync;
+  if (!pathExists(configFile)) return false;
 
   try {
-    let content = readFileSync(configFile, "utf-8");
+    const original = readFileSync(configFile, "utf-8");
+    if (typeof original !== "string") return false;
 
-    // Match the alias block: "# TokenArena alias" comment line + alias line
-    const aliasPatterns = [
-      // zsh / bash format: alias ta="tokenarena"
-      new RegExp(
-        `\\n?#\\s*TokenArena alias\\s*\\n\\s*alias\\s+${aliasName}\\s*=\\s*"tokenarena"\\s*\\n?`,
-        "g",
-      ),
-      // fish format: alias ta "tokenarena"
-      new RegExp(
-        `\\n?#\\s*TokenArena alias\\s*\\n\\s*alias\\s+${aliasName}\\s+"tokenarena"\\s*\\n?`,
-        "g",
-      ),
-      // Loose match for any ta alias line
-      new RegExp(`\\n?alias\\s+${aliasName}\\s*=\\s*"tokenarena"\\s*\\n?`, "g"),
-      new RegExp(`\\n?alias\\s+${aliasName}\\s+"tokenarena"\\s*\\n?`, "g"),
-    ];
-
-    for (const pattern of aliasPatterns) {
-      const next = content.replace(pattern, "\n");
-      if (next !== content) {
-        content = next;
-      }
+    const updated = stripShellAlias(original);
+    if (updated === original) {
+      return false;
     }
 
-    writeFileSync(configFile, content, "utf-8");
+    writeFileSync(configFile, updated, "utf-8");
     logger.info(`Removed shell alias from ${configFile}`);
+    return true;
   } catch (err) {
     logger.warn(
       `Could not update ${configFile}: ${(err as Error).message}. Please remove the alias manually.`,
     );
+    return false;
   }
 }
 
@@ -157,7 +172,7 @@ export async function runUninstall(): Promise<void> {
   // 2. Remove config directory if empty
   if (existsSync(configDir)) {
     try {
-      rmSync(configDir, { recursive: false, force: true });
+      rmdirSync(configDir);
       logger.info(formatBullet("已删除配置目录。", "success"));
     } catch {
       // Directory not empty (other files), skip silently

@@ -1,13 +1,14 @@
-import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { aggregateToBuckets } from "../domain/aggregator";
 import type { ParseResult, TokenUsageEntry } from "../domain/types";
+import { getInsecureApiUrlReason } from "../infrastructure/api/url-policy";
 import { trimTrailingSeparators } from "../infrastructure/fs/utils";
-import { getSqliteCliCandidates } from "../infrastructure/sqlite";
+import { readSqliteRowsReadonly } from "../infrastructure/sqlite";
 import { logger } from "../utils/logger";
 import { registerParser } from "./registry";
+import { safeTimestamp } from "./shared/parsing-utils";
 import type { IParser, ToolDefinition } from "./types";
 
 const TOOL_ID = "cursor";
@@ -62,60 +63,13 @@ function getCursorStateDbPath(): string | null {
   return null;
 }
 
-function queryAccessToken(dbPath: string): string | null {
+async function readAccessToken(dbPath: string): Promise<string | null> {
   const sql = `SELECT value FROM ItemTable WHERE key = '${ACCESS_TOKEN_KEY}' LIMIT 1`;
-  const candidates = getSqliteCliCandidates();
-
-  for (const command of candidates) {
-    try {
-      const out = execFileSync(command, ["-json", dbPath, sql], {
-        encoding: "utf-8",
-        maxBuffer: 4 * 1024 * 1024,
-        timeout: 15000,
-        windowsHide: true,
-      }).trim();
-
-      if (!out || out === "[]") continue;
-      const rows = JSON.parse(out) as Array<{ value?: string }>;
-      const value = rows[0]?.value;
-      if (typeof value !== "string") continue;
-      const token = value.trim();
-      if (token) return token;
-    } catch (err) {
-      const nodeError = err as NodeJS.ErrnoException & { status?: number };
-      if (nodeError.status === 127 || nodeError.message?.includes("ENOENT")) {
-        continue;
-      }
-      throw err;
-    }
-  }
-  return null;
-}
-
-function readAccessToken(dbPath: string): string | null {
-  try {
-    return queryAccessToken(dbPath);
-  } catch (err) {
-    if (!isLockError(err)) throw err;
-
-    const snapshotDir = mkdtempSync(join(tmpdir(), "tokenarena-cursor-"));
-    const queryPath = join(snapshotDir, "state.vscdb");
-    try {
-      copyFileSync(dbPath, queryPath);
-      for (const suffix of ["-shm", "-wal"]) {
-        const companion = `${dbPath}${suffix}`;
-        if (existsSync(companion))
-          copyFileSync(companion, `${queryPath}${suffix}`);
-      }
-      return queryAccessToken(queryPath);
-    } finally {
-      rmSync(snapshotDir, { recursive: true, force: true });
-    }
-  }
-}
-
-function isLockError(err: unknown): boolean {
-  return err instanceof Error && /database is locked/i.test(err.message);
+  const rows = await readSqliteRowsReadonly<{ value?: unknown }>(dbPath, sql);
+  const value = rows[0]?.value;
+  if (typeof value !== "string") return null;
+  const token = value.trim();
+  return token || null;
 }
 
 function decodeJwtSub(token: string): string | null {
@@ -131,10 +85,19 @@ function decodeJwtSub(token: string): string | null {
   }
 }
 
+export function resolveCursorWebBaseUrl(
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const rawBaseUrl = env.CURSOR_WEB_BASE_URL?.trim() || "https://cursor.com";
+  const insecureReason = getInsecureApiUrlReason(rawBaseUrl);
+  if (insecureReason) {
+    throw new Error(`Invalid CURSOR_WEB_BASE_URL: ${insecureReason}`);
+  }
+  return trimTrailingSeparators(rawBaseUrl);
+}
+
 async function fetchUsageCsv(token: string): Promise<string> {
-  const baseUrl = trimTrailingSeparators(
-    process.env.CURSOR_WEB_BASE_URL?.trim() || "https://cursor.com",
-  );
+  const baseUrl = resolveCursorWebBaseUrl();
   const url = `${baseUrl}/api/dashboard/export-usage-events-csv?strategy=tokens`;
   const sub = decodeJwtSub(token);
   const cookieValues = sub ? [token, `${sub}::${token}`] : [token];
@@ -237,9 +200,8 @@ function parseDate(value: string | undefined): Date | null {
   if (!value) return null;
   const t = String(value).trim();
   if (!t) return null;
-  if (/^\d{4}-\d{2}-\d{2}$/.test(t)) return new Date(`${t}T00:00:00Z`);
-  const d = new Date(t);
-  return Number.isNaN(d.getTime()) ? null : d;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(t)) return safeTimestamp(`${t}T00:00:00Z`);
+  return safeTimestamp(t);
 }
 
 function parseInt0(value: string | undefined): number {
@@ -250,7 +212,7 @@ function parseInt0(value: string | undefined): number {
 
 export interface CursorParserOptions {
   dbPath?: string;
-  readToken?: (dbPath: string) => string | null;
+  readToken?: (dbPath: string) => string | null | Promise<string | null>;
   fetchCsv?: (token: string) => Promise<string>;
 }
 
@@ -265,7 +227,9 @@ function createToolDefinition(dbPath: string): ToolDefinition {
 export class CursorParser implements IParser {
   readonly tool: ToolDefinition;
   private readonly explicitDbPath?: string;
-  private readonly readToken: (dbPath: string) => string | null;
+  private readonly readToken: (
+    dbPath: string,
+  ) => string | null | Promise<string | null>;
   private readonly fetchCsv: (token: string) => Promise<string>;
 
   constructor(options: CursorParserOptions = {}) {
@@ -288,26 +252,22 @@ export class CursorParser implements IParser {
       return { buckets: [], sessions: [] };
     }
 
-    let token: string | null;
-    try {
-      token = this.readToken(dbPath);
-    } catch (err) {
-      if (err instanceof Error && err.message.includes("ENOENT")) {
-        throw new Error(
-          "sqlite3 CLI not found. Install sqlite3 to sync Cursor data.",
-        );
-      }
-      throw err;
-    }
-    if (!token) return { buckets: [], sessions: [] };
-
-    // Cursor usage lives only in its export. When that export cannot be read,
-    // the scan says nothing about the usage; reported as an empty success, a
-    // `--rebuild` or snapshot reset dropped all Cursor history remotely.
+    // Cursor usage lives only in its export. When the token DB or export cannot
+    // be read, the scan says nothing about the usage; reported as an empty
+    // success, a `--rebuild` or snapshot reset dropped all Cursor history.
     const unavailable = (reason: string): ParseResult => {
       logger.warn(`Cursor usage export unavailable (${reason}).`);
       return { buckets: [], sessions: [], incomplete: true };
     };
+
+    let token: string | null;
+    try {
+      token = await this.readToken(dbPath);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      return unavailable(`token db read failed: ${reason}`);
+    }
+    if (!token) return { buckets: [], sessions: [] };
 
     let csv: string;
     try {

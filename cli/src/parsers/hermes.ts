@@ -10,9 +10,10 @@ import type {
 } from "../domain/types";
 import {
   type SqliteQueryRows,
-  withSqliteSession,
+  withSqliteReadonlySession,
 } from "../infrastructure/sqlite";
 import { registerParser } from "./registry";
+import { safeTimestamp, safeTokenCount } from "./shared/parsing-utils";
 import type { IParser, ParseCacheInputs, ToolDefinition } from "./types";
 
 const TOOL_ID = "hermes";
@@ -70,19 +71,16 @@ function createToolDefinition(dbPath: string): ToolDefinition {
   };
 }
 
-function toSafeNumber(value: unknown): number {
-  const numberValue = Number(value);
-  return Number.isFinite(numberValue) ? numberValue : 0;
-}
-
-function parseUnixTimestamp(value: unknown): Date | null {
-  const numberValue = Number(value);
-  if (!Number.isFinite(numberValue)) {
-    return null;
-  }
-
-  const timestamp = new Date(numberValue * 1000);
-  return Number.isNaN(timestamp.getTime()) ? null : timestamp;
+function isMissingMessagesSchemaError(error: unknown): boolean {
+  const message =
+    error instanceof Error
+      ? error.message.toLowerCase()
+      : String(error).toLowerCase();
+  return (
+    message.includes("no such table") ||
+    message.includes("no such column") ||
+    message.includes("table missing")
+  );
 }
 
 export class HermesParser implements IParser {
@@ -99,6 +97,7 @@ export class HermesParser implements IParser {
   private async loadRows(): Promise<{
     sessionRows: HermesSessionRow[];
     messageRows: HermesMessageRow[] | null;
+    messagesQueryFailed: boolean;
   }> {
     const customQueryRows = this.customQueryRows;
     if (customQueryRows) {
@@ -111,19 +110,27 @@ export class HermesParser implements IParser {
           this.dbPath,
           MESSAGES_QUERY,
         );
-        return { sessionRows, messageRows };
-      } catch {
-        return { sessionRows, messageRows: null };
+        return { sessionRows, messageRows, messagesQueryFailed: false };
+      } catch (err) {
+        return {
+          sessionRows,
+          messageRows: null,
+          messagesQueryFailed: !isMissingMessagesSchemaError(err),
+        };
       }
     }
 
-    return withSqliteSession(this.dbPath, (session) => {
+    return withSqliteReadonlySession(this.dbPath, (session) => {
       const sessionRows = session.query<HermesSessionRow>(SESSIONS_QUERY);
       try {
         const messageRows = session.query<HermesMessageRow>(MESSAGES_QUERY);
-        return { sessionRows, messageRows };
-      } catch {
-        return { sessionRows, messageRows: null };
+        return { sessionRows, messageRows, messagesQueryFailed: false };
+      } catch (err) {
+        return {
+          sessionRows,
+          messageRows: null,
+          messagesQueryFailed: !isMissingMessagesSchemaError(err),
+        };
       }
     });
   }
@@ -133,7 +140,8 @@ export class HermesParser implements IParser {
       return { buckets: [], sessions: [] };
     }
 
-    const { sessionRows, messageRows } = await this.loadRows();
+    const { sessionRows, messageRows, messagesQueryFailed } =
+      await this.loadRows();
 
     const entries: TokenUsageEntry[] = [];
     for (const row of sessionRows) {
@@ -141,13 +149,13 @@ export class HermesParser implements IParser {
         typeof row.id === "string" && row.id.length > 0 ? row.id : null;
       if (!sessionId) continue;
 
-      const timestamp = parseUnixTimestamp(row.startedAt);
+      const timestamp = safeTimestamp(row.startedAt);
       if (!timestamp) continue;
 
-      const inputTokens = toSafeNumber(row.inputTokens);
-      const outputTokens = toSafeNumber(row.outputTokens);
-      const cachedTokens = toSafeNumber(row.cacheReadTokens);
-      const reasoningTokens = toSafeNumber(row.reasoningTokens);
+      const inputTokens = safeTokenCount(row.inputTokens);
+      const outputTokens = safeTokenCount(row.outputTokens);
+      const cachedTokens = safeTokenCount(row.cacheReadTokens);
+      const reasoningTokens = safeTokenCount(row.reasoningTokens);
 
       if (
         inputTokens === 0 &&
@@ -178,6 +186,7 @@ export class HermesParser implements IParser {
       return {
         buckets: aggregateToBuckets(entries),
         sessions: [],
+        ...(messagesQueryFailed ? { partial: true } : {}),
       };
     }
 
@@ -193,7 +202,7 @@ export class HermesParser implements IParser {
         row.role === "user" || row.role === "assistant" ? row.role : null;
       if (!role) continue;
 
-      const timestamp = parseUnixTimestamp(row.timestamp);
+      const timestamp = safeTimestamp(row.timestamp);
       if (!timestamp) continue;
 
       sessionEvents.push({

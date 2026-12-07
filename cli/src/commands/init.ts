@@ -13,6 +13,7 @@ import {
   saveConfig,
   validateApiKey,
 } from "../infrastructure/config/manager";
+import { trimTrailingSeparators } from "../infrastructure/fs/utils";
 import { getServiceBackend } from "../infrastructure/service";
 import {
   formatBullet,
@@ -41,7 +42,7 @@ export interface ShellAliasSetup {
   sourceHint: string;
 }
 
-interface ResolveShellAliasSetupOptions {
+export interface ResolveShellAliasSetupOptions {
   currentPlatform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   exists?: (path: string) => boolean;
@@ -79,8 +80,8 @@ export function getBrowserLaunchCommand(
       };
     case "win32":
       return {
-        command: getWindowsSystemCommand("cmd.exe"),
-        args: ["/d", "/s", "/c", "start", "", url],
+        command: getWindowsSystemCommand("rundll32.exe"),
+        args: ["url.dll,FileProtocolHandler", url],
       };
     default:
       return {
@@ -202,9 +203,11 @@ export function resolveShellAliasSetup(
         sourceHint: "source ~/.config/fish/config.fish",
       };
     case "powershell": {
+      const profilePath = options.resolvePowerShellProfilePath
+        ? options.resolvePowerShellProfilePath()
+        : resolvePowerShellProfilePath();
       const configFile =
-        options.resolvePowerShellProfilePath?.() ||
-        resolvePowerShellProfilePath() ||
+        profilePath ||
         joinForPlatform(
           currentPlatform,
           homeDir,
@@ -260,12 +263,13 @@ export async function runInit(opts: InitOptions = {}): Promise<void> {
     }
   }
 
-  const apiUrl = opts.apiUrl || getDefaultApiUrl();
-  const insecureUrlReason = getInsecureApiUrlReason(apiUrl);
+  const rawApiUrl = opts.apiUrl || getDefaultApiUrl();
+  const insecureUrlReason = getInsecureApiUrlReason(rawApiUrl);
   if (insecureUrlReason) {
     logger.error(insecureUrlReason);
     process.exit(1);
   }
+  const apiUrl = trimTrailingSeparators(rawApiUrl, "/");
 
   const cliKeysUrl = `${apiUrl}/zh/settings/cli-keys`;
   logger.info(formatSection("第 1 步：准备 API Key"));
@@ -311,10 +315,14 @@ export async function runInit(opts: InitOptions = {}): Promise<void> {
     apiKey,
     apiUrl,
     ...(existing?.deviceId ? { deviceId: existing.deviceId } : {}),
+    ...(existing?.syncInterval !== undefined
+      ? { syncInterval: existing.syncInterval }
+      : {}),
+    ...(existing?.logLevel ? { logLevel: existing.logLevel } : {}),
   };
   saveConfig(config);
   const deviceId = getOrCreateDeviceId(config);
-  config.deviceId = deviceId;
+  const syncedConfig: Config = { ...config, deviceId };
   logger.info(formatSection("第 3 步：完成本地注册"));
 
   const tools = getDetectedTools();
@@ -335,7 +343,7 @@ export async function runInit(opts: InitOptions = {}): Promise<void> {
 
   logger.info(formatSection("首次同步"));
   logger.info(formatBullet("正在上传本地已有的使用数据。"));
-  await runSync(config, { source: "init" });
+  await runSync(syncedConfig, { source: "init" });
 
   logger.info(formatSection("初始化完成"));
   logger.info(formatBullet("TokenArena 已准备就绪。", "success"));

@@ -1,8 +1,24 @@
+import { join } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-// Mock the readSqliteRows function
+const { mockQuery } = vi.hoisted(() => ({
+  mockQuery: vi.fn(),
+}));
+
 vi.mock("../infrastructure/sqlite", () => ({
-  readSqliteRows: vi.fn(),
+  withSqliteReadonlySession: vi.fn(
+    async <T>(
+      dbPath: string,
+      run: (session: {
+        nativeBlobs: boolean;
+        query: <TRow>(sql: string) => TRow[];
+      }) => T | Promise<T>,
+    ) =>
+      run({
+        nativeBlobs: false,
+        query: <TRow>(sql: string) => mockQuery(dbPath, sql) as TRow[],
+      }),
+  ),
 }));
 
 // Mock existsSync
@@ -11,17 +27,21 @@ vi.mock("node:fs", () => ({
 }));
 
 import { existsSync } from "node:fs";
-import { readSqliteRows } from "../infrastructure/sqlite";
-import { MimocodeParser } from "./mimocode";
+import { withSqliteReadonlySession } from "../infrastructure/sqlite";
+import { getMimocodeDbPaths, MimocodeParser } from "./mimocode";
 
-const mockReadSqliteRows = vi.mocked(readSqliteRows);
+const mockWithSqliteReadonlySession = vi.mocked(withSqliteReadonlySession);
 const mockExistsSync = vi.mocked(existsSync);
 
 describe("MimocodeParser", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
   it("keeps MiMoCode cache creation separate from cache reads", async () => {
     mockExistsSync.mockReturnValue(true);
-    mockReadSqliteRows
-      .mockResolvedValueOnce([
+    mockQuery
+      .mockReturnValueOnce([
         {
           sessionId: "cache-only",
           modelID: "mimo-v2.5",
@@ -34,7 +54,7 @@ describe("MimocodeParser", () => {
           directory: "/project",
         },
       ])
-      .mockResolvedValueOnce([
+      .mockReturnValueOnce([
         {
           sessionId: "cache-only",
           role: "assistant",
@@ -42,6 +62,7 @@ describe("MimocodeParser", () => {
         },
       ]);
     const result = await new MimocodeParser(() => ["fixture.db"]).parse();
+    expect(mockWithSqliteReadonlySession).toHaveBeenCalledTimes(1);
     expect(result.buckets[0]).toMatchObject({
       source: "mimocode",
       cachedTokens: 0,
@@ -53,8 +74,12 @@ describe("MimocodeParser", () => {
       totalTokens: 125,
     });
   });
-  beforeEach(() => {
-    vi.clearAllMocks();
+
+  it("respects XDG_DATA_HOME dynamically when resolving database paths", () => {
+    const paths = getMimocodeDbPaths({
+      XDG_DATA_HOME: "/custom/xdg",
+    });
+    expect(paths).toContain(join("/custom/xdg", "mimocode", "mimocode.db"));
   });
 
   it("isInstalled returns true when db path exists", () => {
@@ -77,11 +102,11 @@ describe("MimocodeParser", () => {
     expect(result.sessions).toEqual([]);
   });
 
-  it("parses assistant messages with token usage", async () => {
+  it("parses assistant messages with token usage using a single read-only session per DB", async () => {
     mockExistsSync.mockReturnValue(true);
 
-    mockReadSqliteRows
-      .mockResolvedValueOnce([
+    mockQuery
+      .mockReturnValueOnce([
         {
           sessionId: "ses_test1",
           modelID: "mimo-v2.5-pro",
@@ -105,7 +130,7 @@ describe("MimocodeParser", () => {
           directory: "/home/user/my-project",
         },
       ])
-      .mockResolvedValueOnce([
+      .mockReturnValueOnce([
         {
           sessionId: "ses_test1",
           role: "user",
@@ -131,6 +156,7 @@ describe("MimocodeParser", () => {
     const parser = new MimocodeParser(() => ["/test/mimocode.db"]);
     const result = await parser.parse();
 
+    expect(mockWithSqliteReadonlySession).toHaveBeenCalledTimes(1);
     expect(result.buckets.length).toBeGreaterThan(0);
     const bucket = result.buckets[0];
     expect(bucket.source).toBe("mimocode");
@@ -149,8 +175,8 @@ describe("MimocodeParser", () => {
   it("skips messages with zero token usage", async () => {
     mockExistsSync.mockReturnValue(true);
 
-    mockReadSqliteRows
-      .mockResolvedValueOnce([
+    mockQuery
+      .mockReturnValueOnce([
         {
           sessionId: "ses_test2",
           modelID: "mimo-v2.5-pro",
@@ -163,7 +189,7 @@ describe("MimocodeParser", () => {
           directory: "/home/user/empty-project",
         },
       ])
-      .mockResolvedValueOnce([]);
+      .mockReturnValueOnce([]);
 
     const parser = new MimocodeParser(() => ["/test/mimocode.db"]);
     const result = await parser.parse();
@@ -173,8 +199,8 @@ describe("MimocodeParser", () => {
   it("handles unknown model ID", async () => {
     mockExistsSync.mockReturnValue(true);
 
-    mockReadSqliteRows
-      .mockResolvedValueOnce([
+    mockQuery
+      .mockReturnValueOnce([
         {
           sessionId: "ses_test3",
           modelID: null,
@@ -187,7 +213,7 @@ describe("MimocodeParser", () => {
           directory: "/home/user/unknown-model-project",
         },
       ])
-      .mockResolvedValueOnce([]);
+      .mockReturnValueOnce([]);
 
     const parser = new MimocodeParser(() => ["/test/mimocode.db"]);
     const result = await parser.parse();
@@ -200,8 +226,8 @@ describe("MimocodeParser", () => {
   it("extracts project name from directory path", async () => {
     mockExistsSync.mockReturnValue(true);
 
-    mockReadSqliteRows
-      .mockResolvedValueOnce([
+    mockQuery
+      .mockReturnValueOnce([
         {
           sessionId: "ses_test4",
           modelID: "gpt-4",
@@ -214,7 +240,7 @@ describe("MimocodeParser", () => {
           directory: "E:\\github\\TokenArena",
         },
       ])
-      .mockResolvedValueOnce([]);
+      .mockReturnValueOnce([]);
 
     const parser = new MimocodeParser(() => ["/test/mimocode.db"]);
     const result = await parser.parse();
@@ -226,7 +252,9 @@ describe("MimocodeParser", () => {
 
   it("handles database read errors gracefully", async () => {
     mockExistsSync.mockReturnValue(true);
-    mockReadSqliteRows.mockRejectedValueOnce(new Error("Database locked"));
+    mockQuery.mockImplementationOnce(() => {
+      throw new Error("Database locked");
+    });
 
     const parser = new MimocodeParser(() => ["/test/mimocode.db"]);
     const result = await parser.parse();
@@ -244,8 +272,8 @@ describe("MimocodeParser", () => {
   it("skips usage entries with missing or invalid timestamps instead of falling back to now", async () => {
     mockExistsSync.mockReturnValue(true);
 
-    mockReadSqliteRows
-      .mockResolvedValueOnce([
+    mockQuery
+      .mockReturnValueOnce([
         {
           messageId: "msg-missing-ts",
           sessionId: "ses_no_ts",
@@ -285,7 +313,7 @@ describe("MimocodeParser", () => {
           directory: "/work/project-a",
         },
       ])
-      .mockResolvedValueOnce([]);
+      .mockReturnValueOnce([]);
 
     const result = await new MimocodeParser(() => [
       "/test/mimocode.db",
@@ -349,13 +377,13 @@ describe("MimocodeParser", () => {
       directory: "/work/tokenarena",
     };
 
-    mockReadSqliteRows
+    mockQuery
       // DB 1 messages & sessions
-      .mockResolvedValueOnce([sharedMessage])
-      .mockResolvedValueOnce([sharedUserEvent, sharedAssistantEvent])
+      .mockReturnValueOnce([sharedMessage])
+      .mockReturnValueOnce([sharedUserEvent, sharedAssistantEvent])
       // DB 2 messages & sessions (overlapping sharedMessage + new db2OnlyMessage)
-      .mockResolvedValueOnce([sharedMessage, db2OnlyMessage])
-      .mockResolvedValueOnce([
+      .mockReturnValueOnce([sharedMessage, db2OnlyMessage])
+      .mockReturnValueOnce([
         sharedUserEvent,
         sharedAssistantEvent,
         db2AssistantEvent,
@@ -367,6 +395,7 @@ describe("MimocodeParser", () => {
     ]);
     const result = await parser.parse();
 
+    expect(mockWithSqliteReadonlySession).toHaveBeenCalledTimes(2);
     expect(result.buckets).toHaveLength(1);
     expect(result.buckets[0]).toMatchObject({
       project: "tokenarena",
@@ -391,10 +420,10 @@ describe("MimocodeParser", () => {
     });
   });
 
-  it("falls back cleanly when session table or m.id column is missing and ignores non-string/non-number timestamps", async () => {
+  it("falls back cleanly within one session when session table or m.id column is missing and ignores non-string/non-number timestamps", async () => {
     mockExistsSync.mockReturnValue(true);
 
-    mockReadSqliteRows.mockImplementation(async (_dbPath, query) => {
+    mockQuery.mockImplementation((_dbPath: string, query: string) => {
       if (query.includes("LEFT JOIN session")) {
         throw new Error("no such table: session");
       }
@@ -409,7 +438,7 @@ describe("MimocodeParser", () => {
             modelID: "mimo-v2.5",
             inputTokens: 120,
             outputTokens: 30,
-            reasoningTokens: 0,
+            reasoningTokens: true,
             cacheReadTokens: 0,
             cacheWriteTokens: 0,
             timeCreated: 1768471200000,
@@ -444,12 +473,14 @@ describe("MimocodeParser", () => {
       "/test/legacy-mimocode.db",
     ]).parse();
 
+    expect(mockWithSqliteReadonlySession).toHaveBeenCalledTimes(1);
     expect(result.incomplete).toBeUndefined();
     expect(result.buckets).toHaveLength(1);
     expect(result.buckets[0]).toMatchObject({
       project: "unknown",
       inputTokens: 120,
       outputTokens: 30,
+      reasoningTokens: 0,
       totalTokens: 150,
     });
     expect(result.sessions).toHaveLength(1);

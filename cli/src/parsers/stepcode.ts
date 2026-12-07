@@ -15,6 +15,11 @@ import {
   trimTrailingSeparators,
 } from "../infrastructure/fs/utils";
 import { registerParser } from "./registry";
+import {
+  extractProjectLeaf,
+  safeTimestamp,
+  stripUtf8Bom,
+} from "./shared/parsing-utils";
 import type { IParser, ToolDefinition } from "./types";
 
 const TOOL_ID = "stepcode";
@@ -72,17 +77,16 @@ export function getStepCodeSessionsDir(
   return agentDir ? join(agentDir, "sessions") : DEFAULT_SESSIONS_DIR;
 }
 
-function getPathLeaf(value: string): string {
-  const normalized = trimTrailingSeparators(value.replace(/\\/g, "/"));
-  return normalized.split("/").filter(Boolean).pop() || "unknown";
-}
-
 function normalizeForPrefix(value: string): string {
   return trimTrailingSeparators(value.replace(/\\/g, "/"));
 }
 
+function hasWindowsDrivePrefix(value: string): boolean {
+  return /^[A-Za-z]:(?:\/|$)/.test(value);
+}
+
 export function extractStepCodeProjectFromCwd(cwd: string): string {
-  return getPathLeaf(cwd);
+  return extractProjectLeaf(cwd);
 }
 
 export function extractStepCodeProjectFromDir(
@@ -93,15 +97,26 @@ export function extractStepCodeProjectFromDir(
   const normalizedSessionsDir = normalizeForPrefix(sessionsDir);
   const prefix = `${normalizedSessionsDir}/`;
 
-  if (!normalizedFilePath.startsWith(prefix)) return "unknown";
+  const matchesPrefix =
+    hasWindowsDrivePrefix(normalizedFilePath) &&
+    hasWindowsDrivePrefix(normalizedSessionsDir)
+      ? normalizedFilePath.slice(0, prefix.length).toLowerCase() ===
+        prefix.toLowerCase()
+      : normalizedFilePath.startsWith(prefix);
+  if (!matchesPrefix) return "unknown";
 
-  const firstSegment = normalizedFilePath.slice(prefix.length).split("/")[0];
-  if (!firstSegment) return "unknown";
+  const segments = normalizedFilePath
+    .slice(prefix.length)
+    .split("/")
+    .filter(Boolean);
+  if (segments.length <= 1) return "unknown";
+
+  const firstSegment = segments[0];
 
   try {
     const decoded = decodeURIComponent(firstSegment);
     if (decoded.includes("/") || decoded.includes("\\")) {
-      return getPathLeaf(decoded);
+      return extractProjectLeaf(decoded);
     }
   } catch {
     // StepCode 默认目录使用编码后的 cwd，无法解码时回退到 slug。
@@ -136,23 +151,7 @@ function parseUsage(value: unknown): ParsedUsage | null {
 }
 
 function parseTimestamp(value: unknown): Date | null {
-  if (typeof value === "number" && Number.isFinite(value)) {
-    const timestamp = new Date(value);
-    return Number.isNaN(timestamp.getTime()) ? null : timestamp;
-  }
-
-  if (typeof value === "string" && value.trim()) {
-    const asNumber = Number(value);
-    if (Number.isFinite(asNumber)) {
-      const timestamp = new Date(asNumber);
-      return Number.isNaN(timestamp.getTime()) ? null : timestamp;
-    }
-
-    const timestamp = new Date(value);
-    return Number.isNaN(timestamp.getTime()) ? null : timestamp;
-  }
-
-  return null;
+  return safeTimestamp(value);
 }
 
 function canonicalJson(value: unknown): string {
@@ -166,12 +165,21 @@ function canonicalJson(value: unknown): string {
   return JSON.stringify(value) ?? "null";
 }
 
-function usageIdentity(row: StepCodeEvent, kind: string, usage: StepCodeUsage) {
+function usageIdentity(
+  row: StepCodeEvent,
+  kind: string,
+  usage: StepCodeUsage,
+  sessionId: string,
+) {
   const message = row.message;
+  const rowId = typeof row.id === "string" && row.id.length > 0 ? row.id : null;
+  const hasRowTimestamp =
+    row.timestamp !== undefined || message?.timestamp !== undefined;
   const semantic = createHash("sha256")
     .update(
       canonicalJson({
         kind,
+        ...(!hasRowTimestamp ? { sessionId } : {}),
         timestamp: row.timestamp,
         messageTimestamp: message?.timestamp,
         provider: message?.provider,
@@ -192,10 +200,56 @@ function usageIdentity(row: StepCodeEvent, kind: string, usage: StepCodeUsage) {
 
   return {
     semantic,
-    request: row.id
-      ? JSON.stringify([kind, row.id, row.timestamp, message?.timestamp])
+    request: rowId
+      ? hasRowTimestamp
+        ? JSON.stringify([kind, rowId, row.timestamp, message?.timestamp])
+        : JSON.stringify([kind, rowId, sessionId])
       : semantic,
-    hasId: Boolean(row.id),
+    hasId: rowId !== null,
+  };
+}
+
+function nonUsageEventKey(
+  sessionId: string,
+  role: "user" | "assistant",
+  row: StepCodeEvent,
+  timestamp: Date,
+): { key: string; hasId: boolean } {
+  const rowId = typeof row.id === "string" && row.id.length > 0 ? row.id : null;
+  const hasRowTimestamp =
+    row.timestamp !== undefined || row.message?.timestamp !== undefined;
+  if (rowId) {
+    return {
+      key: hasRowTimestamp
+        ? JSON.stringify([
+            role,
+            "id",
+            rowId,
+            row.timestamp,
+            row.message?.timestamp,
+          ])
+        : JSON.stringify([sessionId, role, "id", rowId]),
+      hasId: true,
+    };
+  }
+  const contentHash = createHash("sha256")
+    .update(
+      canonicalJson({
+        content: row.message?.content,
+        errorMessage: row.message?.errorMessage,
+        stopReason: row.message?.stopReason,
+      }),
+    )
+    .digest("hex");
+  return {
+    key: JSON.stringify([
+      sessionId,
+      role,
+      "ts",
+      timestamp.getTime(),
+      contentHash,
+    ]),
+    hasId: false,
   };
 }
 
@@ -206,7 +260,7 @@ function parseJsonl(content: string): {
   const rows: StepCodeEvent[] = [];
   let partial = false;
 
-  for (const line of content.split("\n")) {
+  for (const line of stripUtf8Bom(content).split("\n")) {
     const trimmed = line.trim();
     if (!trimmed) continue;
 
@@ -244,6 +298,8 @@ export class StepCodeParser implements IParser {
     const seenRequests = new Set<string>();
     const seenSemantics = new Set<string>();
     const legacySemantics = new Set<string>();
+    const seenNonUsageEventIds = new Set<string>();
+    const seenNonUsageEventCounts = new Map<string, number>();
     let partial = false;
 
     for (const filePath of sessionFiles) {
@@ -264,8 +320,10 @@ export class StepCodeParser implements IParser {
 
       for (const row of rows) {
         if (row.type !== "session") continue;
-        if (row.id) sessionId = row.id;
-        if (row.cwd) project = extractStepCodeProjectFromCwd(row.cwd);
+        if (typeof row.id === "string" && row.id.trim()) sessionId = row.id;
+        if (typeof row.cwd === "string" && row.cwd.trim()) {
+          project = extractStepCodeProjectFromCwd(row.cwd);
+        }
         sessionTimestamp = parseTimestamp(row.timestamp);
         break;
       }
@@ -273,11 +331,39 @@ export class StepCodeParser implements IParser {
       let fallbackTimestamp = sessionTimestamp;
       if (!fallbackTimestamp) {
         try {
-          fallbackTimestamp = statSync(filePath).mtime;
+          fallbackTimestamp = safeTimestamp(statSync(filePath).mtime);
         } catch {
           // 扫描途中被删除的文件只能使用行内时间，不能伪造当前时间。
         }
       }
+
+      const fileNonUsageCounts = new Map<string, number>();
+      const pushDedupedEvent = (
+        role: "user" | "assistant",
+        row: StepCodeEvent,
+        timestamp: Date,
+      ): void => {
+        const eventIdentity = nonUsageEventKey(sessionId, role, row, timestamp);
+        if (eventIdentity.hasId) {
+          if (seenNonUsageEventIds.has(eventIdentity.key)) return;
+          seenNonUsageEventIds.add(eventIdentity.key);
+        } else {
+          const countInFile =
+            (fileNonUsageCounts.get(eventIdentity.key) ?? 0) + 1;
+          fileNonUsageCounts.set(eventIdentity.key, countInFile);
+          const alreadyEmitted =
+            seenNonUsageEventCounts.get(eventIdentity.key) ?? 0;
+          if (countInFile <= alreadyEmitted) return;
+          seenNonUsageEventCounts.set(eventIdentity.key, countInFile);
+        }
+        sessionEvents.push({
+          sessionId,
+          source: TOOL_ID,
+          project,
+          timestamp,
+          role,
+        });
+      };
 
       for (const row of rows) {
         const message = row.message;
@@ -293,13 +379,7 @@ export class StepCodeParser implements IParser {
             partial = true;
             continue;
           }
-          sessionEvents.push({
-            sessionId,
-            source: TOOL_ID,
-            project,
-            timestamp,
-            role: "user",
-          });
+          pushDedupedEvent("user", row, timestamp);
           continue;
         }
 
@@ -316,13 +396,7 @@ export class StepCodeParser implements IParser {
         const rawUsage = row.type === "message" ? message?.usage : row.usage;
         if (rawUsage === undefined) {
           if (kind === "assistant" && timestamp) {
-            sessionEvents.push({
-              sessionId,
-              source: TOOL_ID,
-              project,
-              timestamp,
-              role: "assistant",
-            });
+            pushDedupedEvent("assistant", row, timestamp);
           }
           continue;
         }
@@ -331,13 +405,7 @@ export class StepCodeParser implements IParser {
         if (!usage) {
           partial = true;
           if (kind === "assistant" && timestamp) {
-            sessionEvents.push({
-              sessionId,
-              source: TOOL_ID,
-              project,
-              timestamp,
-              role: "assistant",
-            });
+            pushDedupedEvent("assistant", row, timestamp);
           }
           continue;
         }
@@ -349,13 +417,7 @@ export class StepCodeParser implements IParser {
           usage.cacheCreationTokens === 0
         ) {
           if (kind === "assistant" && timestamp) {
-            sessionEvents.push({
-              sessionId,
-              source: TOOL_ID,
-              project,
-              timestamp,
-              role: "assistant",
-            });
+            pushDedupedEvent("assistant", row, timestamp);
           }
           continue;
         }
@@ -366,7 +428,7 @@ export class StepCodeParser implements IParser {
         }
 
         // 分叉会话会复制 entry；仅按裸 ID 会误丢同 ID 不同时间的真实请求。
-        const identity = usageIdentity(row, kind, rawUsage);
+        const identity = usageIdentity(row, kind, rawUsage, sessionId);
         if (
           seenRequests.has(identity.request) ||
           (identity.hasId ? legacySemantics : seenSemantics).has(

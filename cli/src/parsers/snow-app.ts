@@ -134,18 +134,24 @@ function parseTimestamp(value: unknown): Date {
     );
   }
   // A local wall clock cannot distinguish the two occurrences of a repeated
-  // DST hour. Do not silently choose the earlier one.
+  // DST hour. Probe both adjacent days so the check holds regardless of whether
+  // the runtime resolves ambiguous local times to the first or second instance.
   if (!match[8]) {
     const nextDay = new Date(date);
     nextDay.setDate(nextDay.getDate() + 1);
-    const overlapMinutes =
-      nextDay.getTimezoneOffset() - date.getTimezoneOffset();
-    if (overlapMinutes > 0) {
-      const later = new Date(date.getTime() + overlapMinutes * 60_000);
+    const prevDay = new Date(date);
+    prevDay.setDate(prevDay.getDate() - 1);
+    for (const neighbor of [nextDay, prevDay]) {
+      const deltaMinutes =
+        neighbor.getTimezoneOffset() - date.getTimezoneOffset();
+      if (deltaMinutes === 0) continue;
+      const candidate = new Date(date.getTime() + deltaMinutes * 60_000);
       if (
-        later.getHours() === hour &&
-        later.getMinutes() === minute &&
-        later.getDate() === day
+        candidate.getFullYear() === year &&
+        candidate.getMonth() === month - 1 &&
+        candidate.getDate() === day &&
+        candidate.getHours() === hour &&
+        candidate.getMinutes() === minute
       ) {
         throw new Error(
           "Snow App contains an ambiguous local timestamp; scan deferred.",
@@ -153,10 +159,11 @@ function parseTimestamp(value: unknown): Date {
       }
     }
   }
-  // The shared aggregator uses a local-time setter. Until it has a separately
-  // reviewed identity-compatible DST fix, defer instead of emitting a wrong key.
+  // Defensive invariant: roundToHalfHour uses UTC epoch floor so explicit-offset
+  // DST fall-back instants bucket safely, but defer if a regression ever shifts
+  // a bucket outside [0, 30 min).
   const elapsed = date.getTime() - roundToHalfHour(date).getTime();
-  if (elapsed < 0 || elapsed >= 30 * 60_000) {
+  if (!Number.isFinite(elapsed) || elapsed < 0 || elapsed >= 30 * 60_000) {
     throw new Error(
       "Snow App timestamp cannot be bucketed safely across DST; scan deferred.",
     );
@@ -204,14 +211,27 @@ export class SnowAppParser implements IParser {
     try {
       return statSync(this.dbPath).isFile();
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR" || code === "EACCES") {
+        return false;
+      }
+      throw error;
+    }
+  }
+
+  private hasDatabaseFileFailClosed(): boolean {
+    try {
+      return statSync(this.dbPath).isFile();
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") return false;
       throw error;
     }
   }
 
   // Intentionally no parse cache: DB mtime alone misses uncheckpointed WAL writes.
   async parse(): Promise<ParseResult> {
-    if (!this.isInstalled()) return { buckets: [], sessions: [] };
+    if (!this.hasDatabaseFileFailClosed()) return { buckets: [], sessions: [] };
     const rows = await this.queryRows<SnowAppRow>(this.dbPath, SNAPSHOT_QUERY);
     const entries: TokenUsageEntry[] = [];
     const events: SessionEvent[] = [];

@@ -3,6 +3,11 @@ import { ensurePrivateDir } from "../fs/private-files";
 import { getRuntimeDir, getStateHome } from "../xdg";
 
 const APP_NAME = "tokenarena";
+const DEV_APP_NAME = "tokenarena-dev";
+
+function getAppDirName(): string {
+  return process.env.TOKEN_ARENA_DEV === "1" ? DEV_APP_NAME : APP_NAME;
+}
 
 export function getConfigDir(): string {
   // Re-exported from manager for backward compat — callers should import from manager directly
@@ -10,11 +15,11 @@ export function getConfigDir(): string {
 }
 
 export function getRuntimeDirPath(): string {
-  return join(getRuntimeDir(), APP_NAME);
+  return join(getRuntimeDir(), getAppDirName());
 }
 
 export function getStateDir(): string {
-  return join(getStateHome(), APP_NAME);
+  return join(getStateHome(), getAppDirName());
 }
 
 export function getSyncLockPath(): string {

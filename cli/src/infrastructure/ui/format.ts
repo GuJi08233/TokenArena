@@ -1,7 +1,9 @@
-const hasColor = Boolean(process.stdout.isTTY && process.env.NO_COLOR !== "1");
+function isColorEnabled(): boolean {
+  return Boolean(process.stdout.isTTY && !process.env.NO_COLOR);
+}
 
 function withCode(code: string, value: string): string {
-  if (!hasColor) return value;
+  if (!isColorEnabled()) return value;
   return `\u001b[${code}m${value}\u001b[0m`;
 }
 

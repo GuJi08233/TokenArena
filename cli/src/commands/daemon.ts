@@ -1,22 +1,62 @@
-import { loadConfig } from "../infrastructure/config/manager";
+import { type Config, loadConfig } from "../infrastructure/config/manager";
 import { formatBullet, formatHeader } from "../infrastructure/ui/format";
 import {
   isInteractiveTerminal,
   promptConfirm,
 } from "../infrastructure/ui/prompts";
 import { runSync } from "../services/sync-service";
-import { logger } from "../utils/logger";
+import { isValidLogLevel, logger } from "../utils/logger";
 import { runInit } from "./init";
 
-const DEFAULT_INTERVAL = 30 * 60_000; // 30 minutes
+function applyConfiguredLogLevel(level: unknown): void {
+  logger.setLevel(isValidLogLevel(level) ? level : "info");
+}
+
+export const MIN_SYNC_INTERVAL_MS = 60_000;
+export const MAX_SYNC_INTERVAL_MS = 2_147_483_647;
+export const DEFAULT_SYNC_INTERVAL_MS = 30 * 60_000; // 30 minutes
+
+export function normalizeSyncInterval(value: number | undefined): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return DEFAULT_SYNC_INTERVAL_MS;
+  }
+  return Math.min(
+    MAX_SYNC_INTERVAL_MS,
+    Math.max(MIN_SYNC_INTERVAL_MS, Math.trunc(value)),
+  );
+}
+
+function isAuthError(err: unknown): boolean {
+  if (!(err instanceof Error)) {
+    return false;
+  }
+  const typed = err as Error & { kind?: string };
+  if (typed.kind === "auth_error" || typed.message === "UNAUTHORIZED") {
+    return true;
+  }
+  return typed.cause instanceof Error && typed.cause.message === "UNAUTHORIZED";
+}
 
 function log(msg: string): void {
   const ts = new Date().toLocaleTimeString("en-US", { hour12: false });
   process.stdout.write(`[${ts}] ${msg}\n`);
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 export interface DaemonOptions {
@@ -29,8 +69,8 @@ export function getDaemonExitCode(opts: DaemonOptions = {}): number {
 }
 
 export async function runDaemon(opts: DaemonOptions = {}): Promise<void> {
-  const config = loadConfig();
-  if (!config?.apiKey) {
+  const initialConfig = loadConfig();
+  if (!initialConfig?.apiKey) {
     if (isInteractiveTerminal()) {
       logger.info(
         formatHeader(
@@ -57,31 +97,84 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<void> {
     process.exit(getDaemonExitCode(opts));
   }
 
-  const interval = opts.interval || config.syncInterval || DEFAULT_INTERVAL;
-  const intervalMin = Math.round(interval / 60000);
+  applyConfiguredLogLevel(initialConfig.logLevel);
+
+  const resolveInterval = (cfg: Config) =>
+    normalizeSyncInterval(
+      opts.interval ?? cfg.syncInterval ?? DEFAULT_SYNC_INTERVAL_MS,
+    );
+
+  const initialInterval = resolveInterval(initialConfig);
+  const intervalMin = Math.round(initialInterval / 60000);
   const stopHint = opts.service ? "service mode" : "Ctrl+C to stop";
 
   log(`Daemon started (sync every ${intervalMin}m, ${stopHint})`);
 
-  // eslint-disable-next-line no-constant-condition
-  while (true) {
-    try {
+  let stopping = false;
+  let sleepAbortController: AbortController | null = null;
+
+  const onSignal = (signal: NodeJS.Signals) => {
+    if (stopping) {
+      return;
+    }
+    stopping = true;
+    log(`Received ${signal}. Stopping daemon...`);
+    sleepAbortController?.abort();
+  };
+
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+
+  try {
+    while (!stopping) {
       const fresh = loadConfig();
-      await runSync(fresh ?? config, {
-        quiet: true,
-        source: "daemon",
-        throws: true,
-      });
-    } catch (err) {
-      if ((err as Error).message === "UNAUTHORIZED") {
+      if (!fresh?.apiKey) {
         const message = opts.service
-          ? "API key invalid. Exiting service mode."
-          : "API key invalid. Exiting.";
+          ? "Configuration removed or incomplete. Exiting service mode."
+          : "Configuration removed or incomplete. Exiting.";
         log(message);
         process.exit(getDaemonExitCode(opts));
       }
-      log(`Sync error: ${(err as Error).message}`);
+
+      applyConfiguredLogLevel(fresh.logLevel);
+
+      try {
+        await runSync(fresh, {
+          quiet: true,
+          source: "daemon",
+          throws: true,
+        });
+      } catch (err) {
+        if (isAuthError(err)) {
+          const message = opts.service
+            ? "API key invalid. Exiting service mode."
+            : "API key invalid. Exiting.";
+          log(message);
+          process.exit(getDaemonExitCode(opts));
+        }
+        log(`Sync error: ${(err as Error).message}`);
+      }
+
+      if (stopping) {
+        break;
+      }
+
+      const latest = loadConfig();
+      if (!latest?.apiKey) {
+        const message = opts.service
+          ? "Configuration removed or incomplete. Exiting service mode."
+          : "Configuration removed or incomplete. Exiting.";
+        log(message);
+        process.exit(getDaemonExitCode(opts));
+      }
+
+      const nextInterval = resolveInterval(latest);
+      sleepAbortController = new AbortController();
+      await sleepAbortable(nextInterval, sleepAbortController.signal);
+      sleepAbortController = null;
     }
-    await sleep(interval);
+  } finally {
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
   }
 }

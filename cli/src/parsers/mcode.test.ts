@@ -563,4 +563,74 @@ describe("McodeParser", () => {
       });
     },
   );
+
+  it("does not double-count pure-cache or pure-reasoning JSONL records when total_tokens is present", async () => {
+    const dataDir = makeTempDir("tokenarena-mcode-pure-cache-");
+    writeJsonl(dataDir, "session_a", "messages.jsonl", [
+      assistantRecord({
+        id: "pure-cache",
+        usage: { input: 0, output: 0, cacheRead: 5000, total_tokens: 5000 },
+      }),
+      assistantRecord({
+        id: "pure-reasoning",
+        usage: { input: 0, output: 0, reasoning: 300, total_tokens: 300 },
+      }),
+    ]);
+
+    const result = await new McodeParser({ dataDir }).parse();
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]).toMatchObject({
+      inputTokens: 0,
+      outputTokens: 0,
+      reasoningTokens: 300,
+      cachedTokens: 5000,
+      totalTokens: 5300,
+    });
+  });
+
+  it("handles SQLite rows with null sessionId and rejects 0/empty timestamps without crashing", async () => {
+    const result = await fixtureParser([
+      {
+        id: 1,
+        sessionId: null,
+        model: "MiniMax-M3",
+        timestamp: TIMESTAMP,
+        inputTokens: 40,
+        outputTokens: 10,
+        reasoningTokens: 0,
+        cachedTokens: 0,
+        cacheCreationTokens: 0,
+      },
+      {
+        id: 2,
+        sessionId: "s-zero-ts",
+        model: "MiniMax-M3",
+        timestamp: 0,
+        inputTokens: 100,
+        outputTokens: 50,
+        reasoningTokens: 0,
+        cachedTokens: 0,
+        cacheCreationTokens: 0,
+      },
+      {
+        id: 3,
+        sessionId: "s-empty-ts",
+        model: "MiniMax-M3",
+        timestamp: "",
+        inputTokens: 100,
+        outputTokens: 50,
+        reasoningTokens: 0,
+        cachedTokens: 0,
+        cacheCreationTokens: 0,
+      },
+    ]).parse();
+
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]).toMatchObject({
+      inputTokens: 40,
+      outputTokens: 10,
+      totalTokens: 50,
+    });
+    expect(result.sessions).toEqual([]);
+  });
 });

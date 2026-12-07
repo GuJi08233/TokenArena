@@ -8,12 +8,16 @@ import type {
   SessionEvent,
   TokenUsageEntry,
 } from "../domain/types";
-import { trimTrailingSeparators } from "../infrastructure/fs/utils";
 import {
   readSqliteRowsReadonly,
   type SqliteQueryRows,
 } from "../infrastructure/sqlite";
 import { registerParser } from "./registry";
+import {
+  extractProjectLeaf,
+  safeTimestamp,
+  safeTokenCount,
+} from "./shared/parsing-utils";
 import type { IParser, ParseCacheInputs, ToolDefinition } from "./types";
 
 const TOOL_ID = "openmausbot";
@@ -30,10 +34,8 @@ const API_DRIVERS = new Set([
   "openai-compat",
 ]);
 
-const REQUIRED_THREAD_ID = "__tokenarena_required_thread_id";
-const REQUIRED_AT = "__tokenarena_required_at";
-const REQUIRED_ROLE = "__tokenarena_required_role";
-const REQUIRED_KIND = "__tokenarena_required_kind";
+const MESSAGES_QUERY =
+  "SELECT id, thread_id, at, role, kind, json FROM messages";
 
 type Row = Record<string, unknown>;
 
@@ -82,39 +84,22 @@ function text(value: unknown): string {
 }
 
 function tokenCount(value: unknown): number {
-  if (typeof value !== "number" && typeof value !== "string") return 0;
-  if (typeof value === "string" && !value.trim()) return 0;
-  const count = Number(value);
-  return Number.isSafeInteger(count) && count >= 0 ? count : 0;
+  return safeTokenCount(value);
 }
 
 function toTimestamp(value: unknown): Date | null {
-  if (typeof value !== "number" && typeof value !== "string") return null;
-  let date: Date;
-  if (typeof value === "number") {
-    if (!Number.isFinite(value)) return null;
-    date = new Date(value < 1e12 ? value * 1000 : value);
-  } else {
-    const trimmed = value.trim();
-    if (!trimmed) return null;
-    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
-      const numeric = Number(trimmed);
-      if (!Number.isFinite(numeric)) return null;
-      date = new Date(numeric < 1e12 ? numeric * 1000 : numeric);
-    } else {
-      date = new Date(trimmed);
-    }
-  }
-  return Number.isNaN(date.getTime()) ? null : date;
+  return safeTimestamp(value);
 }
 
 function projectName(value: unknown): string {
-  const path = text(value);
-  if (!path) return "unknown";
-  return (
-    trimTrailingSeparators(path, "/\\").split(/[\\/]/).filter(Boolean).at(-1) ||
-    "unknown"
-  );
+  return extractProjectLeaf(text(value));
+}
+
+function compareRowIds(left: unknown, right: unknown): number {
+  if (typeof left === "number" && typeof right === "number") {
+    return left - right;
+  }
+  return String(left ?? "").localeCompare(String(right ?? ""));
 }
 
 function parseJson(value: unknown): unknown {
@@ -185,11 +170,7 @@ export class OpenMausBotParser implements IParser {
 
     let rows: Row[];
     try {
-      rows = await this.queryRows<Row>(
-        this.dbPath,
-        `SELECT *, thread_id AS ${REQUIRED_THREAD_ID}, at AS ${REQUIRED_AT},
-          role AS ${REQUIRED_ROLE}, kind AS ${REQUIRED_KIND} FROM messages`,
-      );
+      rows = await this.queryRows<Row>(this.dbPath, MESSAGES_QUERY);
     } catch (error) {
       process.stderr.write(
         `warn: openmausbot sqlite parse failed (${(error as Error).message})\n`,
@@ -217,10 +198,12 @@ export class OpenMausBotParser implements IParser {
           row,
           timestamp,
           at: timestamp?.getTime() ?? 0,
-          id: Number(row.id ?? 0),
+          id: row.id,
         };
       })
-      .sort((left, right) => left.at - right.at || left.id - right.id);
+      .sort(
+        (left, right) => left.at - right.at || compareRowIds(left.id, right.id),
+      );
 
     for (const { row, timestamp } of sortedRows) {
       const threadId = text(row.thread_id);
@@ -270,7 +253,12 @@ export class OpenMausBotParser implements IParser {
       const threadId = record.threadId;
       const timestamp =
         record.timestamp ?? toTimestamp(lastMessageAt.get(threadId));
-      if (!timestamp) continue;
+      if (!timestamp) {
+        if (record.input + record.output + record.cached + record.written > 0) {
+          partial = true;
+        }
+        continue;
+      }
       const task = taskById.get(threadId);
       const entry: TokenUsageEntry = {
         sessionId: threadId || undefined,

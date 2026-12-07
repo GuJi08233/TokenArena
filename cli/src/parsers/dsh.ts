@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import * as zlib from "node:zlib";
 import { aggregateToBuckets } from "../domain/aggregator";
 import { extractSessions } from "../domain/session-extractor";
@@ -13,11 +13,17 @@ import { parseJsonl } from "../infrastructure/fs/utils";
 import { logger } from "../utils/logger";
 import { registerParser } from "./registry";
 import { normalizeTiming } from "./shared/antigravity-meta";
+import {
+  extractProjectLeaf,
+  safeTimestamp,
+  safeTokenCount,
+} from "./shared/parsing-utils";
 import type { IParser, ToolDefinition } from "./types";
 
 const TOOL_ID = "dsh";
 const TOOL_NAME = "DeepSeek Harness";
 const DEFAULT_SESSIONS_DIR = join(homedir(), ".dsh", "sessions");
+const MAX_ZSTD_OUTPUT_BYTES = 128 * 1024 * 1024;
 
 /**
  * A session log's file name, by storage generation.
@@ -34,11 +40,11 @@ const SESSION_LOG_PATTERN = /^session(?:\.v(\d+))?\.jsonl(?:\.zstd)?$/;
 const LEGACY_GENERATION = 0;
 
 interface DshTokenUsage {
-  inputTokens?: number;
-  outputTokens?: number;
-  cacheReadTokens?: number;
-  cacheWriteTokens?: number;
-  reasoningTokens?: number;
+  inputTokens?: unknown;
+  outputTokens?: unknown;
+  cacheReadTokens?: unknown;
+  cacheWriteTokens?: unknown;
+  reasoningTokens?: unknown;
 }
 
 interface DshMessageSource {
@@ -55,7 +61,7 @@ interface DshMessageSource {
 interface DshLine {
   type?: string;
   seq?: number;
-  time?: number;
+  time?: unknown;
   id?: string;
   cwd?: string;
   /** Header: absent or 0 for a top-level session, parent depth + 1 below. */
@@ -101,8 +107,7 @@ export function getSessionLogGeneration(fileName: string): number | null {
 }
 
 function toNonNegativeNumber(value: unknown): number {
-  const numberValue = Number(value);
-  return Number.isFinite(numberValue) && numberValue >= 0 ? numberValue : 0;
+  return safeTokenCount(value);
 }
 
 function toModelName(value: unknown): string | null {
@@ -188,7 +193,10 @@ function scanZstdFrames(buffer: Buffer): Array<[number, number]> {
  * alike. The container is authoritative rather than zstd's own decoder because
  * a truncated tail frame is expected after a crash and is not corruption.
  */
-function decompressZstdLog(buffer: Buffer): {
+function decompressZstdLog(
+  buffer: Buffer,
+  maxOutputLength = MAX_ZSTD_OUTPUT_BYTES,
+): {
   text: string | null;
   damaged: boolean;
 } {
@@ -200,10 +208,21 @@ function decompressZstdLog(buffer: Buffer): {
   if (frames.length === 0) return { text: null, damaged: false };
 
   const chunks: Buffer[] = [];
+  let totalBytes = 0;
   let damaged = false;
   for (const [start, end] of frames) {
+    const remaining = maxOutputLength - totalBytes;
+    if (remaining <= 0) {
+      damaged = true;
+      break;
+    }
     try {
-      chunks.push(zlib.zstdDecompressSync(buffer.subarray(start, end)));
+      const decompressed = zlib.zstdDecompressSync(
+        buffer.subarray(start, end),
+        { maxOutputLength: remaining },
+      );
+      totalBytes += decompressed.length;
+      chunks.push(decompressed);
     } catch {
       damaged = true;
     }
@@ -408,15 +427,13 @@ export class DshParser implements IParser {
       const rows = parseJsonl<DshLine>(content);
       if (rows.length === 0) continue;
 
-      const relativeParts = log.filePath
-        .slice(log.rootDir.length + 1)
-        .split(/[\\/]/);
+      const relativeParts = relative(log.rootDir, log.filePath).split(/[\\/]/);
       const header = rows[0]?.type === "session" ? rows[0] : undefined;
       const sessionId =
         (header?.id ?? decodeSegment(relativeParts[1] ?? "")) || "unknown";
       const project =
         typeof header?.cwd === "string" && header.cwd
-          ? basename(header.cwd) || "unknown"
+          ? extractProjectLeaf(header.cwd)
           : projectFromDirName(relativeParts[0] ?? "");
 
       const firstOwn = firstOwnRowIndex(rows);
@@ -450,10 +467,7 @@ export class DshParser implements IParser {
         // Rows a fork copied were billed in its source session; they still
         // set the route its own calls inherit, but count nothing here.
         const inherited = index < firstOwn;
-        const timestamp =
-          typeof row.time === "number" && Number.isFinite(row.time)
-            ? new Date(row.time)
-            : null;
+        const timestamp = safeTimestamp(row.time);
 
         if (row.type === "user/message") {
           if (inherited) continue;
@@ -504,7 +518,7 @@ export class DshParser implements IParser {
         const declaredModel =
           toModelName(row.data?.model) ??
           toModelName(row.data?.message?.source?.model);
-        if (declaredModel) currentModel = declaredModel;
+        if (declaredModel && !isCompaction) currentModel = declaredModel;
         if (inherited) continue;
         const model = declaredModel ?? currentModel;
 

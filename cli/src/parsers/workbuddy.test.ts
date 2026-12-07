@@ -1,11 +1,16 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { useTempDirs } from "../testing/temp-dir";
+import { getParser } from "./registry";
 import { getWorkBuddyProjectsDir, WorkBuddyParser } from "./workbuddy";
 
 const makeTempDir = useTempDirs("tokenarena-workbuddy-");
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
 
 describe("WorkBuddy paths", () => {
   it("uses the native config directory by default", () => {
@@ -79,6 +84,43 @@ describe("WorkBuddyParser", () => {
     await expect(parser.parse()).resolves.toEqual({
       buckets: [],
       sessions: [],
+    });
+  });
+
+  it("resolves WORKBUDDY_CONFIG_DIR dynamically after module import and construction", async () => {
+    const configDir = makeTempDir();
+    const projectDir = join(configDir, "projects", "dynamic-project");
+    mkdirSync(projectDir, { recursive: true });
+    const sessionFile = join(projectDir, "s-dyn.jsonl");
+    writeFileSync(
+      sessionFile,
+      `${JSON.stringify({
+        id: "a-dyn",
+        sessionId: "s-dyn",
+        timestamp: Date.parse("2026-12-01T12:00:00.000Z"),
+        type: "message",
+        role: "assistant",
+        cwd: "/work/dynamic",
+        providerData: {
+          model: "glm-5",
+          rawUsage: { prompt_tokens: 25, completion_tokens: 5 },
+        },
+      })}\n`,
+    );
+
+    const registered = getParser("workbuddy");
+    expect(registered).toBeInstanceOf(WorkBuddyParser);
+
+    vi.stubEnv("WORKBUDDY_CONFIG_DIR", configDir);
+
+    expect(registered?.tool.dataDir).toBe(join(configDir, "projects"));
+    expect(registered?.isInstalled?.()).toBe(true);
+    expect(registered?.listSourceFiles?.()).toEqual([sessionFile]);
+    const result = await registered?.parse();
+    expect(result?.buckets[0]).toMatchObject({
+      source: "workbuddy",
+      project: "dynamic",
+      totalTokens: 30,
     });
   });
 });

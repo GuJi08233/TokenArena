@@ -12,12 +12,30 @@ const CLI_ROOT = fileURLToPath(new URL("..", import.meta.url));
 const SPAWN_TIMEOUT_MS = 60_000;
 
 describe("normalizeArgv", () => {
-  it("removes standalone pnpm separators before commander parsing", () => {
+  it("removes a leading standalone pnpm separator at index 2 before commander parsing", () => {
     expect(normalizeArgv(["node", "tokenarena", "--", "--help"])).toEqual([
       "node",
       "tokenarena",
       "--help",
     ]);
+  });
+
+  it("preserves -- separators appearing after index 2", () => {
+    expect(
+      normalizeArgv(["node", "tokenarena", "config", "set", "--", "--value"]),
+    ).toEqual(["node", "tokenarena", "config", "set", "--", "--value"]);
+
+    expect(
+      normalizeArgv([
+        "node",
+        "tokenarena",
+        "--",
+        "config",
+        "set",
+        "--",
+        "--value",
+      ]),
+    ).toEqual(["node", "tokenarena", "config", "set", "--", "--value"]);
   });
 });
 

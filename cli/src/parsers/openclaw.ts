@@ -16,6 +16,11 @@ import type {
   TokenUsageEntry,
 } from "../domain/types";
 import { registerParser } from "./registry";
+import {
+  safeTimestamp,
+  safeTokenCount,
+  stripUtf8Bom,
+} from "./shared/parsing-utils";
 import type { IParser, ToolDefinition } from "./types";
 
 const TOOL_ID = "openclaw";
@@ -100,18 +105,12 @@ interface OpenClawMessage {
   model?: string;
 }
 
-function toSafeTokenCount(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) && value > 0
-    ? Math.trunc(value)
-    : 0;
-}
-
 function getPositiveToken(
   usage: OpenClawUsage,
   ...keys: Array<keyof OpenClawUsage>
 ): number {
   for (const key of keys) {
-    const count = toSafeTokenCount(usage[key]);
+    const count = safeTokenCount(usage[key]);
     if (count > 0) return count;
   }
   return 0;
@@ -119,7 +118,7 @@ function getPositiveToken(
 
 function firstPositiveNumber(...values: unknown[]): number {
   for (const value of values) {
-    const count = toSafeTokenCount(value);
+    const count = safeTokenCount(value);
     if (count > 0) return count;
   }
   return 0;
@@ -132,18 +131,7 @@ function getNonEmptyString(value: unknown): string | null {
 }
 
 function parseTimestamp(value: string | number | undefined): Date | null {
-  if (typeof value === "number") {
-    if (!Number.isFinite(value) || value <= 0) return null;
-    const ts = new Date(value <= 100_000_000_000 ? value * 1000 : value);
-    return Number.isNaN(ts.getTime()) ? null : ts;
-  }
-  if (typeof value === "string") {
-    const trimmed = value.trim();
-    if (!trimmed) return null;
-    const ts = new Date(trimmed);
-    return Number.isNaN(ts.getTime()) ? null : ts;
-  }
-  return null;
+  return safeTimestamp(value);
 }
 
 function canonicalJson(value: unknown): string {
@@ -168,8 +156,8 @@ function canonicalJson(value: unknown): string {
  *   (`*_tokens_details.cached_tokens`, `prompt_cache_hit_tokens`) include
  *   cached tokens inside input, so cached tokens are subtracted to avoid
  *   double-counting.
- * - Reasoning tokens reported alongside output/completion are split out from
- *   `outputTokens`.
+ * - Reasoning tokens reported inside output/completion are split out from
+ *   `outputTokens`, whereas Gemini's `thoughts` is disjoint from output.
  */
 export function extractOpenClawUsage(usage: OpenClawUsage): {
   inputTokens: number;
@@ -186,13 +174,12 @@ export function extractOpenClawUsage(usage: OpenClawUsage): {
     "completionTokens",
     "completion_tokens",
   );
-  const reasoningTokens = firstPositiveNumber(
+  const embeddedReasoningTokens = firstPositiveNumber(
     usage.reasoningOutputTokens,
     usage.reasoningTokens,
     usage.reasoning_tokens,
     usage.thinkingTokens,
     usage.thinking_tokens,
-    usage.thoughts,
     usage.completion_tokens_details?.reasoning_tokens,
     usage.completionTokensDetails?.reasoningTokens,
     usage.completionTokensDetails?.reasoning_tokens,
@@ -200,7 +187,14 @@ export function extractOpenClawUsage(usage: OpenClawUsage): {
     usage.outputTokensDetails?.reasoningTokens,
     usage.outputTokensDetails?.reasoning_tokens,
   );
-  const outputTokens = Math.max(0, rawOutput - reasoningTokens);
+  const disjointThoughts = safeTokenCount(usage.thoughts);
+  const reasoningTokens =
+    embeddedReasoningTokens > 0 ? embeddedReasoningTokens : disjointThoughts;
+  // Gemini-style `thoughts` is disjoint from output; do not subtract it.
+  const outputTokens =
+    embeddedReasoningTokens > 0
+      ? Math.max(0, rawOutput - embeddedReasoningTokens)
+      : rawOutput;
 
   const explicitCacheWrite = getPositiveToken(
     usage,
@@ -211,10 +205,10 @@ export function extractOpenClawUsage(usage: OpenClawUsage): {
     "cacheCreationTokens",
     "cache_creation_tokens",
   );
-  const promptCacheWrite = toSafeTokenCount(usage.prompt_cache_write_tokens);
+  const promptCacheWrite = safeTokenCount(usage.prompt_cache_write_tokens);
   const ttlCacheWrite =
-    toSafeTokenCount(usage.cache_creation?.ephemeral_5m_input_tokens) +
-    toSafeTokenCount(usage.cache_creation?.ephemeral_1h_input_tokens);
+    safeTokenCount(usage.cache_creation?.ephemeral_5m_input_tokens) +
+    safeTokenCount(usage.cache_creation?.ephemeral_1h_input_tokens);
 
   let cacheCreationTokens = 0;
   let cacheWriteIncludedInInput = false;
@@ -280,12 +274,7 @@ export function extractOpenClawUsage(usage: OpenClawUsage): {
   if (inputFromPromptKey || cacheReadFromOpenAiDetail) {
     const cacheSubset =
       cachedTokens + (cacheWriteIncludedInInput ? cacheCreationTokens : 0);
-    if (
-      rawInput >= cacheSubset &&
-      (cacheCreationTokens === 0 ||
-        cacheWriteIncludedInInput ||
-        cacheReadFromOpenAiDetail)
-    ) {
+    if (rawInput >= cacheSubset) {
       inputTokens = rawInput - cacheSubset;
     }
   }
@@ -331,6 +320,34 @@ function usageIdentity(
   };
 }
 
+function nonUsageEventKey(
+  role: "user" | "assistant",
+  project: string,
+  obj: OpenClawMessage,
+  tsIso: string,
+): string {
+  const msg = obj.message;
+  const recordId =
+    getNonEmptyString(obj.id) ??
+    getNonEmptyString(msg?.id) ??
+    getNonEmptyString(msg?.responseId) ??
+    getNonEmptyString(msg?.requestId);
+  if (recordId) {
+    return JSON.stringify([role, "id", project, recordId, tsIso]);
+  }
+  const semantic = createHash("sha256")
+    .update(
+      canonicalJson({
+        role,
+        project,
+        timestamp: tsIso,
+        content: msg?.content ?? null,
+      }),
+    )
+    .digest("hex");
+  return JSON.stringify([role, "sem", semantic]);
+}
+
 export function getOpenClawRoots(homeDir = homedir()): string[] {
   const roots = [join(homeDir, ".openclaw")];
 
@@ -359,9 +376,13 @@ export class OpenClawParser implements IParser {
     private readonly resolveRoots: () => string[] = getOpenClawRoots,
   ) {}
 
-  private discoverSessionFiles(): Array<{ filePath: string; project: string }> {
+  private discoverSessionFilesWithStatus(): {
+    files: Array<{ filePath: string; project: string }>;
+    partial: boolean;
+  } {
     const discovered: Array<{ filePath: string; project: string }> = [];
     const seenRealPaths = new Set<string>();
+    let partial = false;
 
     for (const root of this.resolveRoots()) {
       const agentsDir = join(root, "agents");
@@ -373,6 +394,7 @@ export class OpenClawParser implements IParser {
           (d) => d.isDirectory(),
         );
       } catch {
+        partial = true;
         continue;
       }
 
@@ -387,6 +409,7 @@ export class OpenClawParser implements IParser {
             .filter((f) => f.endsWith(".jsonl"))
             .sort((left, right) => left.localeCompare(right));
         } catch {
+          partial = true;
           continue;
         }
 
@@ -405,11 +428,13 @@ export class OpenClawParser implements IParser {
       }
     }
 
-    return discovered;
+    return { files: discovered, partial };
   }
 
   listSourceFiles(): string[] {
-    return this.discoverSessionFiles().map((file) => file.filePath);
+    return this.discoverSessionFilesWithStatus().files.map(
+      (file) => file.filePath,
+    );
   }
 
   async parse(): Promise<ParseResult> {
@@ -418,41 +443,57 @@ export class OpenClawParser implements IParser {
     const seenRequests = new Set<string>();
     const seenSemantics = new Set<string>();
     const legacySemantics = new Set<string>();
+    const seenNonUsageEvents = new Set<string>();
 
-    for (const { filePath, project } of this.discoverSessionFiles()) {
-      let content: string;
+    const discovered = this.discoverSessionFilesWithStatus();
+    let partial = discovered.partial;
+
+    for (const { filePath, project } of discovered.files) {
+      let rawContent: string;
       try {
-        content = readFileSync(filePath, "utf-8");
+        rawContent = readFileSync(filePath, "utf-8");
       } catch {
+        partial = true;
         continue;
       }
 
-      const seenFileUserEvents = new Set<string>();
+      const content = stripUtf8Bom(rawContent);
+      let sessionId = filePath;
 
       for (const line of content.split("\n")) {
         if (!line.trim()) continue;
         try {
           const obj = JSON.parse(line) as OpenClawMessage;
+          if (!obj || typeof obj !== "object") {
+            partial = true;
+            continue;
+          }
+
+          if (obj.type === "session") {
+            const headerId = getNonEmptyString(obj.id);
+            if (headerId) {
+              sessionId = `${project}:${headerId}`;
+            }
+            continue;
+          }
 
           if (obj.type !== "message") continue;
           const msg = obj.message;
-          if (!msg) continue;
+          if (!msg || typeof msg !== "object") continue;
 
           const ts =
             parseTimestamp(obj.timestamp) ?? parseTimestamp(msg.timestamp);
           if (!ts) continue;
           if (msg.role !== "user" && msg.role !== "assistant") continue;
 
+          const tsIso = ts.toISOString();
+
           if (msg.role === "user") {
-            const userId =
-              getNonEmptyString(obj.id) ?? getNonEmptyString(msg.id);
-            if (userId) {
-              const userKey = JSON.stringify([userId, ts.toISOString()]);
-              if (seenFileUserEvents.has(userKey)) continue;
-              seenFileUserEvents.add(userKey);
-            }
+            const userKey = nonUsageEventKey("user", project, obj, tsIso);
+            if (seenNonUsageEvents.has(userKey)) continue;
+            seenNonUsageEvents.add(userKey);
             sessionEvents.push({
-              sessionId: filePath,
+              sessionId,
               source: TOOL_ID,
               project,
               timestamp: ts,
@@ -463,8 +504,11 @@ export class OpenClawParser implements IParser {
 
           const usage = msg.usage;
           if (!usage) {
+            const emptyKey = nonUsageEventKey("assistant", project, obj, tsIso);
+            if (seenNonUsageEvents.has(emptyKey)) continue;
+            seenNonUsageEvents.add(emptyKey);
             sessionEvents.push({
-              sessionId: filePath,
+              sessionId,
               source: TOOL_ID,
               project,
               timestamp: ts,
@@ -482,8 +526,11 @@ export class OpenClawParser implements IParser {
               counts.cacheCreationTokens ===
             0
           ) {
+            const zeroKey = nonUsageEventKey("assistant", project, obj, tsIso);
+            if (seenNonUsageEvents.has(zeroKey)) continue;
+            seenNonUsageEvents.add(zeroKey);
             sessionEvents.push({
-              sessionId: filePath,
+              sessionId,
               source: TOOL_ID,
               project,
               timestamp: ts,
@@ -497,7 +544,7 @@ export class OpenClawParser implements IParser {
             getNonEmptyString(msg.model) ??
             getNonEmptyString(obj.model) ??
             "unknown";
-          const identity = usageIdentity(obj, ts.toISOString(), model, usage);
+          const identity = usageIdentity(obj, tsIso, model, usage);
           if (
             seenRequests.has(identity.request) ||
             (identity.hasId ? legacySemantics : seenSemantics).has(
@@ -511,7 +558,7 @@ export class OpenClawParser implements IParser {
           if (!identity.hasId) legacySemantics.add(identity.semantic);
 
           sessionEvents.push({
-            sessionId: filePath,
+            sessionId,
             source: TOOL_ID,
             project,
             timestamp: ts,
@@ -519,7 +566,7 @@ export class OpenClawParser implements IParser {
           });
 
           entries.push({
-            sessionId: filePath,
+            sessionId,
             source: TOOL_ID,
             model,
             project,
@@ -530,13 +577,16 @@ export class OpenClawParser implements IParser {
             cachedTokens: counts.cachedTokens,
             cacheCreationTokens: counts.cacheCreationTokens,
           });
-        } catch {}
+        } catch {
+          partial = true;
+        }
       }
     }
 
     return {
       buckets: aggregateToBuckets(entries),
       sessions: extractSessions(sessionEvents, entries),
+      ...(partial ? { partial: true } : {}),
     };
   }
 

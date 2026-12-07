@@ -17,21 +17,30 @@ vi.mock("../infrastructure/ui/prompts", () => ({
   promptText: vi.fn(),
 }));
 
-vi.mock("../utils/logger", () => ({
-  logger: {
-    info: vi.fn(),
-    error: vi.fn(),
-    warn: vi.fn(),
-    debug: vi.fn(),
-  },
-}));
+vi.mock("../utils/logger", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../utils/logger")>();
+  return {
+    ...actual,
+    logger: {
+      info: vi.fn(),
+      error: vi.fn(),
+      warn: vi.fn(),
+      debug: vi.fn(),
+      setLevel: vi.fn(),
+    },
+  };
+});
 
 import {
   loadConfig,
   saveConfig,
   validateApiKey,
 } from "../infrastructure/config/manager";
-import { isInteractiveTerminal } from "../infrastructure/ui/prompts";
+import {
+  isInteractiveTerminal,
+  promptSelect,
+  promptText,
+} from "../infrastructure/ui/prompts";
 import { logger } from "../utils/logger";
 import { formatConfigValue, handleConfig, isConfigKey } from "./config";
 
@@ -112,6 +121,20 @@ describe("config command", () => {
       await handleConfig(["show"]);
       expect(logSpy).toHaveBeenCalledWith("{}");
       logSpy.mockRestore();
+    });
+
+    it("interactive show displays 30-minute default syncInterval label", async () => {
+      vi.mocked(isInteractiveTerminal).mockReturnValue(true);
+      vi.mocked(loadConfig).mockReturnValue({
+        apiKey: "ta_test",
+        apiUrl: "https://example.com",
+      });
+
+      await handleConfig(["show"]);
+
+      const output = vi.mocked(logger.info).mock.calls.flat().join("\n");
+      expect(output).toContain("daemon 默认 30 分钟");
+      expect(output).not.toContain("daemon 默认 5 分钟");
     });
 
     it("get subcommand exits with error for invalid key", async () => {
@@ -241,6 +264,45 @@ describe("config command", () => {
       );
     });
 
+    it("interactive apiUrl prompt validates with getInsecureApiUrlReason", async () => {
+      vi.mocked(isInteractiveTerminal).mockReturnValue(true);
+      vi.mocked(loadConfig).mockReturnValue({
+        apiKey: "ta_test",
+        apiUrl: "https://example.com",
+      });
+      vi.mocked(promptText).mockResolvedValue("https://api.example.com");
+
+      await handleConfig(["set", "apiUrl"]);
+
+      const promptArgs = vi.mocked(promptText).mock.calls[0]?.[0];
+      expect(promptArgs?.validate).toBeDefined();
+      expect(promptArgs?.validate?.("http://token.yishiguji.com")).toEqual(
+        expect.stringContaining("plain HTTP"),
+      );
+      expect(promptArgs?.validate?.("https://example.com?bad=1")).toEqual(
+        expect.stringContaining("query string"),
+      );
+      expect(promptArgs?.validate?.("https://api.example.com")).toBe(true);
+      expect(promptArgs?.validate?.("http://192.168.1.10:3000")).toBe(true);
+    });
+
+    it("interactive syncInterval presets have no duplicate 30-minute option", async () => {
+      vi.mocked(isInteractiveTerminal).mockReturnValue(true);
+      vi.mocked(loadConfig).mockReturnValue({
+        apiKey: "ta_test",
+        apiUrl: "https://example.com",
+      });
+      vi.mocked(promptSelect).mockResolvedValue(String(30 * 60_000));
+
+      await handleConfig(["set", "syncInterval"]);
+
+      const selectArgs = vi.mocked(promptSelect).mock.calls[0]?.[0];
+      const names = selectArgs?.choices.map((choice) => choice.name) ?? [];
+      const values = selectArgs?.choices.map((choice) => choice.value) ?? [];
+      expect(names.filter((name) => name === "30 分钟")).toHaveLength(1);
+      expect(new Set(values).size).toBe(values.length);
+    });
+
     it("set subcommand masks the key in piped output", async () => {
       vi.mocked(isInteractiveTerminal).mockReturnValue(false);
       vi.mocked(validateApiKey).mockReturnValue(true);
@@ -285,11 +347,36 @@ describe("config command", () => {
       mockExit.mockRestore();
     });
 
+    it("set subcommand rejects invalid logLevel", async () => {
+      vi.mocked(isInteractiveTerminal).mockReturnValue(false);
+      vi.mocked(loadConfig).mockReturnValue({
+        apiKey: "ta_test",
+        apiUrl: "https://example.com",
+      });
+      const mockExit = vi.spyOn(process, "exit").mockImplementation(() => {
+        throw new Error("exit");
+      });
+      try {
+        await expect(
+          handleConfig(["set", "logLevel", "verbose"]),
+        ).rejects.toThrow("exit");
+        expect(mockExit).toHaveBeenCalledWith(1);
+        expect(logger.error).toHaveBeenCalledWith(
+          expect.stringContaining("Invalid logLevel"),
+        );
+        expect(saveConfig).not.toHaveBeenCalled();
+      } finally {
+        mockExit.mockRestore();
+      }
+    });
+
     it("set subcommand creates config when none exists", async () => {
       vi.mocked(isInteractiveTerminal).mockReturnValue(false);
       vi.mocked(loadConfig).mockReturnValue(null);
       await handleConfig(["set", "logLevel", "debug"]);
-      expect(saveConfig).toHaveBeenCalled();
+      expect(saveConfig).toHaveBeenCalledWith(
+        expect.objectContaining({ logLevel: "debug" }),
+      );
     });
 
     it("exits with error for unknown subcommand", async () => {

@@ -252,6 +252,35 @@ describe("SnowAppParser", () => {
     fail.mockRejectedValue(new Error("database locked"));
     await expect(parser.parse()).rejects.toThrow("database locked");
   });
+
+  it("returns false from isInstalled on ENOTDIR and EACCES while keeping parse fail-closed on EACCES", async () => {
+    const { chmodSync, mkdirSync } = await import("node:fs");
+    const base = temp();
+    const blockingFile = join(base, "not-a-dir");
+    writeFileSync(blockingFile, "plain file");
+    const enotdirParser = new SnowAppParser({
+      dbPath: join(blockingFile, "snowapp.db"),
+    });
+    expect(enotdirParser.isInstalled()).toBe(false);
+    expect(await enotdirParser.parse()).toEqual({ buckets: [], sessions: [] });
+
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
+      const lockedDir = join(base, "locked");
+      mkdirSync(lockedDir);
+      const lockedDb = join(lockedDir, "snowapp.db");
+      writeFileSync(lockedDb, "db");
+      chmodSync(lockedDir, 0o000);
+      try {
+        const eaccesParser = new SnowAppParser({ dbPath: lockedDb });
+        expect(eaccesParser.isInstalled()).toBe(false);
+        await expect(eaccesParser.parse()).rejects.toMatchObject({
+          code: "EACCES",
+        });
+      } finally {
+        chmodSync(lockedDir, 0o755);
+      }
+    }
+  });
 });
 
 let sqlite: typeof import("node:sqlite") | null = null;

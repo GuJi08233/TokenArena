@@ -163,4 +163,35 @@ describe("RaftParser", () => {
       sessions: [],
     });
   });
+
+  it("propagates partial when agents directory or an agent session directory fails readdirSync", async () => {
+    const badAgentsHome = join(makeTempDir("tokenarena-raft-bad-agents-"), "s");
+    mkdirSync(badAgentsHome, { recursive: true });
+    // Regular file at agents path forces ENOTDIR from readdirSync reliably across OS/users.
+    writeFileSync(join(badAgentsHome, "agents"), "not a directory");
+
+    const badAgentsResult = await new RaftParser(badAgentsHome).parse();
+    expect(badAgentsResult).toEqual({
+      buckets: [],
+      sessions: [],
+      partial: true,
+    });
+
+    const mixedHome = join(makeTempDir("tokenarena-raft-mixed-"), "s");
+    const badAgentDir = join(mixedHome, "agents", "agent-bad");
+    mkdirSync(badAgentDir, { recursive: true });
+    writeFileSync(join(badAgentDir, ".pi-sessions"), "not a directory");
+    const goodSessions = join(
+      mixedHome,
+      "agents",
+      "agent-good",
+      ".pi-sessions",
+    );
+    writeSession(goodSessions, "good", [assistantRow("good-1", 8)]);
+
+    const mixedResult = await new RaftParser(mixedHome).parse();
+    expect(mixedResult.partial).toBe(true);
+    expect(mixedResult.buckets).toHaveLength(1);
+    expect(mixedResult.buckets[0]?.totalTokens).toBe(9);
+  });
 });

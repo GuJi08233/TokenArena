@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { useTempDirs } from "../testing/temp-dir";
@@ -28,7 +28,7 @@ describe("resolveQwenProject", () => {
 });
 
 describe("QwenCodeParser", () => {
-  it("parses qwen session logs into buckets and sessions", async () => {
+  it("parses qwen session logs into buckets and sessions without subtracting disjoint thoughts", async () => {
     const dataDir = makeTempDir("tokenarena-qwen-");
     const chatsDir = join(dataDir, "workspace-123", "chats");
     mkdirSync(chatsDir, { recursive: true });
@@ -68,10 +68,10 @@ describe("QwenCodeParser", () => {
       model: "qwen3-coder-plus",
       project: "tokenarena",
       inputTokens: 100,
-      outputTokens: 35,
+      outputTokens: 40,
       reasoningTokens: 5,
       cachedTokens: 20,
-      totalTokens: 160,
+      totalTokens: 165,
     });
 
     expect(result.sessions).toHaveLength(1);
@@ -82,21 +82,98 @@ describe("QwenCodeParser", () => {
       messageCount: 2,
       userMessageCount: 1,
       inputTokens: 100,
-      outputTokens: 35,
+      outputTokens: 40,
       reasoningTokens: 5,
       cachedTokens: 20,
-      totalTokens: 160,
+      totalTokens: 165,
       primaryModel: "qwen3-coder-plus",
       modelUsages: [
         {
           model: "qwen3-coder-plus",
           inputTokens: 100,
-          outputTokens: 35,
+          outputTokens: 40,
           reasoningTokens: 5,
           cachedTokens: 20,
-          totalTokens: 160,
+          totalTokens: 165,
         },
       ],
+    });
+  });
+
+  it("preserves candidatesTokenCount when thoughtsTokenCount exceeds it and supports cacheCreationTokens", async () => {
+    const dataDir = makeTempDir("tokenarena-qwen-thoughts-");
+    const chatsDir = join(dataDir, "workspace-123", "chats");
+    mkdirSync(chatsDir, { recursive: true });
+
+    writeFileSync(
+      join(chatsDir, "thinking.jsonl"),
+      JSON.stringify({
+        type: "assistant",
+        timestamp: "2026-03-26T10:00:04.000Z",
+        cwd: "/Users/dev/tokenarena",
+        uuid: "msg-think",
+        model: "qwq-32b",
+        usageMetadata: {
+          promptTokenCount: 500,
+          candidatesTokenCount: 80,
+          cachedContentTokenCount: 100,
+          thoughtsTokenCount: 350,
+          cacheCreationTokenCount: 40,
+        },
+      }),
+      "utf-8",
+    );
+
+    const result = await new QwenCodeParser(dataDir).parse();
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]).toMatchObject({
+      model: "qwq-32b",
+      inputTokens: 400,
+      outputTokens: 80,
+      reasoningTokens: 350,
+      cachedTokens: 100,
+      cacheCreationTokens: 40,
+      totalTokens: 970,
+    });
+  });
+
+  it("rejects negative, float, unsafe, and boolean token counts and flags partial on corrupt JSON lines", async () => {
+    const dataDir = makeTempDir("tokenarena-qwen-invalid-");
+    const chatsDir = join(dataDir, "workspace-123", "chats");
+    mkdirSync(chatsDir, { recursive: true });
+
+    writeFileSync(
+      join(chatsDir, "mixed.jsonl"),
+      [
+        "{not valid json",
+        JSON.stringify({
+          type: "assistant",
+          timestamp: "2026-03-26T10:00:04.000Z",
+          cwd: "/Users/dev/tokenarena",
+          model: "qwen3-coder-plus",
+          usageMetadata: {
+            promptTokenCount: -50,
+            input_tokens: 200,
+            candidatesTokenCount: 30,
+            cachedContentTokenCount: -10,
+            thoughtsTokenCount: 1.5,
+            cacheCreationTokenCount: true,
+          },
+        }),
+      ].join("\n"),
+      "utf-8",
+    );
+
+    const result = await new QwenCodeParser(dataDir).parse();
+    expect(result.partial).toBe(true);
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]).toMatchObject({
+      inputTokens: 200,
+      outputTokens: 30,
+      cachedTokens: 0,
+      reasoningTokens: 0,
+      cacheCreationTokens: 0,
+      totalTokens: 230,
     });
   });
 });
@@ -165,6 +242,36 @@ describe("QwenCodeParser project layout", () => {
     expect(result.buckets).toEqual([
       expect.objectContaining({ totalTokens: 2_131 }),
     ]);
+    expect(result.sessions).toHaveLength(1);
+  });
+
+  it("deduplicates symlinked migrated files without uuids by realpath", async () => {
+    const home = makeTempDir("tokenarena-qwen-symlink-");
+    const oldDir = join(home, "tmp", "caed98fe", "chats");
+    const newDir = join(home, "projects", "-Users-dev-work", "chats");
+    mkdirSync(oldDir, { recursive: true });
+    mkdirSync(newDir, { recursive: true });
+
+    const originalFile = join(newDir, "6b0389ac.jsonl");
+    writeFileSync(
+      originalFile,
+      JSON.stringify({
+        type: "assistant",
+        timestamp: "2026-10-01T10:00:05.000Z",
+        cwd: "/Users/dev/work",
+        model: "qwen3-coder-plus",
+        usageMetadata: {
+          promptTokenCount: 500,
+          candidatesTokenCount: 50,
+        },
+      }),
+      "utf-8",
+    );
+    symlinkSync(originalFile, join(oldDir, "session-1.jsonl"));
+
+    const result = await new QwenCodeParser(join(home, "tmp")).parse();
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]).toMatchObject({ totalTokens: 550 });
     expect(result.sessions).toHaveLength(1);
   });
 });

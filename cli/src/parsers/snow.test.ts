@@ -923,4 +923,30 @@ describe("SnowParser", () => {
     ]);
     expect(parser.isInstalled()).toBe(true);
   });
+
+  it("does not drop messages when branchedFrom is an empty string and flags partial on malformed usage JSONL lines", async () => {
+    const snowDir = createSnowDir();
+    writeUsage(snowDir, "2026-07-11", [
+      usageLine(T0, { inputTokens: 100, outputTokens: 20 }),
+      "{corrupt json",
+    ]);
+    writeSession(snowDir, "demo-abc123", "20260711", "session-empty-branch", {
+      id: "session-empty-branch",
+      projectPath: "/code/demo",
+      createdAt: T0 + 1000,
+      branchedFrom: "",
+      messages: [
+        { role: "user", timestamp: T0 },
+        { role: "assistant", timestamp: T0 + 500 },
+      ],
+    });
+
+    const result = await new SnowParser(snowDir).parse();
+    expect(result.partial).toBe(true);
+    expect(result.sessions).toHaveLength(1);
+    expect(result.sessions[0]).toMatchObject({
+      messageCount: 2,
+      userMessageCount: 1,
+    });
+  });
 });

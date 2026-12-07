@@ -17,12 +17,13 @@ import type {
   SessionEvent,
   TokenUsageEntry,
 } from "../domain/types";
-import {
-  findJsonlFiles,
-  readFileSafe,
-  trimTrailingSeparators,
-} from "../infrastructure/fs/utils";
+import { findJsonlFiles, readFileSafe } from "../infrastructure/fs/utils";
 import { registerParser } from "./registry";
+import {
+  extractProjectLeaf,
+  safeTimestamp,
+  stripUtf8Bom,
+} from "./shared/parsing-utils";
 import type { IParser, ToolDefinition } from "./types";
 
 const TOOL_ID = "liveagent";
@@ -87,6 +88,7 @@ interface ParsedSession {
   meta: LiveAgentMeta;
   messages: ParsedMessage[];
   modifiedAt: Date | null;
+  hasCorruptStream: boolean;
 }
 
 interface ParsedSessionFile {
@@ -112,11 +114,7 @@ function tokenCount(value: unknown): number {
 }
 
 function parseTimestamp(value: unknown): Date | null {
-  if (typeof value !== "string" && typeof value !== "number") return null;
-  const normalized =
-    typeof value === "number" && value < 1e12 ? value * 1000 : value;
-  const timestamp = new Date(normalized);
-  return Number.isNaN(timestamp.getTime()) ? null : timestamp;
+  return safeTimestamp(value);
 }
 
 function expandHome(value: string, home: string): string {
@@ -155,7 +153,7 @@ export function resolveLiveAgentDir(
   const pointer = readFileSafe(join(defaultDir, "data-dir.json"));
   if (pointer) {
     try {
-      const parsed = asRecord(JSON.parse(pointer));
+      const parsed = asRecord(JSON.parse(stripUtf8Bom(pointer)));
       const moved = configuredAbsolutePath(
         getString(parsed?.path) ?? undefined,
         home,
@@ -287,9 +285,35 @@ function messageText(value: unknown): string {
     .trim();
 }
 
+function resolveTaskRoot(
+  session: ParsedSession,
+  byId: ReadonlyMap<string, ParsedSession>,
+): ParsedSession | undefined {
+  if (!session.parentId) return undefined;
+  const visited = new Set<string>([session.sessionId]);
+  let currentParentId: string | null = session.parentId;
+  let resolved: ParsedSession | undefined;
+
+  while (currentParentId) {
+    if (visited.has(currentParentId)) {
+      break;
+    }
+    visited.add(currentParentId);
+    const parent = byId.get(currentParentId);
+    if (!parent) {
+      break;
+    }
+    resolved = parent;
+    currentParentId = parent.parentId;
+  }
+
+  return resolved;
+}
+
 function parseSessionFile(filePath: string): ParsedSessionFile | null {
-  const content = readFileSafe(filePath);
-  if (content === null) return null;
+  const rawContent = readFileSafe(filePath);
+  if (rawContent === null) return null;
+  const content = stripUtf8Bom(rawContent);
 
   let meta: LiveAgentMeta | null = null;
   let partial = false;
@@ -352,7 +376,7 @@ function parseSessionFile(filePath: string): ParsedSessionFile | null {
     taskId && forkedFrom && forkedFrom !== sessionId ? forkedFrom : null;
   let modifiedAt: Date | null = null;
   try {
-    modifiedAt = statSync(filePath).mtime;
+    modifiedAt = safeTimestamp(statSync(filePath).mtime);
   } catch {
     // The content was already read successfully; a missing stat only removes
     // the final timestamp fallback.
@@ -363,14 +387,11 @@ function parseSessionFile(filePath: string): ParsedSessionFile | null {
       filePath,
       sessionId,
       parentId,
-      project:
-        trimTrailingSeparators(getString(resolvedMeta.cwd) ?? "", "/\\")
-          .split(/[\\/]/)
-          .filter(Boolean)
-          .at(-1) || "unknown",
+      project: extractProjectLeaf(getString(resolvedMeta.cwd)),
       meta: resolvedMeta,
       messages: Array.from(messages.values()),
       modifiedAt,
+      hasCorruptStream: partial,
     },
     partial,
   };
@@ -435,26 +456,34 @@ export class LiveAgentParser implements IParser {
     const sessionsWithEvents = new Set<string>();
 
     for (const session of parsedSessions) {
-      const parent = session.parentId ? byId.get(session.parentId) : undefined;
+      const parent = resolveTaskRoot(session, byId);
       const sessionId = parent?.sessionId ?? session.sessionId;
       const project = parent?.project ?? session.project;
       const isTask = Boolean(session.parentId);
+      const isFork = !isTask && Boolean(getString(session.meta.forked_from));
       const counted = new Map<string, TokenCounts>();
       const copied = new Map<string, TokenCounts>();
-      const fallbackModel = getString(session.meta.model) ?? "unknown";
+      const fallbackModel = modelFromLabel(session.meta.model, "unknown");
       const rawForkSeq = session.meta.fork_seq;
       const forkSeq = rawForkSeq == null ? null : tokenCount(rawForkSeq);
-      if (forkSeq !== null && Number.isNaN(forkSeq)) partial = true;
+      const hasCorruptForkSeq = forkSeq !== null && Number.isNaN(forkSeq);
+      if (hasCorruptForkSeq) partial = true;
+
+      // Withhold forked sessions whose fork boundary or message stream cannot
+      // be verified so copied parent usage is never uploaded double-counted.
+      if (isFork && (hasCorruptForkSeq || session.hasCorruptStream)) {
+        partial = true;
+        continue;
+      }
+
       let lastMessageAt: Date | null = null;
+      const localEntries: TokenUsageEntry[] = [];
+      const localEvents: SessionEvent[] = [];
+      let forkPrefixUnverifiable = false;
 
       for (const { seq, message } of session.messages) {
         const copiedFromFork =
-          !isTask &&
-          Boolean(getString(session.meta.forked_from)) &&
-          forkSeq !== null &&
-          !Number.isNaN(forkSeq) &&
-          seq !== null &&
-          seq <= forkSeq;
+          isFork && forkSeq !== null && seq !== null && seq <= forkSeq;
         const timestamp = parseTimestamp(message.sent_at);
         if (copiedFromFork) {
           if (message.role === "assistant") {
@@ -465,6 +494,8 @@ export class LiveAgentParser implements IParser {
                 modelFromLabel(message.model, fallbackModel),
                 counts,
               );
+            } else if (message.usage !== undefined) {
+              forkPrefixUnverifiable = true;
             }
           }
           continue;
@@ -473,17 +504,17 @@ export class LiveAgentParser implements IParser {
         if (timestamp && (!lastMessageAt || timestamp > lastMessageAt)) {
           lastMessageAt = timestamp;
         }
-        const eventTimestamp = timestamp ?? session.modifiedAt;
+        const eventTimestamp =
+          timestamp ?? (message.sent_at == null ? session.modifiedAt : null);
         if (message.role === "assistant") {
           if (eventTimestamp) {
-            sessionEvents.push({
+            localEvents.push({
               sessionId,
               source: TOOL_ID,
               project,
               timestamp: eventTimestamp,
               role: "assistant",
             });
-            sessionsWithEvents.add(sessionId);
           }
           if (!isTask) {
             const counts = usageCounts(message.usage);
@@ -492,7 +523,7 @@ export class LiveAgentParser implements IParser {
               if (timestamp) {
                 addCounts(counted, model, counts);
                 if (hasUsage(counts)) {
-                  entries.push({
+                  localEntries.push({
                     sessionId,
                     source: TOOL_ID,
                     model,
@@ -514,16 +545,26 @@ export class LiveAgentParser implements IParser {
           messageText(message.content)
         ) {
           if (eventTimestamp) {
-            sessionEvents.push({
+            localEvents.push({
               sessionId,
               source: TOOL_ID,
               project,
               timestamp: eventTimestamp,
               role: "user",
             });
-            sessionsWithEvents.add(sessionId);
           }
         }
+      }
+
+      if (forkPrefixUnverifiable) {
+        partial = true;
+        continue;
+      }
+
+      entries.push(...localEntries);
+      if (localEvents.length > 0) {
+        sessionEvents.push(...localEvents);
+        sessionsWithEvents.add(sessionId);
       }
 
       // A task's spend is already present in its parent's sub_usage. Only its

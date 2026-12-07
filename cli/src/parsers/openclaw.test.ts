@@ -400,4 +400,105 @@ describe("extractOpenClawUsage", () => {
       cacheCreationTokens: 200,
     });
   });
+
+  it("keeps Gemini disjoint thoughts separate from output and subtracts cacheRead from prompt_tokens even with cacheWrite", () => {
+    expect(
+      extractOpenClawUsage({
+        input: 500,
+        output: 60,
+        thoughts: 240,
+      }),
+    ).toEqual({
+      inputTokens: 500,
+      outputTokens: 60,
+      reasoningTokens: 240,
+      cachedTokens: 0,
+      cacheCreationTokens: 0,
+    });
+
+    expect(
+      extractOpenClawUsage({
+        prompt_tokens: 1_000,
+        completion_tokens: 100,
+        cacheRead: 400,
+        cacheWrite: 150,
+      }),
+    ).toEqual({
+      inputTokens: 600,
+      outputTokens: 100,
+      reasoningTokens: 0,
+      cachedTokens: 400,
+      cacheCreationTokens: 150,
+    });
+  });
+});
+
+describe("OpenClawParser dedup, epoch strings, and partial errors", () => {
+  it("avoids phantom 0-token sessions from legacy root copies, parses numeric epoch strings, and flags partial on corrupt JSON", async () => {
+    const homeDir = makeTempDir("tokenarena-openclaw-legacy-copy-");
+    const primarySessions = join(
+      homeDir,
+      ".openclaw",
+      "agents",
+      "demo-agent",
+      "sessions",
+    );
+    const legacySessions = join(
+      homeDir,
+      ".clawdbot",
+      "agents",
+      "demo-agent",
+      "sessions",
+    );
+    mkdirSync(primarySessions, { recursive: true });
+    mkdirSync(legacySessions, { recursive: true });
+
+    const lines = [
+      JSON.stringify({
+        type: "message",
+        id: "u1",
+        timestamp: "1774519200000", // numeric epoch string
+        message: { role: "user", content: "hello" },
+      }),
+      JSON.stringify({
+        type: "message",
+        id: "a0",
+        timestamp: "1774519202000",
+        message: { role: "assistant", content: "thinking..." },
+      }),
+      JSON.stringify({
+        type: "message",
+        id: "a1",
+        timestamp: "1774519205000",
+        message: {
+          role: "assistant",
+          model: "gpt-5.4",
+          usage: { input: 100, output: 20 },
+        },
+      }),
+    ];
+
+    writeFileSync(join(primarySessions, "s1.jsonl"), lines.join("\n"), "utf-8");
+    // Exact copy in legacy root plus a corrupt line
+    writeFileSync(
+      join(legacySessions, "s1-copy.jsonl"),
+      [...lines, "{broken json"].join("\n"),
+      "utf-8",
+    );
+
+    const result = await new OpenClawParser(() =>
+      getOpenClawRoots(homeDir),
+    ).parse();
+
+    expect(result.partial).toBe(true);
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]).toMatchObject({ totalTokens: 120 });
+    // No phantom 0-token session created from the legacy copy!
+    expect(result.sessions).toHaveLength(1);
+    expect(result.sessions[0]).toMatchObject({
+      messageCount: 3,
+      userMessageCount: 1,
+      totalTokens: 120,
+    });
+  });
 });

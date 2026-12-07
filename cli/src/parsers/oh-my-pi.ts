@@ -2,6 +2,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { trimTrailingSeparators } from "../infrastructure/fs/utils";
 import { registerParser } from "./registry";
+import { extractProjectLeaf } from "./shared/parsing-utils";
 import {
   extractPiProjectFromCwd,
   PiSessionParser,
@@ -12,14 +13,12 @@ const TOOL_ID = "oh-my-pi";
 const TOOL_NAME = "omp";
 const DEFAULT_SESSIONS_DIR = join(homedir(), ".omp", "agent", "sessions");
 
-function getPathLeaf(value: string): string {
-  const normalized = trimTrailingSeparators(value.replace(/\\/g, "/"));
-  const leaf = normalized.split("/").filter(Boolean).pop();
-  return leaf || "unknown";
-}
-
 function normalizeForPrefix(value: string): string {
   return trimTrailingSeparators(value.replace(/\\/g, "/"));
+}
+
+function hasWindowsDrivePrefix(value: string): boolean {
+  return /^[A-Za-z]:(?:\/|$)/.test(value);
 }
 
 export function extractOhMyPiProjectFromCwd(cwd: string): string {
@@ -34,20 +33,30 @@ export function extractOhMyPiProjectFromDir(
   const normalizedSessionsDir = normalizeForPrefix(sessionsDir);
   const prefix = `${normalizedSessionsDir}/`;
 
-  if (!normalizedFilePath.startsWith(prefix)) {
+  const matchesPrefix =
+    hasWindowsDrivePrefix(normalizedFilePath) &&
+    hasWindowsDrivePrefix(normalizedSessionsDir)
+      ? normalizedFilePath.slice(0, prefix.length).toLowerCase() ===
+        prefix.toLowerCase()
+      : normalizedFilePath.startsWith(prefix);
+  if (!matchesPrefix) {
     return "unknown";
   }
 
-  const relativePath = normalizedFilePath.slice(prefix.length);
-  const firstSegment = relativePath.split("/")[0];
-  if (!firstSegment) {
+  const segments = normalizedFilePath
+    .slice(prefix.length)
+    .split("/")
+    .filter(Boolean);
+  if (segments.length <= 1) {
     return "unknown";
   }
+
+  const firstSegment = segments[0];
 
   try {
     const decoded = decodeURIComponent(firstSegment);
     if (decoded.includes("/") || decoded.includes("\\")) {
-      return getPathLeaf(decoded);
+      return extractProjectLeaf(decoded);
     }
   } catch {
     // Fall back to slug parsing when the segment is not URI-encoded.

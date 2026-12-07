@@ -12,7 +12,9 @@ export function findJsonlFiles(dir: string): string[] {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const fullPath = join(dir, entry.name);
       if (entry.isDirectory()) {
-        results.push(...findJsonlFiles(fullPath));
+        for (const nested of findJsonlFiles(fullPath)) {
+          results.push(nested);
+        }
       } else if (entry.name.endsWith(".jsonl")) {
         results.push(fullPath);
       }

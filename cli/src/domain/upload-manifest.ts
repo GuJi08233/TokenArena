@@ -33,6 +33,7 @@ export interface UploadManifestScope {
 
 export interface UploadManifest {
   buckets: Record<string, string>;
+  pendingResetDeviceId?: string;
   scope: UploadManifestScope;
   sessions: Record<string, string>;
   updatedAt: string;
@@ -119,7 +120,7 @@ export function getUploadSessionManifestKey(
   return [session.deviceId, session.source, session.sessionHash].join("|");
 }
 
-function getUploadBucketContentHash(bucket: UploadTokenBucket): string {
+export function getUploadBucketContentHash(bucket: UploadTokenBucket): string {
   return fingerprint(
     JSON.stringify({
       cachedTokens: bucket.cachedTokens,
@@ -134,7 +135,9 @@ function getUploadBucketContentHash(bucket: UploadTokenBucket): string {
   );
 }
 
-function getUploadSessionContentHash(session: UploadSessionMetadata): string {
+export function getUploadSessionContentHash(
+  session: UploadSessionMetadata,
+): string {
   return fingerprint(
     JSON.stringify({
       activeSeconds: session.activeSeconds,
@@ -195,6 +198,30 @@ export function createUploadManifest(input: {
   };
 }
 
+function getManifestEntrySource(key: string): string | null {
+  const firstSep = key.indexOf("|");
+  if (firstSep < 0) return null;
+  const secondSep = key.indexOf("|", firstSep + 1);
+  if (secondSep < 0) return null;
+  return key.slice(firstSep + 1, secondSep);
+}
+
+function carryForwardFailedSourceEntries(
+  previous: Record<string, string>,
+  next: Record<string, string>,
+  failedSources: ReadonlySet<string>,
+): void {
+  if (failedSources.size === 0) return;
+
+  for (const [key, hash] of Object.entries(previous)) {
+    if (key in next) continue;
+    const source = getManifestEntrySource(key);
+    if (source && failedSources.has(source)) {
+      next[key] = hash;
+    }
+  }
+}
+
 function countRemovedRecords(
   previous: Record<string, string>,
   current: Record<string, string>,
@@ -212,6 +239,7 @@ function countRemovedRecords(
 
 export function diffUploadManifest(input: {
   buckets: UploadTokenBucket[];
+  failedSources?: readonly string[];
   previous: UploadManifest | null;
   scope: UploadManifestScope;
   sessions: UploadSessionMetadata[];
@@ -245,6 +273,20 @@ export function diffUploadManifest(input: {
     const key = getUploadSessionManifestKey(session);
     return previousSessions[key] !== nextManifest.sessions[key];
   });
+
+  if (input.failedSources && input.failedSources.length > 0) {
+    const failedSet = new Set(input.failedSources);
+    carryForwardFailedSourceEntries(
+      previousBuckets,
+      nextManifest.buckets,
+      failedSet,
+    );
+    carryForwardFailedSourceEntries(
+      previousSessions,
+      nextManifest.sessions,
+      failedSet,
+    );
+  }
 
   return {
     bucketsToUpload,

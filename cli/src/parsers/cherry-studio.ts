@@ -14,6 +14,11 @@ import {
 } from "../infrastructure/sqlite";
 import { registerParser } from "./registry";
 import { normalizeTiming } from "./shared/antigravity-meta";
+import {
+  parseOptionalTokenCount,
+  safeTimestamp,
+  safeTokenCount,
+} from "./shared/parsing-utils";
 import type { IParser, ParseCacheInputs, ToolDefinition } from "./types";
 
 const TOOL_ID = "cherry-studio";
@@ -51,6 +56,33 @@ const LEGACY_USAGE_QUERY = `SELECT
   m.topic_id as sessionId
   FROM ai_usage_record u
   LEFT JOIN message m ON m.id = u.message_id`;
+
+const USAGE_QUERY_NO_MESSAGE_JOIN = `SELECT
+  model_id as modelId,
+  no_cache_tokens as noCacheTokens,
+  input_tokens as inputTokens,
+  output_tokens as outputTokens,
+  reasoning_tokens as reasoningTokens,
+  cache_read_tokens as cacheReadTokens,
+  cache_write_tokens as cacheWriteTokens,
+  created_at as createdAt,
+  source_name as sourceName,
+  time_completion_ms as durationMs,
+  time_first_token_ms as ttftMs,
+  NULL as sessionId
+  FROM ai_usage_record`;
+
+const LEGACY_USAGE_QUERY_NO_MESSAGE_JOIN = `SELECT
+  model_id as modelId,
+  no_cache_tokens as noCacheTokens,
+  input_tokens as inputTokens,
+  output_tokens as outputTokens,
+  reasoning_tokens as reasoningTokens,
+  cache_read_tokens as cacheReadTokens,
+  cache_write_tokens as cacheWriteTokens,
+  created_at as createdAt,
+  NULL as sessionId
+  FROM ai_usage_record`;
 
 // Every topic also holds a `root` node that is not a real turn, so the role
 // filter keeps session timing limited to actual prompts and replies.
@@ -115,7 +147,7 @@ export function getCherryStudioDbPaths(
   if (explicit) {
     const resolved = resolve(explicit);
     paths.push(
-      resolved.endsWith(".sqlite") ? resolved : join(resolved, DB_RELATIVE),
+      /\.sqlite$/i.test(resolved) ? resolved : join(resolved, DB_RELATIVE),
     );
   }
 
@@ -138,10 +170,7 @@ function createToolDefinition(dbPath: string): ToolDefinition {
 }
 
 function toSafeCount(value: unknown): number {
-  const numberValue = Number(value);
-  return Number.isFinite(numberValue) && numberValue > 0
-    ? Math.round(numberValue)
-    : 0;
+  return safeTokenCount(value);
 }
 
 /**
@@ -150,28 +179,80 @@ function toSafeCount(value: unknown): number {
  * back to arithmetic instead of being read as "no cached tokens".
  */
 function toOptionalCount(value: unknown): number | null {
-  if (value === null || value === undefined) {
-    return null;
-  }
-
-  const numberValue = Number(value);
-  return Number.isFinite(numberValue) && numberValue >= 0
-    ? Math.round(numberValue)
-    : null;
+  return parseOptionalTokenCount(value);
 }
 
 function parseEpochMillis(value: unknown): Date | null {
-  const numberValue = Number(value);
-  if (!Number.isFinite(numberValue) || numberValue <= 0) {
-    return null;
-  }
-
-  const timestamp = new Date(numberValue);
-  return Number.isNaN(timestamp.getTime()) ? null : timestamp;
+  return safeTimestamp(value);
 }
 
 function getNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function isNoSuchColumnError(error: unknown): boolean {
+  const message =
+    error instanceof Error
+      ? error.message.toLowerCase()
+      : String(error).toLowerCase();
+  return message.includes("no such column");
+}
+
+function isMissingMessageTableError(error: unknown): boolean {
+  const message =
+    error instanceof Error
+      ? error.message.toLowerCase()
+      : String(error).toLowerCase();
+  return (
+    (message.includes("no such table") && message.includes("message")) ||
+    message.includes("message table missing")
+  );
+}
+
+function isMissingMessageSchemaError(error: unknown): boolean {
+  const message =
+    error instanceof Error
+      ? error.message.toLowerCase()
+      : String(error).toLowerCase();
+  return (
+    message.includes("no such table") ||
+    message.includes("no such column") ||
+    message.includes("table missing")
+  );
+}
+
+async function queryUsageWithFallback(
+  run: <TRow>(sql: string) => Promise<TRow[]> | TRow[],
+): Promise<CherryStudioUsageRow[]> {
+  try {
+    return await run<CherryStudioUsageRow>(USAGE_QUERY);
+  } catch (error) {
+    if (isMissingMessageTableError(error)) {
+      try {
+        return await run<CherryStudioUsageRow>(USAGE_QUERY_NO_MESSAGE_JOIN);
+      } catch (innerError) {
+        if (isNoSuchColumnError(innerError)) {
+          return await run<CherryStudioUsageRow>(
+            LEGACY_USAGE_QUERY_NO_MESSAGE_JOIN,
+          );
+        }
+        throw innerError;
+      }
+    }
+    if (isNoSuchColumnError(error)) {
+      try {
+        return await run<CherryStudioUsageRow>(LEGACY_USAGE_QUERY);
+      } catch (innerError) {
+        if (isMissingMessageTableError(innerError)) {
+          return await run<CherryStudioUsageRow>(
+            LEGACY_USAGE_QUERY_NO_MESSAGE_JOIN,
+          );
+        }
+        throw innerError;
+      }
+    }
+    throw error;
+  }
 }
 
 export class CherryStudioParser implements IParser {
@@ -192,44 +273,48 @@ export class CherryStudioParser implements IParser {
   private async runQueries(
     dbPath: string,
     processUsage: (rows: CherryStudioUsageRow[]) => boolean,
-  ): Promise<CherryStudioMessageRow[] | null> {
+  ): Promise<{
+    messageRows: CherryStudioMessageRow[] | null;
+    messagesQueryFailed: boolean;
+  }> {
     if (this.customQueryRows) {
-      const usageRows = await this.customQueryRows<CherryStudioUsageRow>(
-        dbPath,
-        USAGE_QUERY,
+      const customQuery = this.customQueryRows;
+      const usageRows = await queryUsageWithFallback(<TRow>(sql: string) =>
+        customQuery<TRow>(dbPath, sql),
       );
       if (!processUsage(usageRows)) {
-        return null;
+        return { messageRows: null, messagesQueryFailed: false };
       }
       try {
-        return await this.customQueryRows<CherryStudioMessageRow>(
+        const messageRows = await customQuery<CherryStudioMessageRow>(
           dbPath,
           MESSAGES_QUERY,
         );
-      } catch {
-        return null;
+        return { messageRows, messagesQueryFailed: false };
+      } catch (err) {
+        return {
+          messageRows: null,
+          messagesQueryFailed: !isMissingMessageSchemaError(err),
+        };
       }
     }
 
-    return withSqliteReadonlySession(dbPath, (session) => {
-      let usageRows: CherryStudioUsageRow[];
-      try {
-        usageRows = session.query<CherryStudioUsageRow>(USAGE_QUERY);
-      } catch (error) {
-        const message = (error as Error).message ?? "";
-        if (message.includes("no such column")) {
-          usageRows = session.query<CherryStudioUsageRow>(LEGACY_USAGE_QUERY);
-        } else {
-          throw error;
-        }
-      }
+    return withSqliteReadonlySession(dbPath, async (session) => {
+      const usageRows = await queryUsageWithFallback(<TRow>(sql: string) =>
+        session.query<TRow>(sql),
+      );
       if (!processUsage(usageRows)) {
-        return null;
+        return { messageRows: null, messagesQueryFailed: false };
       }
       try {
-        return session.query<CherryStudioMessageRow>(MESSAGES_QUERY);
-      } catch {
-        return null;
+        const messageRows =
+          session.query<CherryStudioMessageRow>(MESSAGES_QUERY);
+        return { messageRows, messagesQueryFailed: false };
+      } catch (err) {
+        return {
+          messageRows: null,
+          messagesQueryFailed: !isMissingMessageSchemaError(err),
+        };
       }
     });
   }
@@ -244,80 +329,85 @@ export class CherryStudioParser implements IParser {
     const usageSessionIds = new Set<string>();
     const projectBySession = new Map<string, string>();
 
-    const messageRows = await this.runQueries(dbPath, (usageRows) => {
-      for (const row of usageRows) {
-        const timestamp = parseEpochMillis(row.createdAt);
-        if (!timestamp) continue;
+    const { messageRows, messagesQueryFailed } = await this.runQueries(
+      dbPath,
+      (usageRows) => {
+        for (const row of usageRows) {
+          const timestamp = parseEpochMillis(row.createdAt);
+          if (!timestamp) continue;
 
-        const cachedTokens = toSafeCount(row.cacheReadTokens);
-        const cacheCreationTokens = toSafeCount(row.cacheWriteTokens);
-        // 原始输入包含缓存读写，优先采用无缓存明细，否则扣除两类缓存。
-        const noCacheTokens = toOptionalCount(row.noCacheTokens);
-        const inputTokens =
-          noCacheTokens ??
-          Math.max(
+          const cachedTokens = toSafeCount(row.cacheReadTokens);
+          const cacheCreationTokens = toSafeCount(row.cacheWriteTokens);
+          // 原始输入包含缓存读写，优先采用无缓存明细，否则扣除两类缓存。
+          const noCacheTokens = toOptionalCount(row.noCacheTokens);
+          const inputTokens =
+            noCacheTokens ??
+            Math.max(
+              0,
+              toSafeCount(row.inputTokens) - cachedTokens - cacheCreationTokens,
+            );
+          // Reasoning is reported as a subset of output.
+          const reasoningTokens = toSafeCount(row.reasoningTokens);
+          const outputTokens = Math.max(
             0,
-            toSafeCount(row.inputTokens) - cachedTokens - cacheCreationTokens,
+            toSafeCount(row.outputTokens) - reasoningTokens,
           );
-        // Reasoning is reported as a subset of output.
-        const reasoningTokens = toSafeCount(row.reasoningTokens);
-        const outputTokens = Math.max(
-          0,
-          toSafeCount(row.outputTokens) - reasoningTokens,
-        );
 
-        // Cancelled and failed requests are recorded with every count empty.
-        if (
-          inputTokens +
-            outputTokens +
-            reasoningTokens +
-            cachedTokens +
-            cacheCreationTokens ===
-          0
-        ) {
-          continue;
-        }
+          // Cancelled and failed requests are recorded with every count empty.
+          if (
+            inputTokens +
+              outputTokens +
+              reasoningTokens +
+              cachedTokens +
+              cacheCreationTokens ===
+            0
+          ) {
+            continue;
+          }
 
-        const sessionId = getNonEmptyString(row.sessionId) ?? undefined;
-        const project = getNonEmptyString(row.sourceName)?.trim() || "unknown";
-        const timing = normalizeTiming(
-          toOptionalCount(row.durationMs),
-          toOptionalCount(row.ttftMs),
-          false,
-        );
-        entries.push({
-          // Rows the topic join could not resolve still count toward buckets,
-          // they just cannot take part in session timing.
-          sessionId,
-          source: TOOL_ID,
-          model: getNonEmptyString(row.modelId) ?? "unknown",
-          project,
-          timestamp,
-          inputTokens,
-          outputTokens,
-          reasoningTokens,
-          cachedTokens,
-          cacheCreationTokens,
-          ...(timing.durationMs !== undefined
-            ? { durationMs: timing.durationMs }
-            : {}),
-          ...(timing.ttftMs !== undefined ? { ttftMs: timing.ttftMs } : {}),
-        });
-        if (sessionId) {
-          usageSessionIds.add(sessionId);
-          if (project !== "unknown" && !projectBySession.has(sessionId)) {
-            projectBySession.set(sessionId, project);
+          const sessionId = getNonEmptyString(row.sessionId) ?? undefined;
+          const project =
+            getNonEmptyString(row.sourceName)?.trim() || "unknown";
+          const timing = normalizeTiming(
+            toOptionalCount(row.durationMs),
+            toOptionalCount(row.ttftMs),
+            false,
+          );
+          entries.push({
+            // Rows the topic join could not resolve still count toward buckets,
+            // they just cannot take part in session timing.
+            sessionId,
+            source: TOOL_ID,
+            model: getNonEmptyString(row.modelId) ?? "unknown",
+            project,
+            timestamp,
+            inputTokens,
+            outputTokens,
+            reasoningTokens,
+            cachedTokens,
+            cacheCreationTokens,
+            ...(timing.durationMs !== undefined
+              ? { durationMs: timing.durationMs }
+              : {}),
+            ...(timing.ttftMs !== undefined ? { ttftMs: timing.ttftMs } : {}),
+          });
+          if (sessionId) {
+            usageSessionIds.add(sessionId);
+            if (project !== "unknown" && !projectBySession.has(sessionId)) {
+              projectBySession.set(sessionId, project);
+            }
           }
         }
-      }
 
-      return usageSessionIds.size > 0;
-    });
+        return usageSessionIds.size > 0;
+      },
+    );
 
     if (!messageRows) {
       return {
         buckets: aggregateToBuckets(entries),
         sessions: [],
+        ...(messagesQueryFailed ? { partial: true } : {}),
       };
     }
 

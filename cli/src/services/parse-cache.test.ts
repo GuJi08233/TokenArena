@@ -22,7 +22,10 @@ import {
   getFileParseCachePath,
   getParseCachePath,
   loadCachedParseResult,
+  loadCachedRawEntries,
+  RAW_ENTRY_RETENTION_DAYS,
   saveCachedParseResult,
+  saveCachedRawEntries,
 } from "./parse-cache";
 
 const makeTempDir = useTempDirs("tokenarena-cache-");
@@ -267,6 +270,72 @@ describe("WAL-aware composite fingerprinting", () => {
     expect(before).not.toBeNull();
     expect(after).not.toBeNull();
     expect(after).not.toBe(before);
+  });
+
+  it("invalidates composite fingerprint when -shm header bytes change with same size and mtime", () => {
+    const dbPath = writeSettled(
+      "usage.db",
+      "SQLite format 3\0".padEnd(100, "a"),
+    );
+    const shmPath = `${dbPath}-shm`;
+    const shmMtime = new Date(Date.now() - 60_000);
+    writeFileSync(shmPath, "shm-header-v1".padEnd(256, "a"));
+    utimesSync(shmPath, shmMtime, shmMtime);
+
+    const before = computeCompositeFingerprint({ sqliteDbs: [dbPath] });
+    expect(before).not.toBeNull();
+
+    writeFileSync(shmPath, "shm-header-v2".padEnd(256, "a"));
+    utimesSync(shmPath, shmMtime, shmMtime);
+
+    const after = computeCompositeFingerprint({ sqliteDbs: [dbPath] });
+    expect(after).not.toBeNull();
+    expect(after).not.toBe(before);
+  });
+
+  it("re-applies retention window filtering when replaying cached raw entries", () => {
+    const file = writeSettled("a.jsonl", "one");
+    const fp = computeScanFingerprint([file]);
+    const now = Date.now();
+    const recentTs = now - 5 * 24 * 60 * 60_000;
+    const borderlineTs =
+      now - (RAW_ENTRY_RETENTION_DAYS - 1) * 24 * 60 * 60_000;
+
+    saveCachedRawEntries("codex", fp, [
+      {
+        ts: recentTs,
+        source: "codex",
+        model: "gpt-5",
+        project: "demo",
+        inputTokens: 10,
+        outputTokens: 5,
+        cachedTokens: 0,
+        cacheCreationTokens: 0,
+        reasoningTokens: 0,
+        totalTokens: 15,
+      },
+      {
+        ts: borderlineTs,
+        source: "codex",
+        model: "gpt-5",
+        project: "demo",
+        inputTokens: 20,
+        outputTokens: 5,
+        cachedTokens: 0,
+        cacheCreationTokens: 0,
+        reasoningTokens: 0,
+        totalTokens: 25,
+      },
+    ]);
+
+    // 3 days later, borderlineTs has aged past the 90-day retention cutoff.
+    const replayed = loadCachedRawEntries(
+      "codex",
+      fp,
+      now + 3 * 24 * 60 * 60_000,
+    );
+    expect(replayed).toHaveLength(1);
+    expect(replayed?.[0]?.ts).toBe(recentTs);
   });
 });
 

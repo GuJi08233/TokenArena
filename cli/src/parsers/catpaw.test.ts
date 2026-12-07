@@ -359,4 +359,74 @@ describe("CatPawParser", () => {
       totalTokens: 125,
     });
   });
+
+  it("queries explicit columns instead of SELECT *, sorts equal-timestamp string IDs deterministically, and rejects invalid timestamps", async () => {
+    const { parser, queryRows } = parserFor(
+      [conversation("root")],
+      [
+        // Delivered out of order with identical timestamps and string IDs:
+        // "a-user" must sort before "b-reply" so selectedModelName is picked up.
+        message("b-reply", "root", "text", at, {
+          content: "Reply",
+          responseId: "resp-1",
+          tokenUsage: { prompt_tokens: 80, completion_tokens: 10 },
+        }),
+        message("a-user", "root", "user_prompt", at, {
+          content: "Prompt",
+          submitEditorState: { selectedModelName: "Picked-By-Sort" },
+        }),
+        message("c-bad-ts", "root", "text", 0, {
+          content: "Epoch zero",
+          responseId: "resp-bad",
+          tokenUsage: { prompt_tokens: 999, completion_tokens: 1 },
+        }),
+      ],
+    );
+
+    const result = await parser.parse();
+    for (const call of queryRows.mock.calls) {
+      expect(call[1]).not.toMatch(/SELECT\s+\*/i);
+    }
+
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]).toMatchObject({
+      model: "Picked-By-Sort",
+      inputTokens: 80,
+      outputTokens: 10,
+      totalTokens: 90,
+    });
+  });
+
+  it("reads real SQLite databases via explicit column introspection without SELECT *", async () => {
+    const { DatabaseSync } = await import("node:sqlite");
+    const dbPath = join(temp(), "real-catpaw.sqlite");
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE t_conversations (conversation_id TEXT PRIMARY KEY, workspace_id TEXT, extra_blob TEXT);
+        CREATE TABLE t_ui_messages (id TEXT PRIMARY KEY, conversation_id TEXT, message_type TEXT, content TEXT, create_time INTEGER);
+        INSERT INTO t_conversations VALUES ('c1', '/work/RealShop', 'ignored');
+        INSERT INTO t_ui_messages VALUES (
+          'm1',
+          'c1',
+          'text',
+          '{"content":"Hi","responseId":"r1","actualUseModelName":"Chat","tokenUsage":{"prompt_tokens":30,"completion_tokens":7}}',
+          ${at}
+        );
+      `);
+    } finally {
+      db.close();
+    }
+
+    const result = await new CatPawParser({ dbPath }).parse();
+    expect(result.incomplete).toBeUndefined();
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]).toMatchObject({
+      project: "RealShop",
+      model: "Chat",
+      inputTokens: 30,
+      outputTokens: 7,
+      totalTokens: 37,
+    });
+  });
 });

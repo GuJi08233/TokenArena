@@ -428,7 +428,7 @@ describe("PiCodingAgentParser", () => {
       dataDir: root,
     });
     expect(extractPiProjectFromDir(join(root, "session.jsonl"), root)).toBe(
-      "session.jsonl",
+      "unknown",
     );
     expect(
       extractPiProjectFromDir(
@@ -436,6 +436,12 @@ describe("PiCodingAgentParser", () => {
         "C:\\sessions\\",
       ),
     ).toBe("tokenarena");
+    expect(
+      extractPiProjectFromDir(
+        "C:\\Sessions\\%2Fwork%2FTokenArena\\session.jsonl",
+        "c:\\sessions\\",
+      ),
+    ).toBe("TokenArena");
     expect(extractPiProjectFromDir("/other/session.jsonl", root)).toBe(
       "unknown",
     );

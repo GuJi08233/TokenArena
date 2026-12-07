@@ -573,7 +573,16 @@ describe("runSync rebuild safeguards", () => {
     expect(syncApi.deleteDeviceData).toHaveBeenCalledExactlyOnceWith(
       config.deviceId,
     );
-    expect(saveUploadManifest).toHaveBeenCalledTimes(2);
+    expect(saveUploadManifest).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({
+        buckets: {},
+        sessions: {},
+        pendingResetDeviceId: config.deviceId,
+      }),
+    );
+    expect(manifest?.pendingResetDeviceId).toBeUndefined();
+    expect(saveUploadManifest).toHaveBeenCalledTimes(3);
   });
 
   it("retries automatic privacy cleanup after an interrupted replacement", async () => {
@@ -586,11 +595,13 @@ describe("runSync rebuild safeguards", () => {
       scope: { projectMode: "raw" },
       buckets: {},
       sessions: {},
+      pendingResetDeviceId: config.deviceId,
     });
     expect(markSyncSucceeded).not.toHaveBeenCalled();
     expect(await runSync(config, options)).toEqual({ buckets: 1, sessions: 1 });
     expect(syncApi.deleteDeviceData).toHaveBeenCalledTimes(2);
     expect(manifest?.scope.projectMode).toBe("hashed");
+    expect(manifest?.pendingResetDeviceId).toBeUndefined();
   });
 
   it("does not delete a privacy snapshot when any parser reports incomplete data", async () => {
@@ -623,9 +634,13 @@ describe("runSync rebuild safeguards", () => {
     );
     expect(saveUploadManifest).toHaveBeenNthCalledWith(
       1,
-      expect.objectContaining({ buckets: {}, sessions: {} }),
+      expect.objectContaining({
+        buckets: {},
+        sessions: {},
+        pendingResetDeviceId: config.deviceId,
+      }),
     );
-    expect(saveUploadManifest).toHaveBeenCalledTimes(2);
+    expect(saveUploadManifest).toHaveBeenCalledTimes(3);
     expect(
       vi.mocked(saveUploadManifest).mock.invocationCallOrder[0],
     ).toBeLessThan(syncApi.deleteDeviceData.mock.invocationCallOrder[0]);
@@ -634,6 +649,7 @@ describe("runSync rebuild safeguards", () => {
     );
     expect(Object.keys(manifest?.buckets ?? {})).toHaveLength(1);
     expect(Object.keys(manifest?.sessions ?? {})).toHaveLength(1);
+    expect(manifest?.pendingResetDeviceId).toBeUndefined();
     expect(markSyncFailed).not.toHaveBeenCalled();
     expect(syncApi.release).toHaveBeenCalledOnce();
   });
@@ -669,6 +685,69 @@ describe("runSync rebuild safeguards", () => {
     expect(await runSync(config, options)).toEqual({ buckets: 1, sessions: 1 });
     expect(syncApi.deleteDeviceData).not.toHaveBeenCalled();
     expect(syncApi.ingest).toHaveBeenCalledOnce();
+  });
+
+  it("preserves previous manifest entries for failedSources without flagging pendingRebuildHint", async () => {
+    const cursorBucket: TokenBucket = { ...bucket(1), source: "cursor" };
+    const cursorSession: SessionMetadata = {
+      ...session(1),
+      source: "cursor",
+      sessionHash: "cursor-session-1",
+    };
+    snapshot.buckets = [bucket(0), cursorBucket];
+    snapshot.sessions = [session(0), cursorSession];
+    rememberSnapshot();
+
+    // Now cursor transiently fails, while codex has an updated bucket.
+    const updatedCodexBucket: TokenBucket = {
+      ...bucket(0),
+      outputTokens: 99,
+      totalTokens: 229,
+    };
+    snapshot = {
+      buckets: [updatedCodexBucket],
+      sessions: [session(0)],
+      parserResults: [],
+      failedSources: ["cursor"],
+    };
+
+    expect(await runSync(config, options)).toEqual({ buckets: 1, sessions: 0 });
+    expect(markSyncSucceeded).toHaveBeenCalledWith("manual", {
+      buckets: 1,
+      sessions: 0,
+    });
+    // Manifest still contains both codex AND carried-forward cursor entries.
+    expect(Object.keys(manifest?.buckets ?? {})).toHaveLength(2);
+    expect(Object.keys(manifest?.sessions ?? {})).toHaveLength(2);
+
+    // When cursor recovers with unchanged data, nothing needs re-uploading.
+    syncApi.ingest.mockClear();
+    snapshot = {
+      buckets: [updatedCodexBucket, cursorBucket],
+      sessions: [session(0), cursorSession],
+      parserResults: [],
+      failedSources: [],
+    };
+    expect(await runSync(config, options)).toEqual({ buckets: 0, sessions: 0 });
+    expect(syncApi.ingest).not.toHaveBeenCalled();
+  });
+
+  it("fails instead of marking succeeded when scan is empty and failedSources is non-empty", async () => {
+    snapshot = {
+      buckets: [],
+      sessions: [],
+      parserResults: [],
+      failedSources: ["claude-code"],
+    };
+    await expect(runSync(config, options)).rejects.toThrow(
+      "parsers failed (claude-code)",
+    );
+    expect(markSyncSucceeded).not.toHaveBeenCalled();
+    expect(markSyncFailed).toHaveBeenCalledWith(
+      "manual",
+      expect.stringContaining("claude-code"),
+      "error",
+    );
   });
 
   it("rejects an empty rebuild scan without updating the manifest or remote history", async () => {
@@ -732,23 +811,39 @@ describe("runSync rebuild safeguards", () => {
     expect(markSyncSucceeded).not.toHaveBeenCalled();
   });
 
-  it("keeps a retryable manifest after a failed deletion without claiming success", async () => {
+  it("persists pendingResetDeviceId on failed rebuild deletion and retries delete on next normal sync", async () => {
     rememberSnapshot();
-    syncApi.deleteDeviceData.mockRejectedValue(new Error("delete timeout"));
+    syncApi.deleteDeviceData.mockRejectedValueOnce(new Error("delete timeout"));
     await expect(
       runSync(config, { ...options, rebuild: true }),
     ).rejects.toThrow("delete timeout");
     expect(syncApi.ingest).not.toHaveBeenCalled();
-    expect(manifest).toMatchObject({ buckets: {}, sessions: {} });
+    expect(manifest).toMatchObject({
+      buckets: {},
+      sessions: {},
+      pendingResetDeviceId: config.deviceId,
+    });
     expect(markSyncSucceeded).not.toHaveBeenCalled();
     expect(markSyncFailed).toHaveBeenCalledWith(
       "manual",
       expect.stringContaining("Rebuild did not finish"),
       "error",
     );
+
+    // Subsequent plain `tokenarena sync` retries remote deletion before uploading!
+    expect(await runSync(config, options)).toEqual({ buckets: 1, sessions: 1 });
+    expect(syncApi.deleteDeviceData).toHaveBeenCalledTimes(2);
+    expect(syncApi.deleteDeviceData).toHaveBeenLastCalledWith(config.deviceId);
+    expect(manifest?.pendingResetDeviceId).toBeUndefined();
+    expect(Object.keys(manifest?.buckets ?? {})).toHaveLength(1);
+    expect(markSyncSucceeded).toHaveBeenCalledWith(
+      "manual",
+      { buckets: 1, sessions: 1 },
+      { rebuild: true },
+    );
   });
 
-  it("retries the entire local snapshot with normal sync after a partial upload failure", async () => {
+  it("checkpoints completed batches incrementally so a retry resumes instead of restarting from batch 1", async () => {
     snapshot.sessions = Array.from({ length: 501 }, (_, index) =>
       session(index),
     );
@@ -759,27 +854,114 @@ describe("runSync rebuild safeguards", () => {
     await expect(
       runSync(config, { ...options, rebuild: true }),
     ).rejects.toThrow("upload failed");
-    expect(manifest).toMatchObject({ buckets: {}, sessions: {} });
+    // Batch 0 (1 bucket + 500 sessions) was checkpointed and pendingResetDeviceId cleared.
+    expect(manifest?.pendingResetDeviceId).toBeUndefined();
+    expect(Object.keys(manifest?.buckets ?? {})).toHaveLength(1);
+    expect(Object.keys(manifest?.sessions ?? {})).toHaveLength(500);
     expect(markSyncSucceeded).not.toHaveBeenCalled();
     expect(markSyncFailed).toHaveBeenCalledWith(
       "manual",
       expect.stringContaining("Rebuild did not finish"),
       "error",
     );
-    expect(saveUploadManifest).toHaveBeenCalledOnce();
 
+    // Retry with normal sync uploads ONLY the remaining 1 session without deleting again!
     syncApi.ingest.mockClear();
     syncApi.deleteDeviceData.mockClear();
     expect(await runSync(config, options)).toEqual({
-      buckets: 1,
-      sessions: 501,
+      buckets: 0,
+      sessions: 1,
     });
     expect(syncApi.deleteDeviceData).not.toHaveBeenCalled();
     expect(syncApi.ingest.mock.calls.map((call) => call[2].length)).toEqual([
-      500, 1,
+      1,
     ]);
     expect(Object.keys(manifest?.sessions ?? {})).toHaveLength(501);
     expect(markSyncSucceeded).toHaveBeenCalledOnce();
+  });
+
+  it("filters out-of-range timestamps, strips NUL bytes, and caps modelUsages to 100 before batching", async () => {
+    snapshot.buckets = [
+      {
+        ...bucket(0),
+        model: "gpt\u0000-5.4",
+        project: "proj\u0000-clean",
+      },
+      {
+        ...bucket(1),
+        bucketStart: "1970-01-01T00:00:00.000Z",
+      },
+      {
+        ...bucket(2),
+        bucketStart: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+      },
+    ];
+    const manyModels = Array.from({ length: 105 }, (_, i) => ({
+      model: `model-${i}\u0000`,
+      inputTokens: 10,
+      outputTokens: 5,
+      reasoningTokens: 0,
+      cachedTokens: 0,
+      cacheCreationTokens: 0,
+      totalTokens: 15,
+    }));
+    snapshot.sessions = [
+      {
+        ...session(0),
+        primaryModel: "model-0\u0000",
+        modelUsages: manyModels,
+      },
+      {
+        ...session(1),
+        firstMessageAt: "2019-12-31T23:59:59.000Z",
+        lastMessageAt: "2026-07-10T03:01:00.000Z",
+      },
+    ];
+
+    expect(await runSync(config, options)).toEqual({ buckets: 1, sessions: 1 });
+    const [uploadedBuckets, uploadedSessions] =
+      syncApi.ingest.mock.calls[0].slice(1, 3) as [
+        UploadTokenBucket[],
+        UploadSessionMetadata[],
+      ];
+    expect(uploadedBuckets).toHaveLength(1);
+    expect(uploadedBuckets[0].model).toBe("gpt-5.4");
+    expect(uploadedSessions).toHaveLength(1);
+    expect(uploadedSessions[0].primaryModel).toBe("model-0");
+    expect(uploadedSessions[0].modelUsages).toHaveLength(100);
+    expect(uploadedSessions[0].modelUsages[99]).toEqual({
+      model: "other",
+      inputTokens: 60,
+      outputTokens: 30,
+      reasoningTokens: 0,
+      cachedTokens: 0,
+      cacheCreationTokens: 0,
+      totalTokens: 90,
+    });
+  });
+
+  it("does not clobber active status.json when lock acquisition is skipped", async () => {
+    vi.mocked(tryAcquireSyncLock).mockReturnValueOnce(null);
+
+    const result = await runSync(config, options);
+
+    expect(result).toEqual({ buckets: 0, sessions: 0, skipped: "locked" });
+    expect(markSyncFailed).not.toHaveBeenCalled();
+  });
+
+  it("writes a trailing newline after progress bar on session-only syncs", async () => {
+    snapshot.buckets = [];
+    snapshot.sessions = [session(0)];
+    const writeSpy = vi
+      .spyOn(process.stdout, "write")
+      .mockImplementation(() => true);
+
+    try {
+      await runSync(config, { quiet: false, throws: true });
+      expect(writeSpy).toHaveBeenCalledWith("\n");
+    } finally {
+      writeSpy.mockRestore();
+    }
   });
 
   it("uploads intermediate batches concurrently before syncing achievements on the final batch", async () => {
@@ -853,7 +1035,7 @@ describe("runSync rebuild safeguards", () => {
     expect(observedSignal?.aborted).toBe(true);
   });
 
-  it("prioritizes UNAUTHORIZED over transient errors across concurrent batches", async () => {
+  it("prioritizes UNAUTHORIZED over transient errors across concurrent batches and preserves Error.cause", async () => {
     snapshot.buckets = Array.from({ length: 350 }, (_, index) => bucket(index));
     snapshot.sessions = [];
 
@@ -867,7 +1049,12 @@ describe("runSync rebuild safeguards", () => {
       throw new Error("UNAUTHORIZED");
     });
 
-    await expect(runSync(config, options)).rejects.toThrow("UNAUTHORIZED");
+    const thrown = await runSync(config, options).catch((err: Error) => err);
+    expect(thrown).toBeInstanceOf(Error);
+    expect((thrown as Error).message).toContain("Invalid API key");
+    expect((thrown as Error & { cause?: Error }).cause?.message).toBe(
+      "UNAUTHORIZED",
+    );
     expect(markSyncFailed).toHaveBeenCalledWith(
       "manual",
       "Invalid API key. Run `tokenarena init` to reconfigure.",

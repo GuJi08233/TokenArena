@@ -268,4 +268,49 @@ describe("diffUploadManifest", () => {
     expect(diff.bucketsToUpload).toEqual(currentBuckets);
     expect(diff.sessionsToUpload).toEqual(currentSessions);
   });
+
+  it("carries forward previous manifest entries for failedSources without counting them as removed", () => {
+    const scope = buildUploadManifestScope({
+      apiKey: "ta_test_1",
+      apiUrl: "https://token.yishiguji.com",
+      deviceId: "device-1",
+      settings,
+    });
+    const codexBucket = makeBucket({ source: "codex" });
+    const cursorBucket = makeBucket({ source: "cursor" });
+    const codexSession = makeSession({
+      source: "codex",
+      sessionHash: "sess-codex",
+    });
+    const cursorSession = makeSession({
+      source: "cursor",
+      sessionHash: "sess-cursor",
+    });
+
+    const previous = createUploadManifest({
+      buckets: [codexBucket, cursorBucket],
+      sessions: [codexSession, cursorSession],
+      scope,
+    });
+
+    // cursor parser failed/incomplete, so only codex records are present this run
+    const diff = diffUploadManifest({
+      buckets: [codexBucket],
+      sessions: [codexSession],
+      failedSources: ["cursor"],
+      previous,
+      scope,
+    });
+
+    expect(diff.bucketsToUpload).toEqual([]);
+    expect(diff.sessionsToUpload).toEqual([]);
+    expect(diff.removedBuckets).toBe(0);
+    expect(diff.removedSessions).toBe(0);
+    expect(
+      diff.nextManifest.buckets[getUploadBucketManifestKey(cursorBucket)],
+    ).toBe(previous.buckets[getUploadBucketManifestKey(cursorBucket)]);
+    expect(
+      diff.nextManifest.sessions[getUploadSessionManifestKey(cursorSession)],
+    ).toBe(previous.sessions[getUploadSessionManifestKey(cursorSession)]);
+  });
 });

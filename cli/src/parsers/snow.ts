@@ -11,6 +11,7 @@ import type {
 import { readFileSafe } from "../infrastructure/fs/utils";
 import { logger } from "../utils/logger";
 import { registerParser } from "./registry";
+import { safeTokenCount, stripUtf8Bom } from "./shared/parsing-utils";
 import type { IParser, ToolDefinition } from "./types";
 
 const DEFAULT_SNOW_DIR = join(homedir(), ".snow");
@@ -117,9 +118,7 @@ interface SnowSessionWindow {
 }
 
 function toNonNegativeNumber(value: unknown): number {
-  if (typeof value !== "number" && typeof value !== "string") return 0;
-  const numberValue = Number(value);
-  return Number.isFinite(numberValue) && numberValue >= 0 ? numberValue : 0;
+  return safeTokenCount(value);
 }
 
 function toTime(value: unknown): number | null {
@@ -194,7 +193,7 @@ function readTranscript(filePath: string): TranscriptRead {
 
   let parsed: unknown;
   try {
-    parsed = JSON.parse(content);
+    parsed = JSON.parse(stripUtf8Bom(content));
   } catch {
     return { status: "damaged" };
   }
@@ -214,7 +213,9 @@ function readTranscript(filePath: string): TranscriptRead {
   // later than the new transcript's `compressedAt` or `createdAt`. They are
   // already counted in the transcript they came from.
   const copiedUntil =
-    compressedFrom !== undefined || typeof session.branchedFrom === "string"
+    compressedFrom !== undefined ||
+    (typeof session.branchedFrom === "string" &&
+      session.branchedFrom.length > 0)
       ? Math.max(
           toTime(session.compressedAt) ?? Number.NEGATIVE_INFINITY,
           toTime(session.createdAt) ?? Number.NEGATIVE_INFINITY,
@@ -394,6 +395,7 @@ export class SnowParser implements IParser {
       buckets: aggregateToBuckets(usage.entries),
       sessions: extractSessions(sessions.events, usage.entries),
       ...(usage.incomplete ? { incomplete: true } : {}),
+      ...(usage.partial ? { partial: true } : {}),
     };
   }
 
@@ -491,9 +493,11 @@ export class SnowParser implements IParser {
   private parseUsage(): {
     entries: TokenUsageEntry[];
     incomplete: boolean;
+    partial: boolean;
   } {
     const entries: TokenUsageEntry[] = [];
     let incomplete = false;
+    let partial = false;
 
     for (const filePath of findSourceFiles(
       join(this.snowDir, USAGE_DIR_NAME),
@@ -507,16 +511,19 @@ export class SnowParser implements IParser {
         continue;
       }
 
-      for (const line of content.split("\n")) {
+      for (const line of stripUtf8Bom(content).split("\n")) {
         if (!line.trim()) continue;
 
         let record: SnowUsageRecord;
         try {
           const parsed: unknown = JSON.parse(line);
-          if (!isRecord(parsed)) continue;
+          if (!isRecord(parsed)) {
+            partial = true;
+            continue;
+          }
           record = parsed;
         } catch {
-          // Ignore malformed or partially written JSONL records.
+          partial = true;
           continue;
         }
 
@@ -570,7 +577,7 @@ export class SnowParser implements IParser {
       }
     }
 
-    return { entries, incomplete };
+    return { entries, incomplete, partial };
   }
 
   isInstalled(): boolean {

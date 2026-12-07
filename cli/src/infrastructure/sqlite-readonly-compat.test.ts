@@ -1,7 +1,11 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { readSqliteRows, readSqliteRowsReadonly } from "./sqlite";
+import {
+  readSqliteRows,
+  readSqliteRowsReadonly,
+  resetSqliteReadonlyCacheForTests,
+} from "./sqlite";
 
 const { DatabaseSync, closeProbe, close, prepare, all } = vi.hoisted(() => ({
   DatabaseSync: vi.fn(),
@@ -35,6 +39,7 @@ vi.mock("node:sqlite", () => ({
 const originalEmitWarning = process.emitWarning;
 
 beforeEach(() => {
+  resetSqliteReadonlyCacheForTests();
   vi.stubEnv("TOKEN_ARENA_SQLITE3", "");
   DatabaseSync.mockImplementation(function MockDatabase(
     this: unknown,
@@ -53,6 +58,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  resetSqliteReadonlyCacheForTests();
   importFailure.error = null;
   expect(process.emitWarning).toBe(originalEmitWarning);
   vi.resetAllMocks();
@@ -61,7 +67,7 @@ afterEach(() => {
 });
 
 describe("legacy SQLite CLI compatibility", () => {
-  it("keeps the existing CLI arguments for callers of readSqliteRows", async () => {
+  it("keeps the existing CLI arguments with busy timeout for callers of readSqliteRows", async () => {
     await import("node:sqlite");
     importFailure.error = Object.assign(new Error("node:sqlite unavailable"), {
       code: "ERR_UNKNOWN_BUILTIN_MODULE",
@@ -73,7 +79,7 @@ describe("legacy SQLite CLI compatibility", () => {
     ]);
     expect(execFileSync).toHaveBeenCalledExactlyOnceWith(
       "sqlite3",
-      ["-json", "usage.db", "SELECT 42"],
+      ["-cmd", ".timeout 3000", "-json", "usage.db", "SELECT 42"],
       expect.any(Object),
     );
     expect(DatabaseSync).not.toHaveBeenCalled();
@@ -101,7 +107,14 @@ describe("readSqliteRowsReadonly in-process import rejection", () => {
       ]);
       expect(execFileSync).toHaveBeenCalledExactlyOnceWith(
         "sqlite3",
-        ["-readonly", "-json", "usage.db", "SELECT 42"],
+        [
+          "-readonly",
+          "-cmd",
+          ".timeout 3000",
+          "-json",
+          "usage.db",
+          "SELECT 42",
+        ],
         expect.any(Object),
       );
     } else {
@@ -117,6 +130,29 @@ describe("readSqliteRowsReadonly in-process import rejection", () => {
 });
 
 describe("readSqliteRowsReadonly capability checks", () => {
+  it("memoizes the readOnly probe once per process across repeated calls", async () => {
+    expect(await readSqliteRowsReadonly("usage.db", "SELECT 42")).toEqual([
+      { value: 42 },
+    ]);
+    expect(await readSqliteRowsReadonly("other.db", "SELECT 42")).toEqual([
+      { value: 42 },
+    ]);
+    // Probe ran only once (`:memory:`), followed by the two actual database opens.
+    expect(closeProbe).toHaveBeenCalledTimes(1);
+    expect(DatabaseSync).toHaveBeenCalledTimes(3);
+    expect(DatabaseSync).toHaveBeenNthCalledWith(
+      1,
+      ":memory:",
+      expect.any(Object),
+    );
+    expect(DatabaseSync).toHaveBeenNthCalledWith(2, "usage.db", {
+      readOnly: true,
+    });
+    expect(DatabaseSync).toHaveBeenNthCalledWith(3, "other.db", {
+      readOnly: true,
+    });
+  });
+
   it.each([
     "22.5.0",
     "22.11.0",
@@ -141,7 +177,7 @@ describe("readSqliteRowsReadonly capability checks", () => {
     expect(prepare).not.toHaveBeenCalled();
     expect(execFileSync).toHaveBeenCalledExactlyOnceWith(
       "sqlite3",
-      ["-readonly", "-json", "usage.db", "SELECT 42"],
+      ["-readonly", "-cmd", ".timeout 3000", "-json", "usage.db", "SELECT 42"],
       expect.any(Object),
     );
   });

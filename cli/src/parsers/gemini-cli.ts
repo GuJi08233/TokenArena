@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { aggregateToBuckets } from "../domain/aggregator";
 import { extractSessions } from "../domain/session-extractor";
 import type {
@@ -8,8 +8,13 @@ import type {
   SessionEvent,
   TokenUsageEntry,
 } from "../domain/types";
-import { trimTrailingSeparators } from "../infrastructure/fs/utils";
 import { registerParser } from "./registry";
+import {
+  extractProjectLeaf,
+  safeTimestamp,
+  safeTokenCount,
+  stripUtf8Bom,
+} from "./shared/parsing-utils";
 import type { IParser, ToolDefinition } from "./types";
 
 const TOOL: ToolDefinition = {
@@ -63,23 +68,23 @@ interface GeminiMessage {
   id?: string;
   type?: string;
   role?: string;
-  timestamp?: string;
-  createTime?: string;
+  timestamp?: unknown;
+  createTime?: unknown;
   model?: string;
   tokens?: {
-    input?: number;
-    output?: number;
-    cached?: number;
-    thoughts?: number;
+    input?: unknown;
+    output?: unknown;
+    cached?: unknown;
+    thoughts?: unknown;
   };
   usage?: {
-    promptTokenCount?: number;
-    candidatesTokenCount?: number;
-    cachedContentTokenCount?: number;
-    thoughtsTokenCount?: number;
-    totalTokenCount?: number;
-    input_tokens?: number;
-    output_tokens?: number;
+    promptTokenCount?: unknown;
+    candidatesTokenCount?: unknown;
+    cachedContentTokenCount?: unknown;
+    thoughtsTokenCount?: unknown;
+    totalTokenCount?: unknown;
+    input_tokens?: unknown;
+    output_tokens?: unknown;
   };
   usageMetadata?: GeminiMessage["usage"];
   token_count?: GeminiMessage["usage"];
@@ -93,15 +98,28 @@ interface GeminiRecord {
   createTime: string | null;
 }
 
+function isEnoentError(err: unknown): boolean {
+  const nodeErr = err as NodeJS.ErrnoException;
+  return (
+    nodeErr?.code === "ENOENT" ||
+    (err instanceof Error && err.message.includes("ENOENT"))
+  );
+}
+
 // .jsonl: line 1 is session metadata (carries `directories`), each following line
 // is one event record identified by `type` or `role`. .json: single ConversationRecord.
-function readRecord(filePath: string): GeminiRecord | null {
+function readRecord(filePath: string): {
+  record: GeminiRecord | null;
+  partial: boolean;
+} {
   let raw: string;
   try {
     raw = readFileSync(filePath, "utf-8");
-  } catch {
-    return null;
+  } catch (err) {
+    return { record: null, partial: !isEnoentError(err) };
   }
+
+  const content = stripUtf8Bom(raw);
 
   if (filePath.endsWith(".jsonl")) {
     const messages: GeminiMessage[] = [];
@@ -109,18 +127,29 @@ function readRecord(filePath: string): GeminiRecord | null {
     let model: string | null = null;
     let createTime: string | null = null;
     let sessionId: string | null = null;
-    for (const line of raw.split("\n")) {
+    let partial = false;
+    for (const line of content.split("\n")) {
       const trimmed = line.trim();
       if (!trimmed) continue;
-      let obj: Record<string, unknown>;
+      let parsed: unknown;
       try {
-        obj = JSON.parse(trimmed);
+        parsed = JSON.parse(trimmed);
       } catch {
+        partial = true;
         continue;
       }
-      if (!obj || typeof obj !== "object" || Array.isArray(obj)) continue;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        partial = true;
+        continue;
+      }
+      const obj = parsed as Record<string, unknown>;
       if (typeof obj.sessionId === "string") sessionId = obj.sessionId;
-      if (!directories && Array.isArray(obj.directories)) {
+      if (
+        !directories &&
+        Array.isArray(obj.directories) &&
+        typeof obj.type !== "string" &&
+        typeof obj.role !== "string"
+      ) {
         directories = obj.directories as string[];
         if (typeof obj.model === "string") model = obj.model;
         if (typeof obj.createTime === "string") createTime = obj.createTime;
@@ -130,10 +159,22 @@ function readRecord(filePath: string): GeminiRecord | null {
         messages.push(obj as GeminiMessage);
       }
     }
-    return { messages, directories, model, createTime, sessionId };
+    return {
+      record: { messages, directories, model, createTime, sessionId },
+      partial,
+    };
   }
 
-  let data: {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content);
+  } catch {
+    return { record: null, partial: true };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { record: null, partial: true };
+  }
+  const data = parsed as {
     sessionId?: string;
     messages?: GeminiMessage[];
     history?: GeminiMessage[];
@@ -141,21 +182,19 @@ function readRecord(filePath: string): GeminiRecord | null {
     model?: string;
     createTime?: string;
   };
-  try {
-    data = JSON.parse(raw);
-  } catch {
-    return null;
-  }
   return {
-    sessionId: typeof data?.sessionId === "string" ? data.sessionId : null,
-    messages: Array.isArray(data?.messages)
-      ? data.messages
-      : Array.isArray(data?.history)
-        ? data.history
-        : [],
-    directories: Array.isArray(data?.directories) ? data.directories : null,
-    model: typeof data?.model === "string" ? data.model : null,
-    createTime: typeof data?.createTime === "string" ? data.createTime : null,
+    record: {
+      sessionId: typeof data.sessionId === "string" ? data.sessionId : null,
+      messages: Array.isArray(data.messages)
+        ? data.messages
+        : Array.isArray(data.history)
+          ? data.history
+          : [],
+      directories: Array.isArray(data.directories) ? data.directories : null,
+      model: typeof data.model === "string" ? data.model : null,
+      createTime: typeof data.createTime === "string" ? data.createTime : null,
+    },
+    partial: false,
   };
 }
 
@@ -171,14 +210,21 @@ function classifyRole(msg: GeminiMessage): "user" | "assistant" | null {
 function projectFromDirectories(directories: string[] | null): string {
   if (!directories || directories.length === 0) return "unknown";
   const first = directories[0];
-  if (!first) return "unknown";
-  return basename(trimTrailingSeparators(String(first), "\\/")) || "unknown";
+  if (typeof first !== "string") return "unknown";
+  return extractProjectLeaf(first);
 }
 
 function tokenCount(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0
-    ? Math.trunc(value)
-    : 0;
+  return safeTokenCount(value);
+}
+
+function entryTotal(entry: TokenUsageEntry): number {
+  return (
+    entry.inputTokens +
+    entry.outputTokens +
+    entry.reasoningTokens +
+    entry.cachedTokens
+  );
 }
 
 function selectUsageSnapshot(
@@ -186,13 +232,8 @@ function selectUsageSnapshot(
   candidate: TokenUsageEntry,
 ): TokenUsageEntry {
   if (!current) return candidate;
-  const total = (entry: TokenUsageEntry) =>
-    entry.inputTokens +
-    entry.outputTokens +
-    entry.reasoningTokens +
-    entry.cachedTokens;
-  const currentTotal = total(current);
-  const candidateTotal = total(candidate);
+  const currentTotal = entryTotal(current);
+  const candidateTotal = entryTotal(candidate);
   // 空占位快照不能覆盖已有计费量；其余优先有效新时间，同时间保留更完整的量。
   if (candidateTotal === 0 && currentTotal > 0) return current;
   if (candidate.timestamp.getTime() !== current.timestamp.getTime()) {
@@ -220,12 +261,15 @@ class GeminiCliParser implements IParser {
 
     const entries = new Map<string, TokenUsageEntry>();
     const sessionEvents = new Map<string, SessionEvent>();
+    let partial = false;
     const storeEntry = (key: string, entry: TokenUsageEntry) => {
       entries.set(key, selectUsageSnapshot(entries.get(key), entry));
     };
 
     for (const filePath of sessionFiles) {
-      const record = readRecord(filePath);
+      const read = readRecord(filePath);
+      if (read.partial) partial = true;
+      const record = read.record;
       if (!record) continue;
 
       const project = projectFromDirectories(record.directories);
@@ -236,10 +280,10 @@ class GeminiCliParser implements IParser {
         const role = classifyRole(msg);
         if (!role) continue;
 
-        const timestamp = msg.timestamp || msg.createTime || record.createTime;
-        if (!timestamp) continue;
-        const ts = new Date(timestamp);
-        if (Number.isNaN(ts.getTime())) continue;
+        const ts = safeTimestamp(
+          msg.timestamp ?? msg.createTime ?? record.createTime,
+        );
+        if (!ts) continue;
 
         // 稳定会话和消息 ID 合并副本，快照选择不得依赖文件遍历顺序。
         const key = JSON.stringify([
@@ -307,12 +351,14 @@ class GeminiCliParser implements IParser {
       }
     }
 
+    const nonZeroEntries = [...entries.values()].filter(
+      (entry) => entryTotal(entry) > 0,
+    );
+
     return {
-      buckets: aggregateToBuckets([...entries.values()]),
-      sessions: extractSessions(
-        [...sessionEvents.values()],
-        [...entries.values()],
-      ),
+      buckets: aggregateToBuckets(nonZeroEntries),
+      sessions: extractSessions([...sessionEvents.values()], nonZeroEntries),
+      ...(partial ? { partial: true } : {}),
     };
   }
 }

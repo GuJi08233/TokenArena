@@ -6,6 +6,7 @@ import {
   saveConfig,
   validateApiKey,
 } from "../infrastructure/config/manager";
+import { trimTrailingSeparators } from "../infrastructure/fs/utils";
 import {
   formatBullet,
   formatHeader,
@@ -19,7 +20,7 @@ import {
   promptSelect,
   promptText,
 } from "../infrastructure/ui/prompts";
-import { logger } from "../utils/logger";
+import { isValidLogLevel, logger, VALID_LOG_LEVELS } from "../utils/logger";
 
 const VALID_KEYS = ["apiKey", "apiUrl", "syncInterval", "logLevel"] as const;
 
@@ -120,11 +121,6 @@ async function promptSyncIntervalValue(
         description: "更省电，仍保持较及时同步",
       },
       {
-        name: "30 分钟",
-        value: String(30 * 60_000),
-        description: "适合低频使用场景",
-      },
-      {
         name: "60 分钟",
         value: String(60 * 60_000),
         description: "长周期后台同步",
@@ -145,9 +141,14 @@ async function promptSyncIntervalValue(
     message: "请输入 syncInterval（毫秒）",
     defaultValue: existingValue ? String(existingValue) : undefined,
     validate: (value) => {
-      const parsed = Number.parseInt(value, 10);
-      if (Number.isNaN(parsed) || parsed <= 0) {
-        return "请输入大于 0 的毫秒数，例如 300000。";
+      const trimmed = value.trim();
+      const parsed = Number.parseInt(trimmed, 10);
+      if (
+        !/^\d+$/.test(trimmed) ||
+        !Number.isSafeInteger(parsed) ||
+        parsed <= 0
+      ) {
+        return "请输入大于 0 的毫秒数，例如 1800000。";
       }
       return true;
     },
@@ -172,14 +173,7 @@ async function promptConfigValue(
           typeof existingValue === "string" && existingValue.length > 0
             ? existingValue
             : getDefaultApiUrl(),
-        validate: (value) => {
-          try {
-            const url = new URL(value);
-            return Boolean(url.protocol && url.host) || "请输入合法 URL。";
-          } catch {
-            return "请输入合法 URL。";
-          }
-        },
+        validate: (value) => getInsecureApiUrlReason(value) ?? true,
       });
     case "syncInterval":
       return promptSyncIntervalValue(
@@ -234,7 +228,7 @@ function printConfigShow(): void {
       "同步间隔",
       config.syncInterval
         ? `${Math.round(config.syncInterval / 60000)} 分钟 (${config.syncInterval} ms)`
-        : "未设置（daemon 默认 5 分钟）",
+        : "未设置（daemon 默认 30 分钟）",
     ),
   );
   logger.info(formatKeyValue("日志级别", config.logLevel || "info"));
@@ -319,27 +313,33 @@ export async function handleConfig(args: string[]): Promise<void> {
       }
 
       if (key === "apiUrl") {
-        try {
-          const url = new URL(value);
-          normalized = url.toString().replace(/\/$/, "");
-        } catch {
-          logger.error("apiUrl must be a valid URL");
-          process.exit(1);
-        }
-
-        const insecureUrlReason = getInsecureApiUrlReason(String(normalized));
+        const insecureUrlReason = getInsecureApiUrlReason(value);
         if (insecureUrlReason) {
           logger.error(insecureUrlReason);
           process.exit(1);
         }
+        const url = new URL(value);
+        normalized = trimTrailingSeparators(url.toString(), "/");
       }
 
       if (key === "syncInterval") {
-        normalized = Number.parseInt(value, 10);
-        if (Number.isNaN(normalized) || normalized <= 0) {
+        const trimmed = value.trim();
+        normalized = Number.parseInt(trimmed, 10);
+        if (
+          !/^\d+$/.test(trimmed) ||
+          !Number.isSafeInteger(normalized) ||
+          normalized <= 0
+        ) {
           logger.error("syncInterval must be a positive number (milliseconds)");
           process.exit(1);
         }
+      }
+
+      if (key === "logLevel" && !isValidLogLevel(value)) {
+        logger.error(
+          `Invalid logLevel: ${value}. Valid values: ${VALID_LOG_LEVELS.join(", ")}`,
+        );
+        process.exit(1);
       }
 
       record[key] = normalized;

@@ -22,7 +22,10 @@ import {
   trimTrailingSeparators,
 } from "../infrastructure/fs/utils";
 import { withSqliteReadonlySession } from "../infrastructure/sqlite";
-import { computeFileFingerprint } from "../services/parse-cache";
+import {
+  computeFileFingerprint,
+  computeWalDbFingerprint,
+} from "../services/parse-cache";
 import { registerParser } from "./registry";
 import {
   type AntigravityConversationSummary,
@@ -33,12 +36,18 @@ import {
   type RequestTiming,
   resolveSummaryProject,
 } from "./shared/antigravity-meta";
+import { safeTimestamp } from "./shared/parsing-utils";
 import {
   decodeProtobuf,
   getProtobufMessage,
   getProtobufVarint,
 } from "./shared/protobuf";
-import type { FileParseCache, IParser, ToolDefinition } from "./types";
+import type {
+  FileParseCache,
+  IParser,
+  ParseCacheInputs,
+  ToolDefinition,
+} from "./types";
 
 const TOOL_ID = "agy";
 const TOOL_NAME = "Antigravity CLI";
@@ -78,11 +87,7 @@ function tokenCount(value: unknown): number {
 }
 
 function parseTimestamp(value: unknown): Date | null {
-  if (typeof value !== "string" && typeof value !== "number") return null;
-  const normalized =
-    typeof value === "number" && value < 1e12 ? value * 1000 : value;
-  const timestamp = new Date(normalized);
-  return Number.isNaN(timestamp.getTime()) ? null : timestamp;
+  return safeTimestamp(value);
 }
 
 function expandHome(value: string, home: string): string {
@@ -799,8 +804,32 @@ export class AgyParser implements IParser {
     return files;
   }
 
-  listSourceFiles(): string[] {
-    return this.sourceFiles().map((file) => file.filePath);
+  listCacheInputs(): ParseCacheInputs {
+    const sources = this.sourceFiles();
+    const files: string[] = [];
+    const sqliteDbs = new Set<string>();
+    const checkedChannels = new Set<string>();
+
+    for (const { filePath, brainRoot, sessionId } of sources) {
+      files.push(filePath);
+      const channelDir = dirname(brainRoot);
+      if (!checkedChannels.has(channelDir)) {
+        checkedChannels.add(channelDir);
+        const summariesDb = join(channelDir, "conversation_summaries.db");
+        if (existsSync(summariesDb)) {
+          sqliteDbs.add(summariesDb);
+        }
+      }
+      const companionDb = join(channelDir, "conversations", `${sessionId}.db`);
+      if (existsSync(companionDb)) {
+        sqliteDbs.add(companionDb);
+      }
+    }
+
+    return {
+      files,
+      sqliteDbs: Array.from(sqliteDbs).sort(),
+    };
   }
 
   async parse(): Promise<ParseResult> {
@@ -837,10 +866,26 @@ export class AgyParser implements IParser {
       let cached: CachedAgyFileData | undefined;
       let fingerprint: string | null = null;
       const cacheKey = `${filePath}\u0000${sessionId}`;
+      const companionDbPath = join(
+        dirname(brainRoot),
+        "conversations",
+        `${sessionId}.db`,
+      );
 
       if (fileCache) {
         activeCacheKeys?.add(cacheKey);
-        fingerprint = computeFileFingerprint(filePath);
+        const transcriptFp = computeFileFingerprint(filePath);
+        if (transcriptFp !== null) {
+          if (existsSync(companionDbPath)) {
+            const companionFp = computeWalDbFingerprint(companionDbPath);
+            fingerprint =
+              companionFp !== null
+                ? `${transcriptFp}\u0000${companionFp}`
+                : null;
+          } else {
+            fingerprint = `${transcriptFp}\u0000none`;
+          }
+        }
         cached = fileCache.get<CachedAgyFileData>(cacheKey, fingerprint);
       }
 

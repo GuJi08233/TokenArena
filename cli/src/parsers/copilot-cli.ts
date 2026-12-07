@@ -8,8 +8,13 @@ import type {
   SessionEvent,
   TokenUsageEntry,
 } from "../domain/types";
-import { trimTrailingSeparators } from "../infrastructure/fs/utils";
 import { registerParser } from "./registry";
+import {
+  extractProjectLeaf,
+  parseOptionalTokenCount,
+  safeTimestamp,
+  stripUtf8Bom,
+} from "./shared/parsing-utils";
 import type { IParser, ToolDefinition } from "./types";
 
 const ROOT_DIR = join(homedir(), ".copilot");
@@ -22,7 +27,7 @@ const TOOL: ToolDefinition = {
 
 interface CopilotEvent {
   type: string;
-  timestamp?: string;
+  timestamp?: unknown;
   data?: {
     context?: {
       gitRoot?: string;
@@ -32,10 +37,10 @@ interface CopilotEvent {
       string,
       {
         usage?: {
-          inputTokens?: number;
-          outputTokens?: number;
-          cacheReadTokens?: number;
-          cacheWriteTokens?: number;
+          inputTokens?: unknown;
+          outputTokens?: unknown;
+          cacheReadTokens?: unknown;
+          cacheWriteTokens?: unknown;
         };
       }
     >;
@@ -92,9 +97,9 @@ function findEventFiles(
 function getProjectFromContext(
   context: { gitRoot?: string; cwd?: string } | undefined,
 ): string {
-  const projectPath = context?.gitRoot || context?.cwd;
-  if (!projectPath) return "unknown";
-  return basename(trimTrailingSeparators(projectPath, "\\/")) || "unknown";
+  const gitProject = extractProjectLeaf(context?.gitRoot);
+  if (gitProject !== "unknown") return gitProject;
+  return extractProjectLeaf(context?.cwd);
 }
 
 class CopilotCliParser implements IParser {
@@ -124,19 +129,23 @@ class CopilotCliParser implements IParser {
 
       let currentProject = "unknown";
 
-      for (const line of content.split("\n")) {
+      for (const line of stripUtf8Bom(content).split("\n")) {
         if (!line.trim()) continue;
 
         try {
           const obj = JSON.parse(line) as CopilotEvent;
-          const timestamp = obj.timestamp ? new Date(obj.timestamp) : null;
-          const hasTimestamp = timestamp && !Number.isNaN(timestamp.getTime());
+          const timestamp = safeTimestamp(obj.timestamp);
 
-          if (obj.type === "session.start" || obj.type === "session.resume") {
+          if (obj.type === "session.start") {
             currentProject = getProjectFromContext(obj.data?.context);
+          } else if (obj.type === "session.resume") {
+            const resumedProject = getProjectFromContext(obj.data?.context);
+            if (resumedProject !== "unknown") {
+              currentProject = resumedProject;
+            }
           }
 
-          if (hasTimestamp && timestamp && obj.type === "user.message") {
+          if (timestamp && obj.type === "user.message") {
             sessionEvents.push({
               sessionId,
               source: "copilot-cli",
@@ -146,7 +155,7 @@ class CopilotCliParser implements IParser {
             });
           }
 
-          if (hasTimestamp && timestamp && obj.type === "assistant.message") {
+          if (timestamp && obj.type === "assistant.message") {
             sessionEvents.push({
               sessionId,
               source: "copilot-cli",
@@ -156,7 +165,7 @@ class CopilotCliParser implements IParser {
             });
           }
 
-          if (obj.type !== "session.shutdown" || !hasTimestamp || !timestamp) {
+          if (obj.type !== "session.shutdown" || !timestamp) {
             continue;
           }
 
@@ -165,14 +174,27 @@ class CopilotCliParser implements IParser {
             const usage = metrics?.usage;
             if (!usage) continue;
 
-            const totalInput = usage.inputTokens ?? 0;
-            const cachedRead = usage.cacheReadTokens ?? 0;
-            const cachedWrite = usage.cacheWriteTokens ?? 0;
-            const output = usage.outputTokens ?? 0;
+            const totalInput =
+              usage.inputTokens === undefined
+                ? 0
+                : parseOptionalTokenCount(usage.inputTokens);
+            const cachedRead =
+              usage.cacheReadTokens === undefined
+                ? 0
+                : parseOptionalTokenCount(usage.cacheReadTokens);
+            const cachedWrite =
+              usage.cacheWriteTokens === undefined
+                ? 0
+                : parseOptionalTokenCount(usage.cacheWriteTokens);
+            const output =
+              usage.outputTokens === undefined
+                ? 0
+                : parseOptionalTokenCount(usage.outputTokens);
             if (
-              [totalInput, cachedRead, cachedWrite, output].some(
-                (count) => !Number.isSafeInteger(count) || count < 0,
-              )
+              totalInput === null ||
+              cachedRead === null ||
+              cachedWrite === null ||
+              output === null
             ) {
               continue;
             }

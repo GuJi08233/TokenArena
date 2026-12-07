@@ -132,12 +132,21 @@ describe("CrushParser", () => {
     expect(Number.isNaN(bucketStartMs)).toBe(false);
     expect(bucketStartMs).toBeLessThanOrEqual(1768471250 * 1000);
     expect(bucketStartMs).toBeGreaterThan(1768471250 * 1000 - 30 * 60 * 1000);
-    // Both sessions produce a session event; only the one with usage
-    // counters produces a token entry.
+    // ses-1 emits real user + assistant sessionEvents from messages; ses-empty
+    // falls back to its updated_at timestamp.
     expect(result.sessions).toHaveLength(2);
-    expect(result.sessions[0]).toMatchObject({
+    const activeSession = result.sessions.find((s) => s.totalTokens === 1300);
+    expect(activeSession).toMatchObject({
+      source: "crush",
+      messageCount: 2,
+      userMessageCount: 1,
+      durationSeconds: 50,
+    });
+    const emptySession = result.sessions.find((s) => s.totalTokens === 0);
+    expect(emptySession).toMatchObject({
       source: "crush",
       messageCount: 1,
+      userMessageCount: 0,
     });
   });
 
@@ -245,14 +254,92 @@ describe("CrushParser", () => {
     );
   });
 
-  it("lists existing databases as cache inputs", () => {
+  it("lists existing databases and projects.json files as cache inputs", () => {
     const present = join(makeTempDir(), "crush.db");
     writeCrushDb(present);
     const absent = join(makeTempDir(), "crush.db");
+    const home = makeTempDir();
+    writeProjectsFile(home, [{ data_dir: present }]);
 
-    const parser = new CrushParser(() => [present, absent]);
+    const parser = new CrushParser(
+      () => [present, absent],
+      undefined,
+      undefined,
+      () => [home],
+    );
     expect(parser.listCacheInputs()).toEqual({
+      files: [join(home, "projects.json")],
       sqliteDbs: [present],
     });
+  });
+
+  it("drops rows with invalid timestamps or non-integer/boolean/negative token counters", async () => {
+    const dbPath = join(makeTempDir(), "crush.db");
+    writeFileSync(dbPath, "");
+
+    const parser = new CrushParser(
+      () => [dbPath],
+      async (_db, query) => {
+        if (query.includes("FROM sessions")) {
+          return [
+            // Invalid timestamps (0, null) must be dropped instead of becoming 1970-01-01
+            {
+              id: "ses-zero-ts",
+              parentSessionId: null,
+              promptTokens: 500,
+              completionTokens: 100,
+              updatedAt: 0,
+            },
+            {
+              id: "ses-null-ts",
+              parentSessionId: null,
+              promptTokens: 500,
+              completionTokens: 100,
+              updatedAt: null,
+            },
+            // Invalid token counts (boolean, blank string, negative, float) must coerce to 0
+            {
+              id: "ses-bad-tokens",
+              parentSessionId: null,
+              promptTokens: true,
+              completionTokens: -10,
+              updatedAt: 1768471300,
+            },
+            {
+              id: "ses-float-tokens",
+              parentSessionId: null,
+              promptTokens: 12.5,
+              completionTokens: "",
+              updatedAt: 1768471300,
+            },
+            // Valid millisecond timestamp should be detected cleanly
+            {
+              id: "ses-ms-ts",
+              parentSessionId: null,
+              promptTokens: 400,
+              completionTokens: 50,
+              updatedAt: 1768471300000,
+            },
+          ] as TestRow[];
+        }
+        return [
+          {
+            sessionId: "ses-zero-ts",
+            role: "assistant",
+            model: "claude-sonnet-4-5",
+            createdAt: null,
+          },
+        ] as TestRow[];
+      },
+    );
+
+    const result = await parser.parse();
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]).toMatchObject({
+      inputTokens: 400,
+      outputTokens: 50,
+      totalTokens: 450,
+    });
+    expect(result.buckets[0].bucketStart).toMatch(/^2026-/);
   });
 });

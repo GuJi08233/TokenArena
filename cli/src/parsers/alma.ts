@@ -8,21 +8,103 @@ import type {
   SessionEvent,
   TokenUsageEntry,
 } from "../domain/types";
-import { trimTrailingSeparators } from "../infrastructure/fs/utils";
 import {
   type SqliteQueryRows,
   withSqliteReadonlySession,
 } from "../infrastructure/sqlite";
 import { registerParser } from "./registry";
+import {
+  extractProjectLeaf,
+  safeTimestamp,
+  safeTokenCount,
+} from "./shared/parsing-utils";
 import type { IParser, ParseCacheInputs, ToolDefinition } from "./types";
 
 const TOOL_ID = "alma";
 const TOOL_NAME = "Alma";
-const REQUIRED_ID = "__tokenarena_required_id";
-const REQUIRED_THREAD_ID = "__tokenarena_required_thread_id";
-const REQUIRED_MESSAGE = "__tokenarena_required_message";
 
 type Row = Record<string, unknown>;
+type AlmaTableName =
+  | "chat_threads"
+  | "chat_messages"
+  | "usage_records"
+  | "aux_usage_records"
+  | "workspaces";
+
+interface AlmaTableSpec {
+  table: AlmaTableName;
+  required: readonly string[];
+  optional: readonly string[];
+  optionalTable?: boolean;
+}
+
+const ALMA_TABLES: Record<AlmaTableName, AlmaTableSpec> = {
+  chat_threads: {
+    table: "chat_threads",
+    required: ["id"],
+    optional: [
+      "workspace_id",
+      "is_incognito",
+      "title",
+      "metadata",
+      "created_at",
+      "updated_at",
+    ],
+  },
+  chat_messages: {
+    table: "chat_messages",
+    required: ["thread_id", "message"],
+    optional: [
+      "id",
+      "timestamp",
+      "created_at",
+      "updated_at",
+      "metadata",
+      "parent_tool_call_id",
+    ],
+  },
+  usage_records: {
+    table: "usage_records",
+    required: ["thread_id"],
+    optional: [
+      "id",
+      "model",
+      "provider_id",
+      "input_tokens",
+      "output_tokens",
+      "cached_input_tokens",
+      "cache_write_input_tokens",
+      "reasoning_tokens",
+      "timestamp",
+      "created_at",
+      "date",
+    ],
+  },
+  aux_usage_records: {
+    table: "aux_usage_records",
+    required: ["thread_id"],
+    optional: [
+      "id",
+      "model",
+      "provider_id",
+      "input_tokens",
+      "output_tokens",
+      "cached_input_tokens",
+      "cache_write_input_tokens",
+      "reasoning_tokens",
+      "timestamp",
+      "created_at",
+      "date",
+    ],
+    optionalTable: true,
+  },
+  workspaces: {
+    table: "workspaces",
+    required: ["id", "path"],
+    optional: [],
+    optionalTable: true,
+  },
+};
 
 export interface AlmaParserOptions {
   dbPath?: string;
@@ -66,42 +148,8 @@ function idText(value: unknown): string {
   return text(value);
 }
 
-function tokenCount(value: unknown): number {
-  if (typeof value !== "number" && typeof value !== "string") return 0;
-  if (typeof value === "string" && !value.trim()) return 0;
-  const count = Number(value);
-  return Number.isSafeInteger(count) && count >= 0 ? count : 0;
-}
-
-function toTimestamp(value: unknown): Date | null {
-  if (typeof value !== "string" && typeof value !== "number") return null;
-  let date: Date;
-  if (typeof value === "number") {
-    if (!Number.isFinite(value)) return null;
-    date = new Date(value < 1e12 ? value * 1000 : value);
-  } else {
-    const trimmed = value.trim();
-    if (!trimmed) return null;
-    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
-      const numeric = Number(trimmed);
-      if (!Number.isFinite(numeric)) return null;
-      date = new Date(numeric < 1e12 ? numeric * 1000 : numeric);
-    } else if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
-      date = new Date(`${trimmed}T00:00:00.000Z`);
-    } else {
-      date = new Date(trimmed);
-    }
-  }
-  return Number.isNaN(date.getTime()) ? null : date;
-}
-
 function projectName(value: unknown): string {
-  const path = text(value);
-  if (!path) return "unknown";
-  return (
-    trimTrailingSeparators(path, "/\\").split(/[\\/]/).filter(Boolean).at(-1) ||
-    "unknown"
-  );
+  return extractProjectLeaf(text(value));
 }
 
 function normalizeModel(modelValue: unknown, providerValue: unknown): string {
@@ -116,7 +164,8 @@ function normalizeModel(modelValue: unknown, providerValue: unknown): string {
     const rest = model.slice(provider.length + 1);
     if (provider === "plugin") {
       const parts = rest.split(":");
-      if (parts.length === 3 && parts[2]) return parts[2];
+      const pluginModel = parts.slice(2).join(":").trim();
+      if (parts.length >= 3 && pluginModel) return pluginModel;
     }
     if (rest) return rest;
   }
@@ -142,6 +191,13 @@ function excludedThread(thread: Row): boolean {
 
 function isMissingTable(error: unknown): boolean {
   return /no such table:/i.test((error as Error).message);
+}
+
+function missingColumnName(error: unknown): string | null {
+  const match = /no such column:\s*["'`]?([A-Za-z0-9_]+)["'`]?/i.exec(
+    (error as Error).message,
+  );
+  return match?.[1] ?? null;
 }
 
 export class AlmaParser implements IParser {
@@ -177,56 +233,72 @@ export class AlmaParser implements IParser {
     let auxUsage: Row[];
     let workspaces: Row[];
     try {
-      const readAll = async (
-        runQuery: <TRow>(sql: string) => Promise<TRow[]> | TRow[],
-      ) => {
-        const readTable = async (
-          table:
-            | "chat_threads"
-            | "chat_messages"
-            | "usage_records"
-            | "aux_usage_records"
-            | "workspaces",
-          requiredProjection: string,
-          optional = false,
-        ): Promise<Row[]> => {
-          try {
-            return await runQuery<Row>(
-              `SELECT *, ${requiredProjection} FROM ${table}`,
-            );
-          } catch (error) {
-            if (optional && isMissingTable(error)) return [];
-            throw error;
+      const customQueryRows = this.customQueryRows;
+      if (customQueryRows) {
+        const readCustomTable = async (spec: AlmaTableSpec): Promise<Row[]> => {
+          const optionalCols = [...spec.optional];
+          while (true) {
+            const cols = [...spec.required, ...optionalCols];
+            try {
+              return await customQueryRows<Row>(
+                this.dbPath,
+                `SELECT ${cols.join(", ")} FROM ${spec.table}`,
+              );
+            } catch (error) {
+              if (spec.optionalTable && isMissingTable(error)) return [];
+              const missing = missingColumnName(error);
+              if (missing) {
+                const optIndex = optionalCols.indexOf(missing);
+                if (optIndex >= 0) {
+                  optionalCols.splice(optIndex, 1);
+                  continue;
+                }
+              }
+              throw error;
+            }
           }
         };
-        return {
-          threads: await readTable("chat_threads", `id AS ${REQUIRED_ID}`),
-          messages: await readTable(
-            "chat_messages",
-            `thread_id AS ${REQUIRED_THREAD_ID}, message AS ${REQUIRED_MESSAGE}`,
-          ),
-          usage: await readTable(
-            "usage_records",
-            `thread_id AS ${REQUIRED_THREAD_ID}`,
-          ),
-          auxUsage: await readTable(
-            "aux_usage_records",
-            `thread_id AS ${REQUIRED_THREAD_ID}`,
-            true,
-          ),
-          workspaces: await readTable(
-            "workspaces",
-            `id AS ${REQUIRED_ID}, path AS ${REQUIRED_MESSAGE}`,
-            true,
-          ),
-        };
-      };
-      const customQueryRows = this.customQueryRows;
-      ({ threads, messages, usage, auxUsage, workspaces } = customQueryRows
-        ? await readAll((sql) => customQueryRows(this.dbPath, sql))
-        : await withSqliteReadonlySession(this.dbPath, (session) =>
-            readAll((sql) => session.query(sql)),
-          ));
+        threads = await readCustomTable(ALMA_TABLES.chat_threads);
+        messages = await readCustomTable(ALMA_TABLES.chat_messages);
+        usage = await readCustomTable(ALMA_TABLES.usage_records);
+        auxUsage = await readCustomTable(ALMA_TABLES.aux_usage_records);
+        workspaces = await readCustomTable(ALMA_TABLES.workspaces);
+      } else {
+        ({ threads, messages, usage, auxUsage, workspaces } =
+          await withSqliteReadonlySession(this.dbPath, (session) => {
+            const readSessionTable = (spec: AlmaTableSpec): Row[] => {
+              const info = session.query<Row>(
+                `PRAGMA table_info(${spec.table})`,
+              );
+              const available = new Set(
+                info.map((col) => text(col.name)).filter(Boolean),
+              );
+              if (available.size === 0) {
+                if (spec.optionalTable) return [];
+                throw new Error(`no such table: ${spec.table}`);
+              }
+              for (const requiredCol of spec.required) {
+                if (!available.has(requiredCol)) {
+                  throw new Error(`no such column: ${requiredCol}`);
+                }
+              }
+              const cols = [
+                ...spec.required,
+                ...spec.optional.filter((col) => available.has(col)),
+              ];
+              return session.query<Row>(
+                `SELECT ${cols.join(", ")} FROM ${spec.table}`,
+              );
+            };
+            return {
+              threads: readSessionTable(ALMA_TABLES.chat_threads),
+              messages: readSessionTable(ALMA_TABLES.chat_messages),
+              usage: readSessionTable(ALMA_TABLES.usage_records),
+              auxUsage: readSessionTable(ALMA_TABLES.aux_usage_records),
+              workspaces: readSessionTable(ALMA_TABLES.workspaces),
+            };
+          }));
+      }
     } catch (error) {
       process.stderr.write(
         `warn: alma sqlite parse failed (${(error as Error).message})\n`,
@@ -257,11 +329,11 @@ export class AlmaParser implements IParser {
       if (!threadId || excluded.has(threadId)) continue;
       const thread = threadById.get(threadId);
       const timestamp =
-        toTimestamp(row.timestamp) ??
-        toTimestamp(row.created_at) ??
-        toTimestamp(row.updated_at) ??
-        toTimestamp(thread?.updated_at) ??
-        toTimestamp(thread?.created_at);
+        safeTimestamp(row.timestamp) ??
+        safeTimestamp(row.created_at) ??
+        safeTimestamp(row.updated_at) ??
+        safeTimestamp(thread?.updated_at) ??
+        safeTimestamp(thread?.created_at);
       if (!timestamp) continue;
 
       const rawMessage = text(row.message);
@@ -328,18 +400,26 @@ export class AlmaParser implements IParser {
         }
         const thread = threadId ? threadById.get(threadId) : undefined;
         const timestamp =
-          toTimestamp(row.timestamp) ??
-          toTimestamp(row.created_at) ??
-          toTimestamp(row.date) ??
-          toTimestamp(thread?.updated_at) ??
-          toTimestamp(thread?.created_at) ??
-          toTimestamp(lastMessageAt.get(threadId));
+          safeTimestamp(row.timestamp) ??
+          safeTimestamp(row.created_at) ??
+          safeTimestamp(row.date) ??
+          safeTimestamp(thread?.updated_at) ??
+          safeTimestamp(thread?.created_at) ??
+          safeTimestamp(lastMessageAt.get(threadId));
         if (!timestamp) continue;
 
-        const input = tokenCount(row.input_tokens);
-        const cachedTokens = tokenCount(row.cached_input_tokens);
-        const cacheCreationTokens = tokenCount(row.cache_write_input_tokens);
-        const outputTokens = tokenCount(row.output_tokens);
+        const input = safeTokenCount(row.input_tokens);
+        const cachedTokens = safeTokenCount(row.cached_input_tokens);
+        const cacheCreationTokens = safeTokenCount(
+          row.cache_write_input_tokens,
+        );
+        const outputTokens = safeTokenCount(row.output_tokens);
+        // Alma's input includes both cache categories; output normally already
+        // includes reasoning, so only surface reasoning_tokens exceeding output.
+        const reasoningTokens = Math.max(
+          0,
+          safeTokenCount(row.reasoning_tokens) - outputTokens,
+        );
         const entry: TokenUsageEntry = {
           sessionId: threadId || undefined,
           source: TOOL_ID,
@@ -348,17 +428,16 @@ export class AlmaParser implements IParser {
             workspacePaths.get(idText(thread?.workspace_id)),
           ),
           timestamp,
-          // Alma's input includes both cache categories; output already
-          // includes reasoning, so no separate reasoning counter is added.
           inputTokens: Math.max(0, input - cachedTokens - cacheCreationTokens),
           outputTokens,
-          reasoningTokens: 0,
+          reasoningTokens,
           cachedTokens,
           cacheCreationTokens,
         };
         if (
           entry.inputTokens +
             entry.outputTokens +
+            entry.reasoningTokens +
             entry.cachedTokens +
             (entry.cacheCreationTokens ?? 0) ===
           0

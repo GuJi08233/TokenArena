@@ -35,6 +35,8 @@ const SQLITE_HEADER_BYTES = 100;
 const SQLITE_WAL_HEADER_BYTES = 32;
 /** Tail bytes of a WAL file (captures the latest committed frame checksums). */
 const SQLITE_WAL_TAIL_BYTES = 64;
+/** Leading bytes of a SQLite `-shm` WAL-index file (detects post-checkpoint frame reuse). */
+const SQLITE_SHM_HEADER_BYTES = 128;
 
 type CacheEnvelope = {
   formatVersion: number;
@@ -198,6 +200,32 @@ function updateSqliteDbsHash(
         return false;
       }
       hash.update("wal:absent\u0000");
+    }
+
+    // Include the leading bytes of the `-shm` WAL-index file when present to
+    // detect post-checkpoint WAL frame reuse that leaves `-wal` size/tail unchanged.
+    const shmPath = `${dbPath}-shm`;
+    try {
+      const shmStats = statSync(shmPath);
+      if (now - shmStats.mtimeMs < SETTLE_MS) {
+        return false;
+      }
+      const shmHeader = readFileSlice(
+        shmPath,
+        0,
+        Math.min(shmStats.size, SQLITE_SHM_HEADER_BYTES),
+      );
+      if (!shmHeader) {
+        return false;
+      }
+      hash.update(`shm:${shmStats.mtimeMs}\u0000${shmStats.size}\u0000`);
+      hash.update(shmHeader);
+      hash.update("\u0000");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        return false;
+      }
+      hash.update("shm:absent\u0000");
     }
   }
 
@@ -522,6 +550,7 @@ export function filterRetainedRawEntries(
 export function loadCachedRawEntries(
   toolId: string,
   fingerprint: string | null,
+  now = Date.now(),
 ): CachedRequestEntry[] | null {
   if (!fingerprint) {
     return null;
@@ -538,7 +567,7 @@ export function loadCachedRawEntries(
     ) {
       return null;
     }
-    return envelope.entries;
+    return filterRetainedRawEntries(envelope.entries, now);
   } catch {
     return null;
   }

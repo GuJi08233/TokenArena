@@ -43,6 +43,45 @@ export function ensurePrivateDir(path: string) {
   restrictToOwner(path);
 }
 
+const WINDOWS_RENAME_RETRY_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+const WINDOWS_RENAME_RETRY_DELAYS_MS = [10, 25, 50, 100, 200] as const;
+
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+export function renameFileWithRetry(
+  src: string,
+  dest: string,
+  options: {
+    currentPlatform?: NodeJS.Platform;
+    rename?: (oldPath: string, newPath: string) => void;
+    sleep?: (ms: number) => void;
+  } = {},
+): void {
+  const currentPlatform = options.currentPlatform ?? process.platform;
+  const rename = options.rename ?? renameSync;
+  const sleep = options.sleep ?? sleepSync;
+
+  for (let attempt = 0; ; attempt++) {
+    try {
+      rename(src, dest);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code ?? "";
+      const delay = WINDOWS_RENAME_RETRY_DELAYS_MS[attempt];
+      if (
+        currentPlatform !== "win32" ||
+        !WINDOWS_RENAME_RETRY_CODES.has(code) ||
+        delay === undefined
+      ) {
+        throw error;
+      }
+      sleep(delay);
+    }
+  }
+}
+
 /**
  * Write a file readable by its owner only.
  *
@@ -60,7 +99,7 @@ export function writePrivateFile(path: string, content: string) {
   });
 
   try {
-    renameSync(temporaryPath, path);
+    renameFileWithRetry(temporaryPath, path);
   } catch (error) {
     rmSync(temporaryPath, { force: true });
     throw error;

@@ -6,20 +6,24 @@ import {
   resolveBuddyProjectsDir,
 } from "./shared/buddy-session";
 
-const DEFAULT_CONFIG_DIR = join(homedir(), ".workbuddy");
-
 export function getWorkBuddyProjectsDir(
   env: NodeJS.ProcessEnv = process.env,
 ): string {
-  return resolveBuddyProjectsDir(env.WORKBUDDY_CONFIG_DIR, DEFAULT_CONFIG_DIR);
+  return resolveBuddyProjectsDir(
+    env.WORKBUDDY_CONFIG_DIR,
+    join(homedir(), ".workbuddy"),
+  );
 }
 
 export class WorkBuddyParser extends BuddySessionParser {
-  constructor(projectsDir = getWorkBuddyProjectsDir()) {
+  constructor(projectsDir?: string) {
     super({
       id: "workbuddy",
       name: "WorkBuddy",
-      projectsDir,
+      projectsDir:
+        projectsDir !== undefined
+          ? projectsDir
+          : () => getWorkBuddyProjectsDir(),
       mode: "workbuddy",
     });
   }

@@ -579,4 +579,123 @@ describe("ZCodeParser", () => {
     expect(legacyResult.sessions[0]?.project).toBe("Legacy");
     expect(legacyQueries.some((q) => q.includes("parent_id"))).toBe(true);
   });
+
+  it("projects json_extract in MESSAGE_QUERY, falls back when dataTimeCreated is null/0, and rejects null/0 startedAt", async () => {
+    const dataDir = makeTempDir("tokenarena-zcode-null-ts-");
+    const dbPath = join(dataDir, "db.sqlite");
+    writeFileSync(dbPath, "", "utf-8");
+
+    let messageQuery = "";
+    const parser = new ZCodeParser({
+      dbPath,
+      queryRows: async <TRow>(_targetDbPath: string, query: string) => {
+        if (query.includes("FROM model_usage")) {
+          return [
+            {
+              sessionId: "sess-1",
+              directory: "/work/repo",
+              model: "gpt-5.5",
+              startedAt: null,
+              inputTokens: 100,
+              outputTokens: 50,
+            },
+            {
+              sessionId: "sess-1",
+              directory: "/work/repo",
+              model: "gpt-5.5",
+              startedAt: 0,
+              inputTokens: 100,
+              outputTokens: 50,
+            },
+            {
+              sessionId: "sess-1",
+              directory: "/work/repo",
+              model: "gpt-5.5",
+              startedAt: 1782022744909,
+              inputTokens: 80,
+              outputTokens: 20,
+              reasoningTokens: 0,
+              cacheReadInputTokens: 0,
+              cacheCreationInputTokens: 0,
+            },
+          ] as TRow[];
+        }
+        if (query.includes("FROM session")) {
+          return [
+            {
+              id: "sess-1",
+              directory: "/work/repo",
+              timeCreated: null,
+              timeUpdated: "",
+            },
+          ] as TRow[];
+        }
+        if (query.includes("FROM message")) {
+          messageQuery = query;
+          return [
+            {
+              sessionId: "sess-1",
+              timeCreated: 1782022744898,
+              role: "user",
+              dataTimeCreated: null,
+            },
+            {
+              sessionId: "sess-1",
+              timeCreated: 1782022754898,
+              role: "assistant",
+              dataTimeCreated: "",
+            },
+          ] as TRow[];
+        }
+        return [];
+      },
+    });
+
+    const result = await parser.parse();
+    expect(messageQuery).toContain("json_extract(data, '$.role') as role");
+    expect(messageQuery).toContain(
+      "json_extract(data, '$.time.created') as dataTimeCreated",
+    );
+    expect(messageQuery).not.toMatch(/,\s*data\s+FROM message/);
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]?.totalTokens).toBe(100);
+    expect(result.sessions).toHaveLength(1);
+    expect(result.sessions[0]).toMatchObject({
+      firstMessageAt: new Date(1782022744898).toISOString(),
+      lastMessageAt: new Date(1782022754898).toISOString(),
+      durationSeconds: 10,
+      messageCount: 2,
+      userMessageCount: 1,
+    });
+  });
+
+  it("marks incomplete when session queries fail with busy/buffer errors rather than missing tables", async () => {
+    const dataDir = makeTempDir("tokenarena-zcode-busy-");
+    const dbPath = join(dataDir, "db.sqlite");
+    writeFileSync(dbPath, "", "utf-8");
+
+    const parser = new ZCodeParser({
+      dbPath,
+      queryRows: async <TRow>(_targetDbPath: string, query: string) => {
+        if (query.includes("FROM model_usage")) {
+          return [
+            {
+              sessionId: "sess-1",
+              directory: "/work/repo",
+              model: "gpt-5.5",
+              startedAt: 1782022744909,
+              inputTokens: 10,
+              outputTokens: 20,
+            },
+          ] as TRow[];
+        }
+        throw new Error("SQLITE_BUSY: database is locked");
+      },
+    });
+
+    const result = await parser.parse();
+    expect(result.incomplete).toBe(true);
+    expect(result.sessions).toEqual([]);
+    expect(result.buckets).toHaveLength(1);
+  });
 });

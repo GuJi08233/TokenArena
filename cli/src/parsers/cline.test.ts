@@ -548,5 +548,146 @@ describe("uncachedClineInputTokens", () => {
         apiProtocol: "anthropic",
       }),
     ).toBe(1_000);
+    expect(
+      uncachedClineInputTokens({
+        tokensIn: 1_000,
+        cacheWrites: 0,
+        cacheReads: 400,
+        model: "claude-sonnet-4-5",
+      }),
+    ).toBe(1_000);
+    expect(
+      uncachedClineInputTokens({
+        tokensIn: 1_000,
+        cacheWrites: 0,
+        cacheReads: 400,
+        apiProtocol: "openai",
+        model: "claude-sonnet-4-5",
+      }),
+    ).toBe(600);
+  });
+
+  it("deduplicates tasks across hosts, filters non-human ask subtypes, ignores invalid timestamps, and marks corrupt JSON partial", async () => {
+    const cursorExtDir = join(
+      homedir(),
+      "Library",
+      "Application Support",
+      "Cursor",
+      "User",
+      "globalStorage",
+      EXTENSION_ID,
+    );
+    setupExtDir();
+    directoryPaths.add(cursorExtDir);
+
+    const ts = new Date("2025-05-10T12:00:00.000Z").getTime();
+    const sharedTask = "shared-task-1";
+
+    addFile(
+      join(extDir, "state", "taskHistory.json"),
+      JSON.stringify([
+        {
+          id: sharedTask,
+          cwdOnTaskInitialization: "C:\\work\\win-repo\\",
+          modelId: "claude-sonnet-4",
+        },
+        { id: "corrupt-task", modelId: "claude-sonnet-4" },
+      ]),
+    );
+    addFile(
+      join(extDir, "tasks", sharedTask, "ui_messages.json"),
+      JSON.stringify([
+        {
+          type: "say",
+          say: "api_req_started",
+          ts,
+          text: JSON.stringify({
+            tokensIn: 100,
+            tokensOut: 50,
+            cacheWrites: 0,
+            cacheReads: 0,
+          }),
+        },
+      ]),
+    );
+    addFile(
+      join(extDir, "tasks", "corrupt-task", "ui_messages.json"),
+      "{not valid json",
+    );
+
+    // Cursor host has a larger/newer copy of the same taskId with non-human ask subtypes & invalid timestamps
+    addFile(
+      join(cursorExtDir, "state", "taskHistory.json"),
+      JSON.stringify([
+        {
+          id: sharedTask,
+          cwdOnTaskInitialization: "C:\\work\\win-repo\\",
+          modelId: "claude-sonnet-4",
+        },
+      ]),
+    );
+    addFile(
+      join(cursorExtDir, "tasks", sharedTask, "ui_messages.json"),
+      JSON.stringify([
+        { type: "ask", ask: "followup", ts: ts - 2000, text: "real user" },
+        { type: "ask", ask: "command", ts: ts - 1500, text: "npm test" },
+        { type: "ask", ask: "tool", ts: ts - 1000, text: "read_file" },
+        { type: "ask", ask: "api_req_failed", ts: ts - 500, text: "retry" },
+        { type: "ask", ask: "use_mcp_server", ts: ts - 200, text: "mcp" },
+        // Invalid timestamps must not crash or create 1970-01-01
+        {
+          type: "say",
+          say: "api_req_started",
+          ts: 0,
+          text: JSON.stringify({ tokensIn: 999, tokensOut: 999 }),
+        },
+        {
+          type: "say",
+          say: "api_req_started",
+          ts: 1e20,
+          text: JSON.stringify({ tokensIn: 999, tokensOut: 999 }),
+        },
+        {
+          type: "say",
+          say: "api_req_started",
+          ts,
+          text: JSON.stringify({
+            tokensIn: 100,
+            tokensOut: 50,
+            cacheWrites: 0,
+            cacheReads: 0,
+          }),
+        },
+        {
+          type: "say",
+          say: "api_req_started",
+          ts: ts + 1000,
+          text: JSON.stringify({
+            tokensIn: 200,
+            tokensOut: 100,
+            cacheWrites: 0,
+            cacheReads: 0,
+          }),
+        },
+      ]),
+    );
+
+    const parser = await getParser();
+    const result = await parser.parse();
+
+    expect(result.partial).toBe(true);
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]).toMatchObject({
+      project: "win-repo",
+      inputTokens: 300,
+      outputTokens: 150,
+      totalTokens: 450,
+    });
+    expect(result.sessions).toHaveLength(1);
+    expect(result.sessions[0]).toMatchObject({
+      userMessageCount: 1,
+      messageCount: 3,
+      totalTokens: 450,
+    });
   });
 });

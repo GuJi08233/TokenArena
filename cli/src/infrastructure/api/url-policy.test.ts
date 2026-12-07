@@ -41,4 +41,37 @@ describe("getInsecureApiUrlReason", () => {
     );
     expect(getInsecureApiUrlReason("not a url")).toContain("Invalid API URL");
   });
+
+  it("rejects query strings, fragments, userinfo, and control characters", () => {
+    expect(getInsecureApiUrlReason("https://example.com?a=1&calc")).toContain(
+      "query string",
+    );
+    expect(getInsecureApiUrlReason("https://example.com/?")).toContain(
+      "query string",
+    );
+    expect(getInsecureApiUrlReason("https://example.com#section")).toContain(
+      "fragment",
+    );
+    expect(getInsecureApiUrlReason("https://example.com/#")).toContain(
+      "fragment",
+    );
+    expect(getInsecureApiUrlReason("https://user:pass@example.com")).toContain(
+      "credentials",
+    );
+    expect(getInsecureApiUrlReason("https://user@example.com")).toContain(
+      "credentials",
+    );
+    expect(getInsecureApiUrlReason("https://@example.com")).toContain(
+      "credentials",
+    );
+    expect(getInsecureApiUrlReason("https://example.com\r\n")).toContain(
+      "control characters",
+    );
+    expect(getInsecureApiUrlReason("https://example.com/\u0000")).toContain(
+      "control characters",
+    );
+    expect(getInsecureApiUrlReason("https://example.com/\tfoo")).toContain(
+      "control characters",
+    );
+  });
 });

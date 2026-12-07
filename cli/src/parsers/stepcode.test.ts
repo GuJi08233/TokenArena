@@ -332,4 +332,102 @@ describe("StepCodeParser", () => {
       totalTokens: 15,
     });
   });
+
+  it("returns unknown for top-level session files and matches Windows drive prefixes case-insensitively", () => {
+    expect(
+      extractStepCodeProjectFromDir(
+        "/tmp/sessions/session-1.jsonl",
+        "/tmp/sessions",
+      ),
+    ).toBe("unknown");
+    expect(
+      extractStepCodeProjectFromDir(
+        "C:\\Sessions\\%2Fwork%2FStepDemo\\session.jsonl",
+        "c:\\sessions\\",
+      ),
+    ).toBe("StepDemo");
+  });
+
+  it("normalizes Unix-second timestamps, rejects <= 0 timestamps, strips UTF-8 BOM, and deduplicates forked user/zero-usage events", async () => {
+    const sessionsDir = makeTempDir("tokenarena-stepcode-hardened-");
+    const projectDir = join(sessionsDir, "workspace-step-demo");
+    mkdirSync(projectDir, { recursive: true });
+    const tsSeconds = Math.floor(Date.parse("2026-12-01T12:00:05.000Z") / 1000);
+
+    const sharedRows = [
+      {
+        type: "message",
+        id: "user-shared",
+        timestamp: tsSeconds,
+        message: { role: "user", content: "hi" },
+      },
+      {
+        type: "message",
+        id: "assistant-zero",
+        timestamp: tsSeconds + 1,
+        message: {
+          role: "assistant",
+          usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        },
+      },
+      {
+        type: "message",
+        id: "assistant-billed",
+        timestamp: tsSeconds + 2,
+        message: {
+          role: "assistant",
+          model: "step-5",
+          usage: { input: 20, output: 5 },
+        },
+      },
+    ];
+
+    writeFileSync(
+      join(projectDir, "orig.jsonl"),
+      `\uFEFF${[
+        {
+          type: "session",
+          id: "orig",
+          cwd: "/work/step-demo",
+          timestamp: 0,
+        },
+        ...sharedRows,
+      ]
+        .map((r) => JSON.stringify(r))
+        .join("\n")}`,
+    );
+
+    // Forked file copies shared user, zero-usage assistant, and billed assistant rows
+    writeFileSync(
+      join(projectDir, "fork.jsonl"),
+      [
+        {
+          type: "session",
+          id: "fork",
+          cwd: "/work/step-demo",
+          timestamp: -1,
+        },
+        ...sharedRows,
+      ]
+        .map((r) => JSON.stringify(r))
+        .join("\n"),
+    );
+
+    const result = await new StepCodeParser(sessionsDir).parse();
+    expect(result.partial).toBeUndefined();
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]).toMatchObject({
+      bucketStart: "2026-12-01T12:00:00.000Z",
+      inputTokens: 20,
+      outputTokens: 5,
+      totalTokens: 25,
+    });
+    // Fork must NOT produce a phantom 0-token session or duplicate user/zero-usage messages
+    expect(result.sessions).toHaveLength(1);
+    expect(result.sessions[0]).toMatchObject({
+      userMessageCount: 1,
+      messageCount: 3,
+      totalTokens: 25,
+    });
+  });
 });

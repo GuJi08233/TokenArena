@@ -137,9 +137,91 @@ describe("runtime/lock", () => {
     const written = JSON.parse(readFileSync(lockPath, "utf-8")) as {
       startedAt?: string;
       source?: string;
+      token?: string;
     };
     expect(written.startedAt).toBeTruthy();
     expect(written.source).toBe("desktop");
+    expect(typeof written.token).toBe("string");
     lock?.release();
+  });
+
+  it("does not allow a previous holder's release() to unlink a lock reclaimed by another owner", async () => {
+    const tmp = makeTempDir("ta-lock-");
+    process.env.XDG_RUNTIME_DIR = tmp;
+    process.env.XDG_STATE_HOME = tmp;
+    const { getSyncLockPath } = await import("./paths");
+    const { SYNC_LOCK_TIMEOUT_MS, tryAcquireSyncLock } = await importLock();
+    const { existsSync, readFileSync } = await import("node:fs");
+    const lockPath = getSyncLockPath();
+
+    const lock1 = tryAcquireSyncLock("manual");
+    expect(lock1).not.toBeNull();
+
+    // Simulate lock1 expiring so lock2 can legitimately reclaim it.
+    const originalMeta = JSON.parse(readFileSync(lockPath, "utf-8")) as {
+      token: string;
+    };
+    const expiredAt = new Date(
+      Date.now() - SYNC_LOCK_TIMEOUT_MS - 5_000,
+    ).toISOString();
+    writeFileSync(
+      lockPath,
+      JSON.stringify({
+        createdAt: expiredAt,
+        startedAt: expiredAt,
+        pid: process.pid,
+        source: "manual",
+        token: originalMeta.token,
+      }),
+    );
+
+    const lock2 = tryAcquireSyncLock("daemon");
+    expect(lock2).not.toBeNull();
+    const reclaimedMeta = JSON.parse(readFileSync(lockPath, "utf-8")) as {
+      token: string;
+    };
+    expect(reclaimedMeta.token).not.toBe(originalMeta.token);
+
+    // Late release by lock1 MUST NOT delete lock2's lockfile!
+    lock1?.release();
+    expect(existsSync(lockPath)).toBe(true);
+    expect(tryAcquireSyncLock("desktop")).toBeNull();
+
+    lock2?.release();
+    expect(existsSync(lockPath)).toBe(false);
+  });
+
+  it("treats non-positive or non-integer PIDs as invalid stale locks without signaling process groups", async () => {
+    const tmp = makeTempDir("ta-lock-");
+    process.env.XDG_RUNTIME_DIR = tmp;
+    process.env.XDG_STATE_HOME = tmp;
+    const { getSyncLockPath } = await import("./paths");
+    const { describeExistingSyncLock, tryAcquireSyncLock } = await importLock();
+    const { mkdirSync } = await import("node:fs");
+    const lockPath = getSyncLockPath();
+    mkdirSync(join(tmp, "tokenarena"), { recursive: true });
+
+    const killSpy = vi.spyOn(process, "kill");
+    try {
+      for (const badPid of [0, -1, 1.5, Number.NaN]) {
+        writeFileSync(
+          lockPath,
+          JSON.stringify({
+            createdAt: new Date().toISOString(),
+            startedAt: new Date().toISOString(),
+            pid: badPid,
+            source: "manual",
+            token: "stale-token",
+          }),
+        );
+        expect(describeExistingSyncLock()).toBeNull();
+        const lock = tryAcquireSyncLock("daemon");
+        expect(lock).not.toBeNull();
+        lock?.release();
+      }
+      expect(killSpy).not.toHaveBeenCalled();
+    } finally {
+      killSpy.mockRestore();
+    }
   });
 });

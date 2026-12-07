@@ -430,4 +430,139 @@ describe("OpenCodeParser", () => {
     const parser = new OpenCodeParser(() => [missing]);
     expect(parser.isInstalled()).toBe(false);
   });
+
+  it("ignores SQLite rows with NULL/zero created and queries COALESCE($.time.created, $.created)", async () => {
+    const root = makeTempDir("tokenarena-opencode-null-created-");
+    writeFileSync(join(root, "opencode.db"), "");
+
+    let seenQuery = "";
+    const parser = new OpenCodeParser(
+      () => [root],
+      async (_path, query) => {
+        seenQuery = query;
+        return [
+          {
+            messageId: "m-null",
+            sessionID: "ses-1",
+            role: "assistant",
+            created: null,
+            modelID: "gpt-5",
+            rootPath: "C:\\Users\\Dev\\MyRepo\\",
+            tokens: JSON.stringify({ input: 500, output: 100 }),
+          },
+          {
+            messageId: "m-zero",
+            sessionID: "ses-1",
+            role: "assistant",
+            created: 0,
+            modelID: "gpt-5",
+            rootPath: "C:\\Users\\Dev\\MyRepo\\",
+            tokens: JSON.stringify({ input: 500, output: 100 }),
+          },
+          {
+            messageId: "m-ok",
+            sessionID: "ses-1",
+            role: "assistant",
+            created: 1768471200000,
+            modelID: "gpt-5",
+            rootPath: "C:\\Users\\Dev\\MyRepo\\",
+            tokens: JSON.stringify({ input: 100, output: 20 }),
+          },
+        ];
+      },
+    );
+
+    const result = await parser.parse();
+    expect(seenQuery).toContain(
+      "COALESCE(json_extract(m.data, '$.time.created'), json_extract(m.data, '$.created')) as created",
+    );
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]).toMatchObject({
+      project: "MyRepo",
+      totalTokens: 120,
+    });
+    expect(result.sessions).toHaveLength(1);
+    expect(result.sessions[0]?.firstMessageAt).not.toContain("1970-01-01");
+  });
+
+  it("merges same-session messages split across multiple roots into a single session and bucket", async () => {
+    const rootA = makeTempDir("tokenarena-opencode-root-a-");
+    const rootB = makeTempDir("tokenarena-opencode-root-b-");
+    const dirA = join(rootA, "storage", "message", "ses_split");
+    const dirB = join(rootB, "storage", "message", "ses_split");
+    mkdirSync(dirA, { recursive: true });
+    mkdirSync(dirB, { recursive: true });
+
+    writeFileSync(
+      join(dirA, "m1.json"),
+      JSON.stringify({
+        id: "m1",
+        sessionID: "ses_split",
+        role: "user",
+        time: { created: 1768471200000 },
+        path: { root: "/work/shared" },
+      }),
+    );
+    writeFileSync(
+      join(dirA, "m2.json"),
+      JSON.stringify({
+        id: "m2",
+        sessionID: "ses_split",
+        role: "assistant",
+        modelID: "gpt-5",
+        time: { created: 1768471205000 },
+        path: { root: "/work/shared" },
+        tokens: { input: 100, output: 25 },
+      }),
+    );
+    writeFileSync(
+      join(dirB, "m3.json"),
+      JSON.stringify({
+        id: "m3",
+        sessionID: "ses_split",
+        role: "assistant",
+        modelID: "gpt-5",
+        time: { created: 1768471215000 },
+        path: { root: "/work/shared" },
+        tokens: { input: 50, output: 15 },
+      }),
+    );
+
+    const result = await new OpenCodeParser(() => [rootA, rootB]).parse();
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]).toMatchObject({
+      inputTokens: 150,
+      outputTokens: 40,
+      totalTokens: 190,
+    });
+    expect(result.sessions).toHaveLength(1);
+    expect(result.sessions[0]).toMatchObject({
+      messageCount: 3,
+      userMessageCount: 1,
+      durationSeconds: 15,
+      totalTokens: 190,
+    });
+  });
+
+  it("propagates partial when JSON message files are corrupt", async () => {
+    const root = makeTempDir("tokenarena-opencode-corrupt-");
+    const dir = join(root, "storage", "message", "ses_corrupt");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "bad.json"), "{broken json");
+    writeFileSync(
+      join(dir, "good.json"),
+      JSON.stringify({
+        id: "good",
+        role: "assistant",
+        modelID: "gpt-5",
+        time: { created: 1768471200000 },
+        tokens: { input: 10, output: 5 },
+      }),
+    );
+
+    const result = await new OpenCodeParser(() => [root]).parse();
+    expect(result.partial).toBe(true);
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]?.totalTokens).toBe(15);
+  });
 });

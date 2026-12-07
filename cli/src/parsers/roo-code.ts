@@ -1,6 +1,12 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import {
+  existsSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { aggregateToBuckets } from "../domain/aggregator";
 import { extractSessions } from "../domain/session-extractor";
 import type {
@@ -8,8 +14,13 @@ import type {
   SessionEvent,
   TokenUsageEntry,
 } from "../domain/types";
-import { trimTrailingSeparators } from "../infrastructure/fs/utils";
 import { registerParser } from "./registry";
+import {
+  extractProjectLeaf,
+  safeTimestamp,
+  safeTokenCount,
+  stripUtf8Bom,
+} from "./shared/parsing-utils";
 import type { IParser, ToolDefinition } from "./types";
 
 const EXTENSION_ID = "rooveterinaryinc.roo-cline";
@@ -46,30 +57,69 @@ function getHostRoots(): string[] {
 
 function findExtensionDirs(): string[] {
   const dirs: string[] = [];
+  const seenRealPaths = new Set<string>();
   for (const root of getHostRoots()) {
     const ext = join(root, "User", "globalStorage", EXTENSION_ID);
     try {
-      if (statSync(ext).isDirectory()) dirs.push(ext);
+      if (!statSync(ext).isDirectory()) continue;
     } catch {
       // not installed in this host; skip
+      continue;
     }
+    let canonical = ext;
+    try {
+      canonical = realpathSync(ext);
+    } catch {
+      // Keep original path if realpath fails (e.g., virtual/mocked fs).
+    }
+    if (seenRealPaths.has(canonical)) continue;
+    seenRealPaths.add(canonical);
+    dirs.push(ext);
   }
   return dirs;
 }
 
-function readJsonSafe<T>(path: string): T | null {
+type JsonReadResult<T> =
+  | { status: "ok"; data: T; rawLength: number }
+  | { status: "missing" }
+  | { status: "corrupt" };
+
+function isMissingFsError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  if (code === "ENOENT" || code === "ENOTDIR") return true;
+  const message = error instanceof Error ? error.message : String(error);
+  return message.includes("ENOENT") || message.includes("ENOTDIR");
+}
+
+function readJsonFile<T>(path: string): JsonReadResult<T> {
+  let raw: string;
   try {
-    return JSON.parse(readFileSync(path, "utf-8")) as T;
+    raw = readFileSync(path, "utf-8");
+  } catch (error) {
+    return isMissingFsError(error)
+      ? { status: "missing" }
+      : { status: "corrupt" };
+  }
+  try {
+    return {
+      status: "ok",
+      data: JSON.parse(stripUtf8Bom(raw)) as T,
+      rawLength: raw.length,
+    };
   } catch {
-    return null;
+    return { status: "corrupt" };
   }
 }
 
-function projectFromPath(absPath: string | undefined): string {
-  if (!absPath || typeof absPath !== "string") return "unknown";
-  const trimmed = trimTrailingSeparators(absPath, "\\/");
-  const name = basename(trimmed);
-  return name || "unknown";
+function isSafeTaskId(taskId: string): boolean {
+  return (
+    taskId.length > 0 &&
+    taskId !== "." &&
+    taskId !== ".." &&
+    !taskId.includes("/") &&
+    !taskId.includes("\\") &&
+    !taskId.includes("..")
+  );
 }
 
 interface HistoryItem {
@@ -81,9 +131,18 @@ interface HistoryItem {
 interface UiMessage {
   type?: string;
   say?: string;
-  ts?: number;
+  ts?: unknown;
   text?: string;
   apiProtocol?: string;
+}
+
+interface TaskCandidate {
+  taskId: string;
+  project: string;
+  fallbackModel: string;
+  messages: UiMessage[];
+  mtimeMs: number;
+  size: number;
 }
 
 /**
@@ -115,19 +174,35 @@ export function uncachedInputTokens(input: {
   return input.tokensIn - input.cacheReads;
 }
 
-function readHistoryItems(extDir: string): HistoryItem[] {
+function readHistoryItems(extDir: string): {
+  items: HistoryItem[];
+  partial: boolean;
+} {
   const tasksDir = join(extDir, "tasks");
-  const index = readJsonSafe<{ entries?: HistoryItem[] }>(
+  let partial = false;
+
+  const indexResult = readJsonFile<{ entries?: HistoryItem[] }>(
     join(tasksDir, "_index.json"),
   );
-  if (index?.entries && Array.isArray(index.entries)) return index.entries;
+  if (indexResult.status === "corrupt") {
+    partial = true;
+  } else if (
+    indexResult.status === "ok" &&
+    Array.isArray(indexResult.data?.entries) &&
+    indexResult.data.entries.length > 0
+  ) {
+    return { items: indexResult.data.entries, partial };
+  }
 
   const items: HistoryItem[] = [];
   let names: import("node:fs").Dirent[];
   try {
     names = readdirSync(tasksDir, { withFileTypes: true });
-  } catch {
-    return items;
+  } catch (error) {
+    if (!isMissingFsError(error)) {
+      partial = true;
+    }
+    return { items, partial };
   }
   for (const entry of names) {
     if (
@@ -136,12 +211,37 @@ function readHistoryItems(extDir: string): HistoryItem[] {
       entry.name.startsWith(".")
     )
       continue;
-    const item = readJsonSafe<HistoryItem>(
+    const itemResult = readJsonFile<HistoryItem>(
       join(tasksDir, entry.name, "history_item.json"),
     );
-    if (item && typeof item === "object") items.push(item);
+    if (itemResult.status === "corrupt") {
+      partial = true;
+    } else if (
+      itemResult.status === "ok" &&
+      itemResult.data &&
+      typeof itemResult.data === "object"
+    ) {
+      items.push(itemResult.data);
+    }
   }
-  return items;
+  return { items, partial };
+}
+
+function readFileStats(path: string): { mtimeMs: number; size: number } | null {
+  try {
+    const stat = statSync(path);
+    const mtimeMs =
+      typeof stat.mtimeMs === "number" && Number.isFinite(stat.mtimeMs)
+        ? stat.mtimeMs
+        : 0;
+    const size =
+      typeof stat.size === "number" && Number.isFinite(stat.size)
+        ? stat.size
+        : 0;
+    return { mtimeMs, size };
+  } catch {
+    return null;
+  }
 }
 
 const TOOL: ToolDefinition = {
@@ -159,92 +259,134 @@ class RooCodeParser implements IParser {
 
     const entries: TokenUsageEntry[] = [];
     const events: SessionEvent[] = [];
+    const tasksById = new Map<string, TaskCandidate>();
+    let partial = false;
 
     for (const extDir of extDirs) {
-      const items = readHistoryItems(extDir);
+      const historyResult = readHistoryItems(extDir);
+      if (historyResult.partial) partial = true;
+      const items = historyResult.items;
       if (!items.length) continue;
 
       for (const item of items) {
         if (!item || typeof item !== "object" || !item.id) continue;
-        const taskId = String(item.id);
-        const project = projectFromPath(item.workspace);
+        const taskId = String(item.id).trim();
+        if (!isSafeTaskId(taskId)) continue;
+
+        const project = extractProjectLeaf(item.workspace);
         const fallbackModel =
           (item.apiConfigName && String(item.apiConfigName).trim()) ||
           "roo-unknown";
 
-        const messages = readJsonSafe<UiMessage[]>(
-          join(extDir, "tasks", taskId, "ui_messages.json"),
-        );
-        if (!Array.isArray(messages)) continue;
+        const uiPath = join(extDir, "tasks", taskId, "ui_messages.json");
+        const messagesResult = readJsonFile<UiMessage[]>(uiPath);
+        if (messagesResult.status === "corrupt") {
+          partial = true;
+          continue;
+        }
+        if (messagesResult.status === "missing") {
+          continue;
+        }
+        if (!Array.isArray(messagesResult.data)) {
+          partial = true;
+          continue;
+        }
 
-        for (const msg of messages) {
-          if (!msg || typeof msg !== "object") continue;
-          const ts = Number(msg.ts);
-          if (!Number.isFinite(ts)) continue;
-          const timestamp = new Date(ts);
+        const stats = readFileStats(uiPath);
+        const candidate: TaskCandidate = {
+          taskId,
+          project,
+          fallbackModel,
+          messages: messagesResult.data,
+          mtimeMs: stats?.mtimeMs ?? 0,
+          size: stats?.size || messagesResult.rawLength,
+        };
 
-          if (msg.type === "say" && msg.say === "api_req_started") {
-            let info: {
-              tokensIn?: number;
-              tokensOut?: number;
-              cacheWrites?: number;
-              cacheReads?: number;
-              model?: string;
-            } | null = null;
-            try {
-              info = JSON.parse(msg.text ?? "");
-            } catch {
-              // skip
-            }
-            if (!info) continue;
+        const existing = tasksById.get(taskId);
+        if (
+          !existing ||
+          candidate.mtimeMs > existing.mtimeMs ||
+          (candidate.mtimeMs === existing.mtimeMs &&
+            candidate.size > existing.size)
+        ) {
+          tasksById.set(taskId, candidate);
+        }
+      }
+    }
 
-            const tokensIn = Math.max(0, Number(info.tokensIn) || 0);
-            const outputTokens = Math.max(0, Number(info.tokensOut) || 0);
-            const cacheWrites = Math.max(0, Number(info.cacheWrites) || 0);
-            const cacheReads = Math.max(0, Number(info.cacheReads) || 0);
-            const inputTokens = uncachedInputTokens({
-              tokensIn,
-              cacheWrites,
-              cacheReads,
-              apiProtocol: msg.apiProtocol,
-            });
-            if (inputTokens + outputTokens + cacheWrites + cacheReads === 0)
-              continue;
+    for (const {
+      taskId,
+      project,
+      fallbackModel,
+      messages,
+    } of tasksById.values()) {
+      for (const msg of messages) {
+        if (!msg || typeof msg !== "object") continue;
+        const timestamp = safeTimestamp(msg.ts);
+        if (!timestamp) continue;
 
-            const model =
-              (info.model && String(info.model).trim()) || fallbackModel;
-
-            entries.push({
-              sessionId: taskId,
-              source: "roo-code",
-              model,
-              project,
-              timestamp,
-              inputTokens,
-              outputTokens,
-              reasoningTokens: 0,
-              cachedTokens: cacheReads,
-              cacheCreationTokens: cacheWrites,
-            });
-            events.push({
-              sessionId: taskId,
-              source: "roo-code",
-              project,
-              timestamp,
-              role: "assistant",
-            });
-          } else if (
-            msg.type === "ask" ||
-            (msg.type === "say" && msg.say === "user_feedback")
-          ) {
-            events.push({
-              sessionId: taskId,
-              source: "roo-code",
-              project,
-              timestamp,
-              role: "user",
-            });
+        if (msg.type === "say" && msg.say === "api_req_started") {
+          let info: {
+            tokensIn?: unknown;
+            tokensOut?: unknown;
+            cacheWrites?: unknown;
+            cacheReads?: unknown;
+            model?: unknown;
+          } | null = null;
+          try {
+            info = JSON.parse(msg.text ?? "");
+          } catch {
+            // skip
           }
+          if (!info || typeof info !== "object") continue;
+
+          const tokensIn = safeTokenCount(info.tokensIn);
+          const outputTokens = safeTokenCount(info.tokensOut);
+          const cacheWrites = safeTokenCount(info.cacheWrites);
+          const cacheReads = safeTokenCount(info.cacheReads);
+          const inputTokens = uncachedInputTokens({
+            tokensIn,
+            cacheWrites,
+            cacheReads,
+            apiProtocol: msg.apiProtocol,
+          });
+          if (inputTokens + outputTokens + cacheWrites + cacheReads === 0)
+            continue;
+
+          const model =
+            (typeof info.model === "string" && info.model.trim()) ||
+            fallbackModel;
+
+          entries.push({
+            sessionId: taskId,
+            source: "roo-code",
+            model,
+            project,
+            timestamp,
+            inputTokens,
+            outputTokens,
+            reasoningTokens: 0,
+            cachedTokens: cacheReads,
+            cacheCreationTokens: cacheWrites,
+          });
+          events.push({
+            sessionId: taskId,
+            source: "roo-code",
+            project,
+            timestamp,
+            role: "assistant",
+          });
+        } else if (
+          msg.type === "ask" ||
+          (msg.type === "say" && msg.say === "user_feedback")
+        ) {
+          events.push({
+            sessionId: taskId,
+            source: "roo-code",
+            project,
+            timestamp,
+            role: "user",
+          });
         }
       }
     }
@@ -252,6 +394,7 @@ class RooCodeParser implements IParser {
     return {
       buckets: aggregateToBuckets(entries),
       sessions: extractSessions(events, entries),
+      ...(partial ? { partial: true } : {}),
     };
   }
 

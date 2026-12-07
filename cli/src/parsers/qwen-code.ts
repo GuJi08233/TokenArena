@@ -1,4 +1,4 @@
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, readdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { aggregateToBuckets } from "../domain/aggregator";
@@ -13,6 +13,13 @@ import {
   trimTrailingSeparators,
 } from "../infrastructure/fs/utils";
 import { registerParser } from "./registry";
+import {
+  extractProjectLeaf,
+  parseOptionalTokenCount,
+  safeTimestamp,
+  safeTokenCount,
+  stripUtf8Bom,
+} from "./shared/parsing-utils";
 import type { IParser, ToolDefinition } from "./types";
 
 const TOOL_ID = "qwen-code";
@@ -20,17 +27,20 @@ const TOOL_NAME = "Qwen Code";
 const DEFAULT_DATA_DIR = join(homedir(), ".qwen", "tmp");
 
 interface QwenUsage {
-  promptTokenCount?: number;
-  candidatesTokenCount?: number;
-  cachedContentTokenCount?: number;
-  thoughtsTokenCount?: number;
-  input_tokens?: number;
-  output_tokens?: number;
+  promptTokenCount?: unknown;
+  candidatesTokenCount?: unknown;
+  cachedContentTokenCount?: unknown;
+  thoughtsTokenCount?: unknown;
+  cacheCreationTokenCount?: unknown;
+  cacheCreationInputTokens?: unknown;
+  cache_creation_input_tokens?: unknown;
+  input_tokens?: unknown;
+  output_tokens?: unknown;
 }
 
 interface QwenEvent {
   type?: string;
-  timestamp?: string;
+  timestamp?: unknown;
   cwd?: string;
   uuid?: string;
   model?: string;
@@ -50,24 +60,17 @@ function createToolDefinition(dataDir: string): ToolDefinition {
   };
 }
 
-function toSafeNumber(value: unknown): number {
-  const numberValue = Number(value);
-  return Number.isFinite(numberValue) ? numberValue : 0;
-}
-
-function getPathLeaf(value: string): string {
-  const normalized = trimTrailingSeparators(value.replace(/\\/g, "/"));
-  const leaf = normalized.split("/").filter(Boolean).pop();
-  return leaf || "unknown";
-}
-
 function normalizeForPrefix(value: string): string {
   return trimTrailingSeparators(value.replace(/\\/g, "/"));
 }
 
-function findSessionFiles(baseDir: string): string[] {
+function findSessionFilesWithStatus(baseDir: string): {
+  files: string[];
+  partial: boolean;
+} {
   const results: string[] = [];
-  if (!existsSync(baseDir)) return results;
+  let partial = false;
+  if (!existsSync(baseDir)) return { files: results, partial };
 
   try {
     for (const entry of readdirSync(baseDir, { withFileTypes: true })) {
@@ -83,14 +86,18 @@ function findSessionFiles(baseDir: string): string[] {
           }
         }
       } catch {
-        // Ignore unreadable chat directories and keep scanning.
+        partial = true;
       }
     }
   } catch {
-    return results;
+    partial = true;
   }
 
-  return results;
+  return { files: results, partial };
+}
+
+function findSessionFiles(baseDir: string): string[] {
+  return findSessionFilesWithStatus(baseDir).files;
 }
 
 export function resolveQwenProject(
@@ -99,7 +106,7 @@ export function resolveQwenProject(
   dataDir = DEFAULT_DATA_DIR,
 ): string {
   if (cwd) {
-    return getPathLeaf(cwd);
+    return extractProjectLeaf(cwd);
   }
 
   const normalizedFilePath = normalizeForPrefix(filePath);
@@ -131,18 +138,24 @@ export class QwenCodeParser implements IParser {
   }
 
   async parse(): Promise<ParseResult> {
+    const tmpScan = findSessionFilesWithStatus(this.dataDir);
+    const projectsScan = findSessionFilesWithStatus(this.projectsDir);
+    let partial = tmpScan.partial || projectsScan.partial;
+
     const sessionFiles = [
-      ...findSessionFiles(this.dataDir).map((filePath) => ({
+      ...tmpScan.files.map((filePath) => ({
         filePath,
         root: this.dataDir,
       })),
-      ...findSessionFiles(this.projectsDir).map((filePath) => ({
+      ...projectsScan.files.map((filePath) => ({
         filePath,
         root: this.projectsDir,
       })),
     ];
     if (sessionFiles.length === 0) {
-      return { buckets: [], sessions: [] };
+      return partial
+        ? { buckets: [], sessions: [], partial: true }
+        : { buckets: [], sessions: [] };
     }
 
     const entries: TokenUsageEntry[] = [];
@@ -150,26 +163,45 @@ export class QwenCodeParser implements IParser {
     // A record seen once is skipped everywhere: a chat present in both
     // layouts, as after a migration, must count once, tokens and session.
     const seenUuids = new Set<string>();
+    const seenCanonicalPaths = new Set<string>();
 
     for (const { filePath, root } of sessionFiles) {
-      const content = readFileSafe(filePath);
+      let canonicalPath = filePath;
+      try {
+        canonicalPath = realpathSync(filePath);
+      } catch {
+        // Keep original path; readFileSafe below flags unreadable files.
+      }
+      if (seenCanonicalPaths.has(canonicalPath)) continue;
+      seenCanonicalPaths.add(canonicalPath);
+
+      const rawContent = readFileSafe(filePath);
+      if (rawContent === null) {
+        partial = true;
+        continue;
+      }
+
+      const content = stripUtf8Bom(rawContent);
       if (!content) continue;
 
-      const sessionId = filePath;
+      const sessionId = canonicalPath;
 
       for (const line of content.split("\n")) {
         if (!line.trim()) continue;
 
         try {
           const obj = JSON.parse(line) as QwenEvent;
-          if (!obj.timestamp) continue;
+          if (!obj || typeof obj !== "object") {
+            partial = true;
+            continue;
+          }
 
-          const timestamp = new Date(obj.timestamp);
-          if (Number.isNaN(timestamp.getTime())) continue;
+          const timestamp = safeTimestamp(obj.timestamp);
+          if (!timestamp) continue;
 
           const project = resolveQwenProject(obj.cwd, filePath, root);
 
-          if (obj.uuid) {
+          if (typeof obj.uuid === "string" && obj.uuid.length > 0) {
             if (seenUuids.has(obj.uuid)) continue;
             seenUuids.add(obj.uuid);
           }
@@ -187,25 +219,42 @@ export class QwenCodeParser implements IParser {
           if (obj.type !== "assistant") continue;
 
           const usage = obj.usageMetadata || obj.usage;
-          if (!usage) continue;
+          if (!usage || typeof usage !== "object") continue;
 
           const totalInput =
-            toSafeNumber(usage.promptTokenCount) ||
-            toSafeNumber(usage.input_tokens);
+            parseOptionalTokenCount(usage.promptTokenCount) ??
+            parseOptionalTokenCount(usage.input_tokens) ??
+            0;
+          const candidatesTokens = parseOptionalTokenCount(
+            usage.candidatesTokenCount,
+          );
           const totalOutput =
-            toSafeNumber(usage.candidatesTokenCount) ||
-            toSafeNumber(usage.output_tokens);
-          const cachedTokens = toSafeNumber(usage.cachedContentTokenCount);
-          const reasoningTokens = toSafeNumber(usage.thoughtsTokenCount);
+            candidatesTokens ??
+            parseOptionalTokenCount(usage.output_tokens) ??
+            0;
+          const cachedTokens = safeTokenCount(usage.cachedContentTokenCount);
+          const reasoningTokens = safeTokenCount(usage.thoughtsTokenCount);
+          const cacheCreationTokens =
+            parseOptionalTokenCount(usage.cacheCreationInputTokens) ??
+            parseOptionalTokenCount(usage.cache_creation_input_tokens) ??
+            parseOptionalTokenCount(usage.cacheCreationTokenCount) ??
+            0;
 
           if (
             totalInput === 0 &&
             totalOutput === 0 &&
             cachedTokens === 0 &&
+            cacheCreationTokens === 0 &&
             reasoningTokens === 0
           ) {
             continue;
           }
+
+          // Gemini-style candidatesTokenCount is disjoint from thoughtsTokenCount.
+          const outputTokens =
+            candidatesTokens !== null
+              ? totalOutput
+              : Math.max(0, totalOutput - reasoningTokens);
 
           entries.push({
             sessionId,
@@ -214,20 +263,25 @@ export class QwenCodeParser implements IParser {
             project,
             timestamp,
             inputTokens: Math.max(0, totalInput - cachedTokens),
-            outputTokens: Math.max(0, totalOutput - reasoningTokens),
+            outputTokens,
             reasoningTokens,
             cachedTokens,
+            ...(cacheCreationTokens > 0 ? { cacheCreationTokens } : {}),
           });
         } catch {
-          // Ignore malformed lines and continue scanning the session log.
+          partial = true;
         }
       }
     }
 
-    return {
+    const result: ParseResult = {
       buckets: aggregateToBuckets(entries),
       sessions: extractSessions(sessionEvents, entries),
     };
+    if (partial) {
+      result.partial = true;
+    }
+    return result;
   }
 
   listSourceFiles(): string[] {

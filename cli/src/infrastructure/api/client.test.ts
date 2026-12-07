@@ -1,13 +1,41 @@
 import http, {
   createServer,
+  type IncomingMessage,
   type Server,
   type ServerResponse,
 } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { ApiClient, getIngestPayloadSize, sanitizeServerText } from "./client";
+import {
+  ApiClient,
+  getIngestPayloadSize,
+  parseRetryAfterMs,
+  sanitizeServerText,
+} from "./client";
 
 describe("ApiClient helpers", () => {
+  describe("parseRetryAfterMs", () => {
+    it("parses numeric seconds and caps at 65s", () => {
+      expect(parseRetryAfterMs("0")).toBe(0);
+      expect(parseRetryAfterMs("12")).toBe(12_000);
+      expect(parseRetryAfterMs("120")).toBe(65_000);
+      expect(parseRetryAfterMs(["5"])).toBe(5_000);
+    });
+
+    it("parses HTTP dates and ignores invalid values", () => {
+      const now = Date.parse("2026-06-01T00:00:00.000Z");
+      expect(parseRetryAfterMs("Mon, 01 Jun 2026 00:00:10 GMT", now)).toBe(
+        10_000,
+      );
+      expect(parseRetryAfterMs("Mon, 01 Jun 2026 00:05:00 GMT", now)).toBe(
+        65_000,
+      );
+      expect(parseRetryAfterMs("Mon, 01 Jun 2025 00:00:00 GMT", now)).toBe(0);
+      expect(parseRetryAfterMs("not-a-date", now)).toBeUndefined();
+      expect(parseRetryAfterMs(undefined, now)).toBeUndefined();
+    });
+  });
+
   describe("getIngestPayloadSize", () => {
     it("computes payload size in bytes", () => {
       const device = { deviceId: "dev1", hostname: "test" };
@@ -105,12 +133,12 @@ describe("ApiClient transport", () => {
   const device = { deviceId: "device-1234", hostname: "host" };
   let server: Server;
   let baseUrl: string;
-  let respond: (res: ServerResponse) => void = () => {};
+  let respond: (res: ServerResponse, req: IncomingMessage) => void = () => {};
 
   beforeAll(async () => {
     server = createServer((req, res) => {
       req.resume();
-      req.on("end", () => respond(res));
+      req.on("end", () => respond(res, req));
     });
     await new Promise<void>((resolve) =>
       server.listen(0, "127.0.0.1", resolve),
@@ -148,7 +176,7 @@ describe("ApiClient transport", () => {
       res.end("\u001b]0;pwned\u0007rejected");
     };
 
-    const error = await new ApiClient(baseUrl, "ta_secret")
+    const error = await new ApiClient(baseUrl, "ta_secret", { retryDelayMs: 0 })
       .ingest(device, [])
       .catch((err: Error) => err);
 
@@ -162,7 +190,9 @@ describe("ApiClient transport", () => {
     };
 
     await expect(
-      new ApiClient(baseUrl, "ta_secret").deleteDeviceData("device-1234"),
+      new ApiClient(baseUrl, "ta_secret", { retryDelayMs: 0 }).deleteDeviceData(
+        "device-1234",
+      ),
     ).rejects.toThrow("Response too large");
   });
 
@@ -172,11 +202,161 @@ describe("ApiClient transport", () => {
     };
 
     const controller = new AbortController();
-    const promise = new ApiClient(baseUrl, "ta_secret").fetchSettings(
-      controller.signal,
-    );
+    const promise = new ApiClient(baseUrl, "ta_secret", {
+      retryDelayMs: 0,
+    }).fetchSettings(controller.signal);
     setTimeout(() => controller.abort(), 20);
 
     await expect(promise).resolves.toBeNull();
   }, 1_000);
+
+  it("preserves base URL subpaths across all endpoints", async () => {
+    const seenUrls: string[] = [];
+    respond = (res, req) => {
+      seenUrls.push(req.url ?? "");
+      if (req.method === "GET") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            schemaVersion: 2,
+            projectMode: "hashed",
+            projectHashSalt: "salt",
+            timezone: "UTC",
+          }),
+        );
+        return;
+      }
+      if (req.method === "DELETE") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ deletedBuckets: 1, deletedSessions: 0 }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ bucketCount: 0, sessionCount: 0 }));
+    };
+
+    const client = new ApiClient(`${baseUrl}/tokenarena/`, "ta_secret", {
+      retryDelayMs: 0,
+    });
+    await client.fetchSettings();
+    await client.ingest(device, []);
+    await client.deleteDeviceData("device-1234");
+
+    expect(seenUrls).toEqual([
+      "/tokenarena/api/usage/settings",
+      "/tokenarena/api/usage/ingest",
+      "/tokenarena/api/usage/ingest?deviceId=device-1234",
+    ]);
+  });
+
+  it("retries HTTP 429 (honoring Retry-After) and HTTP 408 on ingest", async () => {
+    let attempts = 0;
+    respond = (res) => {
+      attempts++;
+      if (attempts === 1) {
+        res.writeHead(429, {
+          "content-type": "text/plain",
+          "retry-after": "0",
+        });
+        res.end("rate limited");
+        return;
+      }
+      if (attempts === 2) {
+        res.writeHead(408, { "content-type": "text/plain" });
+        res.end("request timeout");
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ bucketCount: 3, sessionCount: 1 }));
+    };
+
+    const client = new ApiClient(baseUrl, "ta_secret", { retryDelayMs: 1 });
+    await expect(client.ingest(device, [])).resolves.toEqual({
+      ingested: 3,
+      sessions: 1,
+    });
+    expect(attempts).toBe(3);
+  });
+
+  it("retries transient 429 and 503 responses on deleteDeviceData", async () => {
+    let attempts = 0;
+    respond = (res) => {
+      attempts++;
+      if (attempts === 1) {
+        res.writeHead(429, { "retry-after": "0" });
+        res.end("slow down");
+        return;
+      }
+      if (attempts === 2) {
+        res.writeHead(503);
+        res.end("temporarily unavailable");
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ deletedBuckets: 5, deletedSessions: 2 }));
+    };
+
+    const client = new ApiClient(baseUrl, "ta_secret", { retryDelayMs: 1 });
+    await expect(client.deleteDeviceData("device-1234")).resolves.toEqual({
+      deletedBuckets: 5,
+      deletedSessions: 2,
+    });
+    expect(attempts).toBe(3);
+  });
+
+  it("rejects promptly instead of hanging when a response stream closes prematurely", async () => {
+    let attempts = 0;
+    respond = (res) => {
+      attempts++;
+      res.writeHead(200, {
+        "content-type": "application/json",
+        "content-length": "1000",
+      });
+      res.write('{"partial":');
+      res.socket?.destroy();
+    };
+
+    const client = new ApiClient(baseUrl, "ta_secret", { retryDelayMs: 1 });
+    await expect(client.ingest(device, [])).rejects.toThrow(
+      /Response stream closed prematurely|socket hang up|ECONNRESET/i,
+    );
+    expect(attempts).toBe(3);
+  }, 2_000);
+
+  it("propagates non-401 errors in fetchSettings and retries transient errors once", async () => {
+    let attempts = 0;
+    respond = (res) => {
+      attempts++;
+      if (attempts === 1) {
+        res.writeHead(503, { "content-type": "text/plain" });
+        res.end("maintenance");
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          schemaVersion: 2,
+          projectMode: "raw",
+          projectHashSalt: "salt",
+          timezone: "UTC",
+        }),
+      );
+    };
+
+    const client = new ApiClient(baseUrl, "ta_secret", { retryDelayMs: 1 });
+    await expect(client.fetchSettings()).resolves.toMatchObject({
+      projectMode: "raw",
+    });
+    expect(attempts).toBe(2);
+
+    attempts = 0;
+    respond = (res) => {
+      attempts++;
+      res.writeHead(403, { "content-type": "text/plain" });
+      res.end("forbidden");
+    };
+
+    await expect(client.fetchSettings()).rejects.toThrow("HTTP 403: forbidden");
+    expect(attempts).toBe(1);
+  });
 });

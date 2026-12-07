@@ -17,17 +17,21 @@ export async function withRawEntriesCollector<T>(
   return { result, entries };
 }
 
+const HALF_HOUR_MS = 30 * 60_000;
+
 /**
- * Round a date down to the nearest 30-minute bucket
+ * Round a date down to the nearest UTC 30-minute bucket.
+ *
+ * Uses pure UTC epoch floor arithmetic so DST fall-back transitions never
+ * shift buckets backward by an hour.
  */
 export function roundToHalfHour(date: Date): Date {
-  const d = new Date(date);
-  d.setMinutes(d.getMinutes() < 30 ? 0 : 30, 0, 0);
-  return d;
+  const ms = date.getTime();
+  if (!Number.isFinite(ms)) {
+    return new Date(Number.NaN);
+  }
+  return new Date(Math.floor(ms / HALF_HOUR_MS) * HALF_HOUR_MS);
 }
-
-/** 15-minute UTC window: every IANA timezone offset is a multiple of 15 min. */
-const QUARTER_HOUR_MS = 15 * 60_000;
 
 /**
  * Aggregate raw token usage entries into 30-minute buckets
@@ -43,15 +47,19 @@ export function aggregateToBuckets(entries: TokenUsageEntry[]): TokenBucket[] {
       continue;
     }
 
+    const ms = e.timestamp instanceof Date ? e.timestamp.getTime() : Number.NaN;
+    if (!Number.isFinite(ms)) {
+      continue;
+    }
+
     if (collector) {
       collector.push(e);
     }
 
-    const ms = e.timestamp.getTime();
-    const slot = Math.floor(ms / QUARTER_HOUR_MS);
+    const slot = Math.floor(ms / HALF_HOUR_MS);
     let bucketStart = bucketStartCache.get(slot);
     if (bucketStart === undefined) {
-      bucketStart = roundToHalfHour(e.timestamp).toISOString();
+      bucketStart = new Date(slot * HALF_HOUR_MS).toISOString();
       bucketStartCache.set(slot, bucketStart);
     }
     const key = `${e.source}|${e.model}|${e.project}|${bucketStart}`;

@@ -30,6 +30,13 @@ function buildSessionUsage(entries: TokenUsageEntry[]) {
       continue;
     }
 
+    if (
+      !(entry.timestamp instanceof Date) ||
+      !Number.isFinite(entry.timestamp.getTime())
+    ) {
+      continue;
+    }
+
     let byModel = usageBySession.get(entry.sessionId);
     if (!byModel) {
       byModel = new Map<string, SessionModelUsage>();
@@ -75,6 +82,12 @@ export function extractSessions(
 ): SessionMetadata[] {
   const groups = new Map<string, SessionEvent[]>();
   for (const e of events) {
+    if (
+      !(e.timestamp instanceof Date) ||
+      !Number.isFinite(e.timestamp.getTime())
+    ) {
+      continue;
+    }
     if (!groups.has(e.sessionId)) groups.set(e.sessionId, []);
     groups.get(e.sessionId)?.push(e);
   }

@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { aggregateToBuckets } from "../domain/aggregator";
@@ -11,7 +11,6 @@ import type {
 import {
   extractSessionId,
   findJsonlFiles,
-  parseJsonl,
   readFileSafe,
 } from "../infrastructure/fs/utils";
 import { registerParser } from "./registry";
@@ -19,6 +18,12 @@ import {
   normalizeTiming,
   projectFromWorkspaceUri,
 } from "./shared/antigravity-meta";
+import {
+  parseOptionalTokenCount,
+  safeTimestamp,
+  safeTokenCount,
+  stripUtf8Bom,
+} from "./shared/parsing-utils";
 import type { IParser, ToolDefinition } from "./types";
 
 const TOOL_ID = "letcode";
@@ -58,11 +63,6 @@ function getLetcodeSessionsDirs(
   return Array.from(new Set(dirs));
 }
 
-function toNonNegativeNumber(value: unknown): number {
-  const numberValue = Number(value);
-  return Number.isFinite(numberValue) && numberValue >= 0 ? numberValue : 0;
-}
-
 /**
  * Split one request's provider counts into the non-overlapping fields the
  * upload sums.
@@ -75,17 +75,16 @@ function toNonNegativeNumber(value: unknown): number {
  * than its parent is taken to be inside it.
  */
 function splitProviderUsage(row: LetcodeEvent) {
-  const input = toNonNegativeNumber(row.provider_input_tokens);
-  const output = toNonNegativeNumber(row.provider_output_tokens);
-  const cached = toNonNegativeNumber(row.provider_cached_tokens);
-  const reasoning = toNonNegativeNumber(row.provider_reasoning_tokens);
+  const input = safeTokenCount(row.provider_input_tokens);
+  const output = safeTokenCount(row.provider_output_tokens);
+  const cached = safeTokenCount(row.provider_cached_tokens);
+  const reasoning = safeTokenCount(row.provider_reasoning_tokens);
 
   let cachedInInput = cached <= input;
   let reasoningInOutput = reasoning <= output;
 
-  if (row.provider_total_tokens !== undefined) {
-    const total = toNonNegativeNumber(row.provider_total_tokens);
-
+  const total = parseOptionalTokenCount(row.provider_total_tokens);
+  if (total !== null) {
     if (total === input + output) {
       cachedInInput = true;
       reasoningInOutput = true;
@@ -110,25 +109,7 @@ function splitProviderUsage(row: LetcodeEvent) {
 }
 
 function parseTimestamp(value: unknown): Date | null {
-  if (typeof value === "number" && Number.isFinite(value)) {
-    const timestamp = new Date(value);
-    return Number.isNaN(timestamp.getTime()) ? null : timestamp;
-  }
-
-  if (typeof value === "string" && value.trim()) {
-    const asNumber = Number(value);
-    if (Number.isFinite(asNumber)) {
-      const timestamp = new Date(asNumber);
-      if (!Number.isNaN(timestamp.getTime())) {
-        return timestamp;
-      }
-    }
-
-    const timestamp = new Date(value);
-    return Number.isNaN(timestamp.getTime()) ? null : timestamp;
-  }
-
-  return null;
+  return safeTimestamp(value);
 }
 
 function shouldCountTelemetry(event: LetcodeEvent): boolean {
@@ -164,8 +145,12 @@ export class LetcodeParser implements IParser {
   readonly tool: ToolDefinition;
   private readonly sessionsDirs: string[];
 
-  constructor(sessionsDir?: string) {
-    this.sessionsDirs = sessionsDir ? [sessionsDir] : getLetcodeSessionsDirs();
+  constructor(sessionsDir?: string | string[]) {
+    this.sessionsDirs = sessionsDir
+      ? Array.isArray(sessionsDir)
+        ? sessionsDir
+        : [sessionsDir]
+      : getLetcodeSessionsDirs();
     this.tool = {
       id: TOOL_ID,
       name: TOOL_NAME,
@@ -173,137 +158,174 @@ export class LetcodeParser implements IParser {
     };
   }
 
+  private discoverCanonicalFiles(): string[] {
+    const files: string[] = [];
+    const seenRealPaths = new Set<string>();
+
+    for (const sessionsDir of this.sessionsDirs) {
+      for (const filePath of findJsonlFiles(sessionsDir)) {
+        let canonicalPath = filePath;
+        try {
+          canonicalPath = realpathSync(filePath);
+        } catch {
+          // Keep original path; readFileSafe below flags unreadable files.
+        }
+        if (seenRealPaths.has(canonicalPath)) continue;
+        seenRealPaths.add(canonicalPath);
+        files.push(filePath);
+      }
+    }
+
+    return files;
+  }
+
   async parse(): Promise<ParseResult> {
     const entries: TokenUsageEntry[] = [];
     const sessionEvents: SessionEvent[] = [];
     const seenEntryKeys = new Set<string>();
+    let partial = false;
 
-    for (const sessionsDir of this.sessionsDirs) {
-      for (const filePath of findJsonlFiles(sessionsDir)) {
-        const content = readFileSafe(filePath);
-        if (!content) continue;
+    for (const filePath of this.discoverCanonicalFiles()) {
+      const rawContent = readFileSafe(filePath);
+      if (rawContent === null) {
+        partial = true;
+        continue;
+      }
 
-        const rows = parseJsonl<LetcodeEvent>(content);
-        if (rows.length === 0) continue;
+      const content = stripUtf8Bom(rawContent);
+      if (!content.trim()) continue;
 
-        const fallbackSessionId =
-          extractSessionId(filePath) || basename(filePath);
-        let project = "unknown";
-        for (const row of rows) {
-          if (
-            row.kind === "session_workspace" &&
-            typeof row.root === "string"
-          ) {
-            const resolved = projectFromWorkspaceUri(row.root);
-            if (resolved) {
-              project = resolved;
-              break;
-            }
+      const rows: LetcodeEvent[] = [];
+      for (const line of content.split("\n")) {
+        if (!line.trim()) continue;
+        try {
+          const parsed = JSON.parse(line) as unknown;
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            rows.push(parsed as LetcodeEvent);
+          } else {
+            partial = true;
+          }
+        } catch {
+          partial = true;
+        }
+      }
+      if (rows.length === 0) continue;
+
+      const fallbackSessionId =
+        extractSessionId(filePath) || basename(filePath);
+      let project = "unknown";
+      for (const row of rows) {
+        if (row.kind === "session_workspace" && typeof row.root === "string") {
+          const resolved = projectFromWorkspaceUri(row.root);
+          if (resolved) {
+            project = resolved;
+            break;
           }
         }
-        const requestStartMs = new Map<string, number>();
+      }
+      const requestStartMs = new Map<string, number>();
 
-        for (const row of rows) {
-          const sessionId =
-            typeof row.session_id === "string" && row.session_id
-              ? row.session_id
-              : fallbackSessionId;
-          const timestamp = parseTimestamp(row.timestamp_ms);
-          if (!timestamp) continue;
+      for (const row of rows) {
+        const sessionId =
+          typeof row.session_id === "string" && row.session_id
+            ? row.session_id
+            : fallbackSessionId;
+        const timestamp = parseTimestamp(row.timestamp_ms);
+        if (!timestamp) continue;
 
-          if (
-            row.kind === "llm_request_telemetry" &&
-            row.phase === "started" &&
-            row.logical_request_id
-          ) {
-            const reqKey = `${sessionId}|${row.logical_request_id}|${row.attempt ?? 1}`;
-            requestStartMs.set(reqKey, timestamp.getTime());
-          }
+        if (
+          row.kind === "llm_request_telemetry" &&
+          row.phase === "started" &&
+          row.logical_request_id
+        ) {
+          const reqKey = `${sessionId}|${row.logical_request_id}|${row.attempt ?? 1}`;
+          requestStartMs.set(reqKey, timestamp.getTime());
+        }
 
-          const role = toSessionRole(row.kind);
-          if (role) {
-            sessionEvents.push({
-              sessionId,
-              source: TOOL_ID,
-              project,
-              timestamp,
-              role,
-            });
-          }
-
-          if (!shouldCountTelemetry(row)) {
-            continue;
-          }
-
-          const { inputTokens, outputTokens, cachedTokens, reasoningTokens } =
-            splitProviderUsage(row);
-
-          if (
-            inputTokens + outputTokens + cachedTokens + reasoningTokens ===
-            0
-          ) {
-            continue;
-          }
-
-          const model =
-            typeof row.model === "string" && row.model ? row.model : "unknown";
-
-          // Deduplicate when the same sessions dir appears under multiple roots.
-          const entryKey = [
-            sessionId,
-            timestamp.toISOString(),
-            model,
-            inputTokens,
-            outputTokens,
-            cachedTokens,
-            reasoningTokens,
-          ].join("|");
-          if (seenEntryKeys.has(entryKey)) {
-            continue;
-          }
-          seenEntryKeys.add(entryKey);
-
-          let durationMs: number | undefined;
-          let timingEstimated: boolean | undefined;
-          if (row.logical_request_id) {
-            const reqKey = `${sessionId}|${row.logical_request_id}|${row.attempt ?? 1}`;
-            const startMs = requestStartMs.get(reqKey);
-            if (startMs !== undefined) {
-              const timing = normalizeTiming(
-                timestamp.getTime() - startMs,
-                undefined,
-                true,
-              );
-              durationMs = timing.durationMs;
-              timingEstimated = timing.timingEstimated;
-            }
-          }
-
-          entries.push({
+        const role = toSessionRole(row.kind);
+        if (role) {
+          sessionEvents.push({
             sessionId,
             source: TOOL_ID,
-            model,
             project,
             timestamp,
-            inputTokens,
-            outputTokens,
-            reasoningTokens,
-            cachedTokens,
-            ...(durationMs !== undefined ? { durationMs } : {}),
-            ...(timingEstimated ? { timingEstimated } : {}),
+            role,
           });
         }
+
+        if (!shouldCountTelemetry(row)) {
+          continue;
+        }
+
+        const { inputTokens, outputTokens, cachedTokens, reasoningTokens } =
+          splitProviderUsage(row);
+
+        if (inputTokens + outputTokens + cachedTokens + reasoningTokens === 0) {
+          continue;
+        }
+
+        const model =
+          typeof row.model === "string" && row.model ? row.model : "unknown";
+
+        // Include logical_request_id + attempt so distinct same-ms requests
+        // with identical token counts are never dropped.
+        const entryKey = JSON.stringify([
+          sessionId,
+          row.logical_request_id ?? "",
+          row.attempt ?? "",
+          timestamp.toISOString(),
+          model,
+          inputTokens,
+          outputTokens,
+          cachedTokens,
+          reasoningTokens,
+        ]);
+        if (seenEntryKeys.has(entryKey)) {
+          continue;
+        }
+        seenEntryKeys.add(entryKey);
+
+        let durationMs: number | undefined;
+        let timingEstimated: boolean | undefined;
+        if (row.logical_request_id) {
+          const reqKey = `${sessionId}|${row.logical_request_id}|${row.attempt ?? 1}`;
+          const startMs = requestStartMs.get(reqKey);
+          if (startMs !== undefined) {
+            const timing = normalizeTiming(
+              timestamp.getTime() - startMs,
+              undefined,
+              true,
+            );
+            durationMs = timing.durationMs;
+            timingEstimated = timing.timingEstimated;
+          }
+        }
+
+        entries.push({
+          sessionId,
+          source: TOOL_ID,
+          model,
+          project,
+          timestamp,
+          inputTokens,
+          outputTokens,
+          reasoningTokens,
+          cachedTokens,
+          ...(durationMs !== undefined ? { durationMs } : {}),
+          ...(timingEstimated ? { timingEstimated } : {}),
+        });
       }
     }
 
     return {
       buckets: aggregateToBuckets(entries),
       sessions: extractSessions(sessionEvents, entries),
+      ...(partial ? { partial: true } : {}),
     };
   }
 
   listSourceFiles(): string[] {
-    return this.sessionsDirs.flatMap(findJsonlFiles);
+    return this.discoverCanonicalFiles();
   }
 
   isInstalled(): boolean {

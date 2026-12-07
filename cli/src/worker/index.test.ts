@@ -222,4 +222,26 @@ describe("worker/index", () => {
       code: "invalid_key",
     });
   });
+
+  it.each([
+    "null",
+    "123",
+    '"hello"',
+    "[1, 2]",
+    JSON.stringify({ apiKey: 123 }),
+  ])("rejects non-object or mistyped verify input %s with invalid_input", async (payload) => {
+    const { runWorkerCommand } = await import("./index");
+    const lines: WorkerResponse[] = [];
+    const code = await runWorkerCommand(["verify"], {
+      emit: (line) => lines.push(line),
+      readStdin: async () => payload,
+    });
+
+    expect(code).toBe(1);
+    expect(lines[0]).toMatchObject({
+      type: "result",
+      ok: false,
+      code: "invalid_input",
+    });
+  });
 });

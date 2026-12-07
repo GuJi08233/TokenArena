@@ -1028,4 +1028,64 @@ describe("DshParser", () => {
       expect(result.sessions[0].messageCount).toBe(1);
     });
   });
+
+  it("does not let compaction/summary poison currentModel for subsequent assistant messages", async () => {
+    const sessionsDir = makeTempDir("tokenarena-dsh-");
+    writeSessionLog(sessionsDir, "--home-user-my-project--", "sess-compact", [
+      header,
+      event("request/context", 1, 1_785_739_543_301, {
+        provider: "deepseek",
+        model: "deepseek-chat",
+      }),
+      event("compaction/summary", 2, 1_785_739_544_000, {
+        compactionId: "c-1",
+        summary: [],
+        model: "deepseek-summarizer",
+        usage: { inputTokens: 100, outputTokens: 20 },
+      }),
+      event("assistant/message", 3, 1_785_739_545_000, {
+        turn: 1,
+        step: 1,
+        message: { role: "assistant", content: [], source: { kind: "model" } },
+        usage: { inputTokens: 50, outputTokens: 15 },
+      }),
+    ]);
+
+    const result = await new DshParser(sessionsDir).parse();
+    const summarizer = result.buckets.find(
+      (b) => b.model === "deepseek-summarizer",
+    );
+    const chat = result.buckets.find((b) => b.model === "deepseek-chat");
+    expect(summarizer?.totalTokens).toBe(120);
+    expect(chat?.totalTokens).toBe(65);
+  });
+
+  it("ignores out-of-range row.time values without throwing and handles trailing slash on sessionsDir", async () => {
+    const sessionsDir = makeTempDir("tokenarena-dsh-");
+    writeSessionLog(sessionsDir, "--home-user-trailing-proj--", "sess-slash", [
+      event("request/context", 1, 1_785_739_543_301, {
+        provider: "deepseek",
+        model: "deepseek-chat",
+      }),
+      event("assistant/message", 2, 1e20, {
+        turn: 1,
+        step: 1,
+        message: { role: "assistant", content: [], source: { kind: "model" } },
+        usage: { inputTokens: 999, outputTokens: 999 },
+      }),
+      event("assistant/message", 3, 1_785_739_545_000, {
+        turn: 1,
+        step: 2,
+        message: { role: "assistant", content: [], source: { kind: "model" } },
+        usage: { inputTokens: 30, outputTokens: 10 },
+      }),
+    ]);
+
+    const result = await new DshParser(`${sessionsDir}/`).parse();
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]).toMatchObject({
+      project: "proj",
+      totalTokens: 40,
+    });
+  });
 });

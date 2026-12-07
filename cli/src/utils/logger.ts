@@ -1,4 +1,12 @@
-type LogLevel = "debug" | "info" | "warn" | "error";
+export const VALID_LOG_LEVELS = ["debug", "info", "warn", "error"] as const;
+export type LogLevel = (typeof VALID_LOG_LEVELS)[number];
+
+export function isValidLogLevel(value: unknown): value is LogLevel {
+  return (
+    typeof value === "string" &&
+    (VALID_LOG_LEVELS as readonly string[]).includes(value)
+  );
+}
 
 const LOG_LEVELS: Record<LogLevel, number> = {
   debug: 0,

@@ -1,11 +1,13 @@
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import type { ParseResult } from "../domain/types";
 import { registerParser } from "./registry";
 import {
   findDirectJsonlFiles,
   PiSessionParser,
   type PiSessionSource,
+  parsePiSessions,
 } from "./shared/pi-session";
 
 const TOOL_ID = "raft";
@@ -25,20 +27,28 @@ export function getRaftSlockHome(env: NodeJS.ProcessEnv = process.env): string {
   return join(homedir(), ".slock");
 }
 
-export function getRaftSessionDirs(slockHome = getRaftSlockHome()): string[] {
+function scanRaftSessionDirs(slockHome: string): {
+  dirs: string[];
+  partial: boolean;
+} {
   const agentsDir = join(slockHome, "agents");
-  if (!existsSync(agentsDir)) return [];
+  if (!existsSync(agentsDir)) return { dirs: [], partial: false };
 
   try {
-    return readdirSync(agentsDir, { withFileTypes: true })
+    const dirs = readdirSync(agentsDir, { withFileTypes: true })
       .filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
       .sort((left, right) => left.name.localeCompare(right.name))
       .flatMap((entry) =>
         SESSION_DIR_NAMES.map((name) => join(agentsDir, entry.name, name)),
       );
+    return { dirs, partial: false };
   } catch {
-    return [];
+    return { dirs: [], partial: true };
   }
+}
+
+export function getRaftSessionDirs(slockHome = getRaftSlockHome()): string[] {
+  return scanRaftSessionDirs(slockHome).dirs;
 }
 
 function getSources(slockHome: string): PiSessionSource[] {
@@ -49,10 +59,52 @@ function getSources(slockHome: string): PiSessionSource[] {
 }
 
 export class RaftParser extends PiSessionParser {
+  private readonly slockHome: string;
+
   constructor(slockHome = getRaftSlockHome()) {
     super({ id: TOOL_ID, name: TOOL_NAME, dataDir: slockHome }, () =>
       getSources(slockHome),
     );
+    this.slockHome = slockHome;
+  }
+
+  override async parse(): Promise<ParseResult> {
+    const { dirs, partial: agentsScanPartial } = scanRaftSessionDirs(
+      this.slockHome,
+    );
+    let sessionDirPartial = false;
+    const sources: PiSessionSource[] = dirs.map((directory) => ({
+      directory,
+      findFiles: (dir) => {
+        if (!existsSync(dir)) return [];
+        try {
+          return readdirSync(dir, { withFileTypes: true })
+            .filter((entry) => {
+              if (!entry.name.endsWith(".jsonl")) return false;
+              if (entry.isFile()) return true;
+              if (entry.isSymbolicLink()) {
+                try {
+                  return statSync(join(dir, entry.name)).isFile();
+                } catch {
+                  return false;
+                }
+              }
+              return false;
+            })
+            .map((entry) => join(dir, entry.name))
+            .sort();
+        } catch {
+          sessionDirPartial = true;
+          return [];
+        }
+      },
+    }));
+
+    const result = parsePiSessions(TOOL_ID, sources);
+    if (agentsScanPartial || sessionDirPartial) {
+      return { ...result, partial: true };
+    }
+    return result;
   }
 }
 

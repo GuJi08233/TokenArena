@@ -243,4 +243,68 @@ describe("OpenMausBotParser", () => {
     expect(usageResult.partial).toBe(true);
     expect(usageResult.buckets[0].totalTokens).toBe(110);
   });
+
+  it("queries explicit 6 columns without SELECT *, flags partial on unanchored API usage, rejects 0 timestamps, and tie-breaks UUIDs deterministically", async () => {
+    const dataDir = temp();
+    writeFileSync(join(dataDir, "messages.db"), "test double");
+    mkdirSync(join(dataDir, "usage"), { recursive: true });
+    writeFileSync(
+      join(dataDir, "usage", "2026-11.jsonl"),
+      [
+        // Unanchored API-driver usage (no timestamp, no matching thread messages)
+        JSON.stringify(usage({ threadId: "orphan-thread", at: null })),
+        // Zero timestamp -> invalid, unanchored
+        JSON.stringify(usage({ threadId: "s1", at: 0 })),
+      ].join("\n"),
+    );
+
+    let capturedQuery = "";
+    const parser = new OpenMausBotParser({
+      dataDir,
+      queryRows: async <T>(_dbPath: string, sql: string) => {
+        capturedQuery = sql;
+        return [
+          {
+            id: "uuid-b",
+            thread_id: "s1",
+            at,
+            role: "bot",
+            kind: "text",
+            json: JSON.stringify({ turnId: "" }),
+          },
+          {
+            id: "uuid-a",
+            thread_id: "s1",
+            at,
+            role: "user",
+            kind: "text",
+            json: "{}",
+          },
+          {
+            id: "uuid-zero",
+            thread_id: "s1",
+            at: 0,
+            role: "user",
+            kind: "text",
+            json: "{}",
+          },
+        ] as T[];
+      },
+    });
+
+    const result = await parser.parse();
+    expect(capturedQuery).toBe(
+      "SELECT id, thread_id, at, role, kind, json FROM messages",
+    );
+    expect(result.partial).toBe(true);
+    // uuid-a sorts before uuid-b at the same timestamp, so bot without turnId sees hasPrompt=true
+    expect(result.sessions).toHaveLength(1);
+    expect(result.sessions[0]).toMatchObject({
+      messageCount: 2,
+      userMessageCount: 1,
+    });
+    // Zero timestamp usage fell back to lastMessageAt of s1; orphan triggered partial
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]?.totalTokens).toBe(110);
+  });
 });

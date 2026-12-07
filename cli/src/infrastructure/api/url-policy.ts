@@ -38,6 +38,10 @@ function isLocalHost(hostname: string): boolean {
   );
 }
 
+// biome-ignore lint/suspicious/noControlCharactersInRegex: rejecting control characters in API URLs
+const API_URL_CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const AUTHORITY_USERINFO_RE = /^[a-zA-Z][a-zA-Z\d+\-.]*:\/\/[^/?#]*@/;
+
 /**
  * Why the API key must not be sent to `apiUrl`, or `null` when it may be.
  *
@@ -48,6 +52,10 @@ function isLocalHost(hostname: string): boolean {
  * addresses, where self-hosted servers often run without TLS.
  */
 export function getInsecureApiUrlReason(apiUrl: string): string | null {
+  if (API_URL_CONTROL_CHAR_RE.test(apiUrl)) {
+    return "API URL must not contain control characters.";
+  }
+
   let url: URL;
   try {
     url = new URL(apiUrl);
@@ -55,11 +63,23 @@ export function getInsecureApiUrlReason(apiUrl: string): string | null {
     return `Invalid API URL: ${apiUrl}`;
   }
 
-  if (url.protocol === "https:") return null;
-
-  if (url.protocol !== "http:") {
+  if (url.protocol !== "https:" && url.protocol !== "http:") {
     return `Unsupported API URL protocol "${url.protocol}". Use https://.`;
   }
+
+  if (url.username || url.password || AUTHORITY_USERINFO_RE.test(apiUrl)) {
+    return "API URL must not contain credentials (username or password).";
+  }
+
+  if (url.search || apiUrl.includes("?")) {
+    return "API URL must not contain a query string.";
+  }
+
+  if (url.hash || apiUrl.includes("#")) {
+    return "API URL must not contain a fragment.";
+  }
+
+  if (url.protocol === "https:") return null;
 
   return isLocalHost(url.hostname)
     ? null

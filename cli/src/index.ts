@@ -5,8 +5,11 @@ import { logger } from "./utils/logger.js";
 /** Exit code conventionally used for "terminated by SIGINT". */
 const EXIT_CANCELLED = 130;
 
-export function normalizeArgv(argv: string[]) {
-  return argv.filter((arg, index) => index < 2 || arg !== "--");
+export function normalizeArgv(argv: string[]): string[] {
+  if (argv[2] === "--") {
+    return [...argv.slice(0, 2), ...argv.slice(3)];
+  }
+  return [...argv];
 }
 
 export async function run(argv = process.argv) {

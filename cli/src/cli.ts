@@ -1,4 +1,4 @@
-import { Command, Option } from "commander";
+import { Command, InvalidArgumentError, Option } from "commander";
 import { handleConfig } from "./commands/config";
 import { runDaemon } from "./commands/daemon";
 import { runHome } from "./commands/home";
@@ -8,10 +8,33 @@ import { runServiceCommand } from "./commands/service";
 import { runStatus } from "./commands/status";
 import { runSyncCommand } from "./commands/sync";
 import { runUninstall } from "./commands/uninstall";
+import { loadConfig } from "./infrastructure/config/manager";
 import { getCliVersion } from "./infrastructure/runtime/cli-version";
 import { isInteractiveTerminal } from "./infrastructure/ui/prompts";
+import { isValidLogLevel, logger } from "./utils/logger";
 
 const CLI_VERSION = getCliVersion();
+
+export function parseIntervalMs(value: string): number {
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new InvalidArgumentError(
+      "Sync interval must be a positive integer (milliseconds).",
+    );
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    throw new InvalidArgumentError(
+      "Sync interval must be a positive integer (milliseconds).",
+    );
+  }
+  return parsed;
+}
+
+function applyConfiguredLogLevel(): void {
+  const configuredLevel = loadConfig()?.logLevel;
+  logger.setLevel(isValidLogLevel(configuredLevel) ? configuredLevel : "info");
+}
 
 async function loadParsers(): Promise<void> {
   const { ensureParsersRegistered } = await import(
@@ -29,13 +52,16 @@ export function createCli(): Command {
     .version(CLI_VERSION)
     .showHelpAfterError()
     .showSuggestionAfterError()
-    .helpCommand("help [command]", "Display help for command");
+    .allowExcessArguments(true)
+    .helpCommand("help [command]", "Display help for command")
+    .hook("preAction", () => {
+      applyConfiguredLogLevel();
+    });
 
   // Default action: show help or error for unknown commands
   program.action(async () => {
-    const userArgs = process.argv.slice(2).filter((a) => !a.startsWith("-"));
-    if (userArgs.length > 0) {
-      program.error(`unknown command '${userArgs[0]}'`);
+    if (program.args.length > 0) {
+      program.error(`unknown command '${program.args[0]}'`);
     }
     if (isInteractiveTerminal()) {
       await loadParsers();
@@ -73,7 +99,7 @@ export function createCli(): Command {
   program
     .command("daemon")
     .description("Run continuous sync (every 30 minutes by default)")
-    .option("--interval <ms>", "Sync interval in milliseconds", parseInt)
+    .option("--interval <ms>", "Sync interval in milliseconds", parseIntervalMs)
     .addOption(new Option("--service").hideHelp())
     .action(async (opts) => {
       await loadParsers();

@@ -17,6 +17,7 @@ import {
   readFileSafe,
 } from "../infrastructure/fs/utils";
 import { registerParser } from "./registry";
+import { safeTimestamp, stripUtf8Bom } from "./shared/parsing-utils";
 import type { IParser, ToolDefinition } from "./types";
 
 const TOOL_ID = "qoder-cn";
@@ -55,11 +56,7 @@ export function getQoderCnConfigDir(
 }
 
 function parseTimestamp(value: unknown): Date | null {
-  if (typeof value !== "string" && typeof value !== "number") return null;
-  const normalized =
-    typeof value === "number" && value < 1e12 ? value * 1000 : value;
-  const timestamp = new Date(normalized);
-  return Number.isNaN(timestamp.getTime()) ? null : timestamp;
+  return safeTimestamp(value);
 }
 
 function tokenCount(value: unknown): number {
@@ -171,8 +168,7 @@ export class QoderCnParser implements IParser {
       const project = extractProjectFromPath(filePath, this.projectsDir);
       const fileIdentity = relative(this.projectsDir, filePath);
 
-      for (const [lineIndex, line] of content
-        .replace(/^\uFEFF/, "")
+      for (const [lineIndex, line] of stripUtf8Bom(content)
         .split("\n")
         .entries()) {
         if (!line.trim()) continue;
@@ -256,13 +252,16 @@ export class QoderCnParser implements IParser {
           cachedTokens: tokenCount(usage.cache_read_input_tokens),
           cacheCreationTokens,
         };
+        if (hasInvalidTokenCounts(entry)) {
+          partial = true;
+          continue;
+        }
         if (
-          hasInvalidTokenCounts(entry) ||
           entry.inputTokens +
             entry.outputTokens +
             entry.cachedTokens +
             (entry.cacheCreationTokens ?? 0) ===
-            0
+          0
         ) {
           // Qoder's own models can report only usage.credits. Keep the session
           // event above, but never turn credits into a fabricated token count.
@@ -293,10 +292,14 @@ export class QoderCnParser implements IParser {
     const entries: TokenUsageEntry[] = [];
     for (const requests of snapshots.values()) {
       const unidentified = requests.get("");
-      if (unidentified && requests.size === 2) {
-        const identified = Array.from(requests.entries()).find(([id]) => id);
-        if (identified) {
-          entries.push(selectSnapshot(unidentified, identified[1]).entry);
+      if (unidentified && requests.size >= 2) {
+        const identified = Array.from(requests.entries()).filter(([id]) => id);
+        if (identified.length === 1) {
+          entries.push(selectSnapshot(unidentified, identified[0][1]).entry);
+          continue;
+        }
+        if (identified.length > 1) {
+          entries.push(...identified.map(([, item]) => item.entry));
           continue;
         }
       }

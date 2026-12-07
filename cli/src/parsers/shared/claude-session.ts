@@ -89,7 +89,11 @@ export function getClaudeRoots(
   const cfg = env.CLAUDE_CONFIG_DIR?.trim();
   if (cfg) {
     let custom = cfg;
-    if (custom.startsWith("~")) custom = join(home, custom.slice(1));
+    if (custom === "~") {
+      custom = home;
+    } else if (custom.startsWith("~/") || custom.startsWith("~\\")) {
+      custom = join(home, custom.slice(2));
+    }
     custom = trimTrailingSeparators(custom, "/\\") || custom;
     roots.push(custom);
   }
@@ -356,12 +360,32 @@ interface CachedClaudeFileData {
   snapshots: CachedClaudeSnapshot[];
 }
 
+interface ScannedClaudeFileResult {
+  data: CachedClaudeFileData | null;
+  partial: boolean;
+}
+
 function scanClaudeFile(
   file: SourceFile,
   toolId: string,
-): CachedClaudeFileData | null {
-  const content = readFileSafe(file.filePath);
-  if (!content) return null;
+): ScannedClaudeFileResult {
+  const rawContent = readFileSafe(file.filePath);
+  if (rawContent === null) {
+    return { data: null, partial: existsSync(file.filePath) };
+  }
+  const content = rawContent.startsWith("\uFEFF")
+    ? rawContent.slice(1)
+    : rawContent;
+  if (!content) {
+    return {
+      data: {
+        hasMatchingProjectRecord: false,
+        events: [],
+        snapshots: [],
+      },
+      partial: false,
+    };
+  }
 
   // In desktop-only mode, files without any desktop entrypoint marker cannot
   // yield any accepted records. Skip splitting/parsing the entire file.
@@ -371,14 +395,18 @@ function scanClaudeFile(
     !content.includes("\\u00")
   ) {
     return {
-      hasMatchingProjectRecord: false,
-      events: [],
-      snapshots: [],
+      data: {
+        hasMatchingProjectRecord: false,
+        events: [],
+        snapshots: [],
+      },
+      partial: false,
     };
   }
 
   const sessionId = file.sessionId;
   let hasMatchingProjectRecord = false;
+  let partial = false;
   const fileEvents = new Map<string, CachedClaudeEvent>();
   const fileSnapshots = new Map<
     string,
@@ -400,34 +428,47 @@ function scanClaudeFile(
     const currentLineIndex = lineIndex++;
     start = newlineIndex === -1 ? contentLength + 1 : newlineIndex + 1;
 
-    if (!line.trim()) continue;
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+
+    // A valid JSONL record must be a JSON object; catch truncated/malformed
+    // lines before any keyword pre-filter can skip them.
+    if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) {
+      partial = true;
+      continue;
+    }
 
     // Fast-path pre-filter before full JSON.parse to skip non-matching lines
     // (e.g. huge progress/system/tool-output lines in non-desktop files).
     if (
       file.entrypointMode === "desktop-only" &&
-      !line.includes("claude-desktop") &&
-      !line.includes("\\u00")
+      !trimmed.includes("claude-desktop") &&
+      !trimmed.includes("\\u00")
     ) {
       continue;
     }
     if (
       file.projectSessionPolicy === "file" &&
-      !line.includes('"assistant"') &&
-      !line.includes('"user"') &&
-      !line.includes('"tool_use"') &&
-      !line.includes('"tool_result"') &&
-      !line.includes('"api-request"') &&
-      !line.includes('"attachment"') &&
-      !line.includes('"system"') &&
-      !line.includes("\\u00")
+      trimmed.includes('"type":') &&
+      !trimmed.includes('"assistant"') &&
+      !trimmed.includes('"user"') &&
+      !trimmed.includes('"tool_use"') &&
+      !trimmed.includes('"tool_result"') &&
+      !trimmed.includes('"api-request"') &&
+      !trimmed.includes('"attachment"') &&
+      !trimmed.includes('"system"') &&
+      !trimmed.includes("\\u00")
     ) {
       continue;
     }
 
     try {
-      const record = asRecord(JSON.parse(line));
-      if (!record || !acceptsRecord(record, file.entrypointMode)) {
+      const record = asRecord(JSON.parse(trimmed));
+      if (!record) {
+        partial = true;
+        continue;
+      }
+      if (!acceptsRecord(record, file.entrypointMode)) {
         continue;
       }
       if (
@@ -580,7 +621,8 @@ function scanClaudeFile(
         eventKey: existingPair?.eventKey ?? eventKey,
       });
     } catch {
-      // 单行损坏不阻断其余会话记录。
+      // 单行损坏不阻断其余会话记录，但标记 partial 避免覆盖云端快照或写入缓存。
+      partial = true;
     }
   }
 
@@ -628,9 +670,12 @@ function scanClaudeFile(
   }
 
   return {
-    hasMatchingProjectRecord,
-    events: Array.from(fileEvents.values()),
-    snapshots,
+    data: {
+      hasMatchingProjectRecord,
+      events: Array.from(fileEvents.values()),
+      snapshots,
+    },
+    partial,
   };
 }
 
@@ -660,10 +705,13 @@ export class ClaudeSessionParser implements IParser {
     const projectSessionIds = new Set<string>();
     const activeCacheKeys = fileCache ? new Set<string>() : null;
     let snapshotOrder = 0;
+    let partial = false;
 
     const loadFileData = (file: SourceFile): CachedClaudeFileData | null => {
       if (!fileCache) {
-        return scanClaudeFile(file, this.tool.id);
+        const scanned = scanClaudeFile(file, this.tool.id);
+        if (scanned.partial) partial = true;
+        return scanned.data;
       }
       const cacheKey = `${file.filePath}\u0000${file.entrypointMode}\u0000${file.projectSessionPolicy}\u0000${file.includeUsage ? "1" : "0"}\u0000${file.sessionId}\u0000${file.fileIdentity}`;
       activeCacheKeys?.add(cacheKey);
@@ -672,11 +720,13 @@ export class ClaudeSessionParser implements IParser {
       if (cached) {
         return cached;
       }
-      const parsed = scanClaudeFile(file, this.tool.id);
-      if (parsed) {
-        fileCache.set(cacheKey, fingerprint, parsed);
+      const scanned = scanClaudeFile(file, this.tool.id);
+      if (scanned.partial) {
+        partial = true;
+      } else if (scanned.data) {
+        fileCache.set(cacheKey, fingerprint, scanned.data);
       }
-      return parsed;
+      return scanned.data;
     };
 
     const mergeFile = (file: SourceFile) => {
@@ -770,6 +820,7 @@ export class ClaudeSessionParser implements IParser {
     return {
       buckets: aggregateToBuckets(entries),
       sessions: extractSessions(Array.from(sessionEvents.values()), entries),
+      ...(partial ? { partial: true } : {}),
     };
   }
 }

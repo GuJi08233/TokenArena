@@ -83,7 +83,7 @@ describe("AgyParser", () => {
   it("returns empty results and no files when every brain root is missing", async () => {
     const parser = new AgyParser({ homeDir: join(makeTempDir(), "missing") });
 
-    expect(parser.listSourceFiles()).toEqual([]);
+    expect(parser.listCacheInputs()).toEqual({ files: [], sqliteDbs: [] });
     expect(await parser.parse()).toEqual({ buckets: [], sessions: [] });
   });
 
@@ -210,7 +210,7 @@ describe("AgyParser", () => {
     const parser = new AgyParser({ brainRoots: [first, second] });
     const result = await parser.parse();
 
-    expect(parser.listSourceFiles()).toEqual([selected]);
+    expect(parser.listCacheInputs().files).toEqual([selected]);
     expect(result.buckets[0].inputTokens).toBe(10);
   });
 
@@ -256,7 +256,9 @@ describe("AgyParser", () => {
       env: { T3CODE_HOME: customT3 },
     });
 
-    expect(parser.listSourceFiles().sort()).toEqual(expected.sort());
+    expect((parser.listCacheInputs().files ?? []).sort()).toEqual(
+      expected.sort(),
+    );
     expect(getAgyBrainRoots({ T3CODE_HOME: customT3 }, home)).toHaveLength(7);
   });
 
@@ -286,14 +288,21 @@ describe("AgyParser", () => {
     expect(result.buckets[0].totalTokens).toBe(112);
   });
 
-  it("lists only transcript_full.jsonl files", () => {
-    const brain = join(makeTempDir(), "brain");
+  it("lists only transcript_full.jsonl files plus conversation_summaries.db and companion conversation DBs", () => {
+    const channelDir = makeTempDir();
+    const brain = join(channelDir, "brain");
     const transcript = writeTranscript(brain, "session-1", [response()]);
     writeFileSync(join(brain, "session-1", "other.jsonl"), "{}\n");
+    const summariesDb = join(channelDir, "conversation_summaries.db");
+    writeFileSync(summariesDb, "");
+    const companionDb = join(channelDir, "conversations", "session-1.db");
+    mkdirSync(dirname(companionDb), { recursive: true });
+    writeFileSync(companionDb, "");
 
-    expect(new AgyParser({ brainRoots: [brain] }).listSourceFiles()).toEqual([
-      transcript,
-    ]);
+    expect(new AgyParser({ brainRoots: [brain] }).listCacheInputs()).toEqual({
+      files: [transcript],
+      sqliteDbs: [summariesDb, companionDb].sort(),
+    });
   });
 
   it("parses backticked model selection notices and normalizes display names", () => {
@@ -335,7 +344,10 @@ describe("AgyParser", () => {
 
     // When only Desktop-owned conversations exist, agy reports not installed.
     const desktopOnlyParser = new AgyParser({ homeDir: home, env: {} });
-    expect(desktopOnlyParser.listSourceFiles()).toEqual([]);
+    expect(desktopOnlyParser.listCacheInputs()).toEqual({
+      files: [],
+      sqliteDbs: [],
+    });
     expect(desktopOnlyParser.isInstalled()).toBe(false);
     expect(await desktopOnlyParser.parse()).toEqual({
       buckets: [],
@@ -348,16 +360,18 @@ describe("AgyParser", () => {
       response({ input: 10, output: 2 }),
     ]);
     mkdirSync(cliConversations, { recursive: true });
-    writeFileSync(join(cliConversations, "cli-session.db"), "");
+    const cliDb = join(cliConversations, "cli-session.db");
+    writeFileSync(cliDb, "");
     const cliTranscript = writeTranscript(cliBrain, "cli-session", [
       response({ input: 20, output: 4 }),
     ]);
 
     const parser = new AgyParser({ homeDir: home, env: {} });
     expect(parser.isInstalled()).toBe(true);
-    expect(parser.listSourceFiles().sort()).toEqual(
+    expect((parser.listCacheInputs().files ?? []).sort()).toEqual(
       [orphanTranscript, cliTranscript].sort(),
     );
+    expect(parser.listCacheInputs().sqliteDbs).toEqual([cliDb]);
     const result = await parser.parse();
     expect(result.buckets[0]).toMatchObject({
       inputTokens: 30,
@@ -405,5 +419,18 @@ describe("AgyParser", () => {
     expect(
       modelFromSettingsChange("Model Selection from Foo to Bar"),
     ).toBeNull();
+  });
+
+  it("marks zero/out-of-range timestamps as partial instead of emitting 1970-01-01", async () => {
+    const brain = join(makeTempDir(), "brain");
+    writeTranscript(brain, "session-bad-ts", [
+      { ...response({ stepIndex: 1, input: 100 }), created_at: 0 },
+      response({ stepIndex: 2, input: 50, output: 10 }),
+    ]);
+
+    const result = await new AgyParser({ brainRoots: [brain] }).parse();
+    expect(result.partial).toBe(true);
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0].inputTokens).toBe(50);
   });
 });

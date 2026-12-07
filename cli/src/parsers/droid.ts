@@ -10,6 +10,11 @@ import type {
 } from "../domain/types";
 import { readFileSafe } from "../infrastructure/fs/utils";
 import { registerParser } from "./registry";
+import {
+  safeTimestamp,
+  safeTokenCount,
+  stripUtf8Bom,
+} from "./shared/parsing-utils";
 import type { IParser, ToolDefinition } from "./types";
 
 const TOOL_ID = "droid";
@@ -17,15 +22,15 @@ const TOOL_NAME = "Droid";
 const DEFAULT_DATA_DIR = join(homedir(), ".factory", "sessions");
 
 interface DroidMessageEvent {
-  type?: string;
-  timestamp?: string;
+  type?: unknown;
+  timestamp?: unknown;
   message?: {
-    role?: string;
+    role?: unknown;
   };
 }
 
 interface DroidSettings {
-  model?: string;
+  model?: unknown;
   tokenUsage?: {
     inputTokens?: unknown;
     outputTokens?: unknown;
@@ -51,11 +56,7 @@ function findSessionFiles(dir: string): string[] {
       const fullPath = join(dir, entry.name);
       if (entry.isDirectory()) {
         results.push(...findSessionFiles(fullPath));
-      } else if (
-        entry.isFile() &&
-        entry.name.endsWith(".jsonl") &&
-        !entry.name.endsWith(".settings.json")
-      ) {
+      } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
         results.push(fullPath);
       }
     }
@@ -69,11 +70,6 @@ function findSessionFiles(dir: string): string[] {
 export function extractDroidProject(slug: string): string {
   const parts = slug.split("-").filter(Boolean);
   return parts.length > 0 ? parts[parts.length - 1] : "unknown";
-}
-
-function toSafeNumber(value: unknown): number {
-  const numberValue = Number(value);
-  return Number.isFinite(numberValue) ? numberValue : 0;
 }
 
 export class DroidParser implements IParser {
@@ -91,35 +87,49 @@ export class DroidParser implements IParser {
 
     const entries: TokenUsageEntry[] = [];
     const sessionEvents: SessionEvent[] = [];
+    let partial = false;
 
     for (const filePath of sessionFiles) {
       const sessionId = filePath;
       const project = extractDroidProject(basename(dirname(filePath)));
-      let firstMessageTimestamp: Date | null = null;
+      let lastMessageTimestamp: Date | null = null;
 
       const content = readFileSafe(filePath);
+      if (content === null) {
+        if (existsSync(filePath)) partial = true;
+        continue;
+      }
       if (!content) continue;
 
-      for (const line of content.split("\n")) {
+      for (const line of stripUtf8Bom(content).split("\n")) {
         if (!line.trim()) continue;
 
         let obj: DroidMessageEvent;
         try {
-          obj = JSON.parse(line) as DroidMessageEvent;
+          const parsed: unknown = JSON.parse(line);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            partial = true;
+            continue;
+          }
+          obj = parsed as DroidMessageEvent;
         } catch {
+          partial = true;
           continue;
         }
 
-        if (obj.type !== "message" || !obj.timestamp) continue;
+        if (obj.type !== "message" || obj.timestamp == null) continue;
 
-        const timestamp = new Date(obj.timestamp);
-        if (Number.isNaN(timestamp.getTime())) continue;
+        const timestamp = safeTimestamp(obj.timestamp);
+        if (!timestamp) continue;
 
         const role = obj.message?.role;
         if (role !== "user" && role !== "assistant") continue;
 
-        if (firstMessageTimestamp === null) {
-          firstMessageTimestamp = timestamp;
+        if (
+          lastMessageTimestamp === null ||
+          timestamp.getTime() >= lastMessageTimestamp.getTime()
+        ) {
+          lastMessageTimestamp = timestamp;
         }
 
         sessionEvents.push({
@@ -136,28 +146,37 @@ export class DroidParser implements IParser {
         `${basename(filePath, ".jsonl")}.settings.json`,
       );
       const settingsContent = readFileSafe(settingsPath);
-      if (!settingsContent || firstMessageTimestamp === null) continue;
+      if (settingsContent === null) {
+        if (existsSync(settingsPath)) partial = true;
+        continue;
+      }
+      if (!settingsContent || lastMessageTimestamp === null) continue;
 
       let settings: DroidSettings;
       try {
-        settings = JSON.parse(settingsContent) as DroidSettings;
+        const parsed: unknown = JSON.parse(stripUtf8Bom(settingsContent));
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          partial = true;
+          continue;
+        }
+        settings = parsed as DroidSettings;
       } catch {
+        partial = true;
         continue;
       }
 
       const tokenUsage = settings.tokenUsage;
-      if (!tokenUsage) continue;
+      if (!tokenUsage || typeof tokenUsage !== "object") continue;
 
-      const cachedTokens = toSafeNumber(tokenUsage.cacheReadTokens);
-      const reasoningTokens = toSafeNumber(tokenUsage.thinkingTokens);
-      const inputTokens = Math.max(
-        0,
-        toSafeNumber(tokenUsage.inputTokens) - cachedTokens,
+      const rawInput = safeTokenCount(tokenUsage.inputTokens);
+      const rawOutput = safeTokenCount(tokenUsage.outputTokens);
+      const cachedTokens = safeTokenCount(tokenUsage.cacheReadTokens);
+      const reasoningTokens = Math.min(
+        rawOutput,
+        safeTokenCount(tokenUsage.thinkingTokens),
       );
-      const outputTokens = Math.max(
-        0,
-        toSafeNumber(tokenUsage.outputTokens) - reasoningTokens,
-      );
+      const inputTokens = Math.max(0, rawInput - cachedTokens);
+      const outputTokens = rawOutput - reasoningTokens;
 
       if (
         inputTokens === 0 &&
@@ -171,9 +190,12 @@ export class DroidParser implements IParser {
       entries.push({
         sessionId,
         source: TOOL_ID,
-        model: settings.model || "unknown",
+        model:
+          typeof settings.model === "string" && settings.model.trim()
+            ? settings.model.trim()
+            : "unknown",
         project,
-        timestamp: firstMessageTimestamp,
+        timestamp: lastMessageTimestamp,
         inputTokens,
         outputTokens,
         reasoningTokens,
@@ -184,6 +206,7 @@ export class DroidParser implements IParser {
     return {
       buckets: aggregateToBuckets(entries),
       sessions: extractSessions(sessionEvents, entries),
+      ...(partial ? { partial: true } : {}),
     };
   }
 
