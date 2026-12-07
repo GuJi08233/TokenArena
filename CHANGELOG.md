@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.35.0](https://github.com/GuJi08233/TokenArena/compare/v0.34.0...v0.35.0) (2026-12-07)
+
+
+### Features
+
+* **cli:** support OpenCode v2 token usage ([5f5f55b](https://github.com/GuJi08233/TokenArena/commit/5f5f55b2eeab5ad0584c4865fac864477bf12cb8))
+
+
+### Bug Fixes
+
+* **cli:** harden security, sync reliability, and token accounting across parsers ([0bcec0d](https://github.com/GuJi08233/TokenArena/commit/0bcec0df1108d83cfa86789d47a44dd599e9f3a7))
+* **desktop:** bind start_minimized before dropping MutexGuard in setup ([bb55791](https://github.com/GuJi08233/TokenArena/commit/bb55791176092bbf7cc074a058c4a43e8fc82ecb))
+* **desktop:** harden updater, CSP, worker lifecycle, scheduler, and analytics UI ([f4c38c8](https://github.com/GuJi08233/TokenArena/commit/f4c38c8bc6c5543a07d40891ea7d55934998255e))
+* **web:** drop ON COMMIT DROP in drop_muse_sessions migration for fresh deploys ([2014ad8](https://github.com/GuJi08233/TokenArena/commit/2014ad8afdf1c91b613245deeacfdf194d31504b))
+* **web:** patch prototype pollution, harden auth/CSRF/privacy, and fix ingest/UI bugs ([e946025](https://github.com/GuJi08233/TokenArena/commit/e9460251f378e1df44bf57223d80a15f263e9b70))
+
 ## [0.34.0](https://github.com/GuJi08233/TokenArena/compare/v0.33.1...v0.34.0) (2026-12-07)
 
 
