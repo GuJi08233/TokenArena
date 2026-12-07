@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.36.0](https://github.com/GuJi08233/TokenArena/compare/v0.35.3...v0.36.0) (2026-12-07)
+
+
+### Features
+
+* **web:** add admin panel APIs, UI dashboard, and i18n messages ([a39108b](https://github.com/GuJi08233/TokenArena/commit/a39108b3f0e3046addd74098a098e72c94f1bc8e))
+* **web:** add admin settings and leaderboard moderation schema ([1a7b16d](https://github.com/GuJi08233/TokenArena/commit/1a7b16d367537935508467112dfc9799ba35d945))
+* **web:** add SystemOne moderation engine and leaderboard exclusion pipeline ([9ecb46f](https://github.com/GuJi08233/TokenArena/commit/9ecb46ffa1738188a253311c4581ad3e0186d9f9))
+* **web:** align spend leaderboard tokens and add custom avatar upload ([efe11ea](https://github.com/GuJi08233/TokenArena/commit/efe11ead6113ec83ce757a3810e0c4ef706be5f4))
+* **web:** hot-reload auth, OAuth providers, site integrations, and admin nav ([7b3c9a7](https://github.com/GuJi08233/TokenArena/commit/7b3c9a7902a0f5affd58d0bcd78f3099d0f60e4d))
+* **web:** wire admin settings hot-reload and leaderboard exclusion recompute ([dc23af8](https://github.com/GuJi08233/TokenArena/commit/dc23af8659ee1bd8b852e5396bcf17f8315173f8))
+
 ## [0.35.3](https://github.com/GuJi08233/TokenArena/compare/v0.35.2...v0.35.3) (2026-12-07)
 
 
