@@ -142,6 +142,8 @@ export interface ParseResult {
    * result must neither replace the remote snapshot nor be cached.
    */
   partial?: boolean;
+  /** Optional human-readable diagnostic explaining why `incomplete` or `partial` was set. */
+  failureReason?: string;
 }
 
 /**

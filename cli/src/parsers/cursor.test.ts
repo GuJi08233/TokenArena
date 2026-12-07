@@ -161,6 +161,39 @@ describe("CursorParser", () => {
     );
   });
 
+  it("skips network requests and returns incomplete with reason when the JWT is already expired", async () => {
+    const dataDir = makeTempDir("tokenarena-cursor-expired-");
+    const dbPath = join(dataDir, "state.vscdb");
+    writeFileSync(dbPath, "", "utf-8");
+
+    const header = Buffer.from(JSON.stringify({ alg: "HS256" })).toString(
+      "base64url",
+    );
+    const expiredPayload = Buffer.from(
+      JSON.stringify({ sub: "user_1", exp: 1_700_000_000 }),
+    ).toString("base64url");
+    const expiredToken = `${header}.${expiredPayload}.sig`;
+
+    let fetched = false;
+    const parser = new CursorParser({
+      dbPath,
+      readToken: () => expiredToken,
+      fetchCsv: async () => {
+        fetched = true;
+        return SAMPLE_CSV;
+      },
+    });
+
+    const result = await parser.parse();
+    expect(fetched).toBe(false);
+    expect(result).toMatchObject({
+      buckets: [],
+      sessions: [],
+      incomplete: true,
+    });
+    expect(result.failureReason).toMatch(/login expired/i);
+  });
+
   it("returns empty for CSV with only headers", async () => {
     const parser = makeParser(
       "Date,Model,Input (w/ Cache Write),Input (w/o Cache Write),Cache Read,Output Tokens",
@@ -195,7 +228,7 @@ describe("CursorParser", () => {
       dbPath,
       fetchCsv: async () => SAMPLE_CSV,
     }).parse();
-    expect(fromCorruptDb).toEqual({
+    expect(fromCorruptDb).toMatchObject({
       buckets: [],
       sessions: [],
       incomplete: true,
@@ -208,7 +241,7 @@ describe("CursorParser", () => {
       },
       fetchCsv: async () => SAMPLE_CSV,
     }).parse();
-    expect(fromMissingDriver).toEqual({
+    expect(fromMissingDriver).toMatchObject({
       buckets: [],
       sessions: [],
       incomplete: true,

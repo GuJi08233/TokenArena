@@ -72,17 +72,35 @@ async function readAccessToken(dbPath: string): Promise<string | null> {
   return token || null;
 }
 
-function decodeJwtSub(token: string): string | null {
+function decodeJwtPayload(token: string): Record<string, unknown> | null {
   const payload = token.split(".")[1];
   if (!payload) return null;
   try {
     const b64 = payload.replace(/-/g, "+").replace(/_/g, "/");
     const padded = b64.padEnd(Math.ceil(b64.length / 4) * 4, "=");
-    const json = JSON.parse(Buffer.from(padded, "base64").toString("utf-8"));
-    return typeof json.sub === "string" ? json.sub.trim() : null;
+    const parsed = JSON.parse(
+      Buffer.from(padded, "base64").toString("utf-8"),
+    ) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
   } catch {
     return null;
   }
+}
+
+function decodeJwtSub(token: string): string | null {
+  const json = decodeJwtPayload(token);
+  return typeof json?.sub === "string" ? json.sub.trim() : null;
+}
+
+export function isJwtExpired(token: string, nowMs = Date.now()): boolean {
+  const json = decodeJwtPayload(token);
+  return (
+    typeof json?.exp === "number" &&
+    Number.isFinite(json.exp) &&
+    json.exp * 1000 <= nowMs
+  );
 }
 
 export function resolveCursorWebBaseUrl(
@@ -257,7 +275,12 @@ export class CursorParser implements IParser {
     // success, a `--rebuild` or snapshot reset dropped all Cursor history.
     const unavailable = (reason: string): ParseResult => {
       logger.warn(`Cursor usage export unavailable (${reason}).`);
-      return { buckets: [], sessions: [], incomplete: true };
+      return {
+        buckets: [],
+        sessions: [],
+        incomplete: true,
+        failureReason: reason,
+      };
     };
 
     let token: string | null;
@@ -268,6 +291,11 @@ export class CursorParser implements IParser {
       return unavailable(`token db read failed: ${reason}`);
     }
     if (!token) return { buckets: [], sessions: [] };
+    if (isJwtExpired(token)) {
+      return unavailable(
+        "Cursor login expired (JWT expired); sign in to Cursor to sync",
+      );
+    }
 
     let csv: string;
     try {

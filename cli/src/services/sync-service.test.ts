@@ -680,6 +680,64 @@ describe("runSync rebuild safeguards", () => {
     expect(syncApi.release).toHaveBeenCalledOnce();
   });
 
+  it("includes detailed failedSourceReasons in rebuild errors when available", async () => {
+    rememberSnapshot();
+    snapshot.failedSources = ["codex", "opencode"];
+    (
+      snapshot as typeof snapshot & {
+        failedSourceReasons?: Record<string, string>;
+      }
+    ).failedSourceReasons = {
+      codex: "1 unverified fork rollout(s) skipped (rollout-1.jsonl)",
+      opencode: "database locked",
+    };
+    await expect(
+      runSync(config, { ...options, rebuild: true }),
+    ).rejects.toThrow(
+      "Details: codex: 1 unverified fork rollout(s) skipped (rollout-1.jsonl); opencode: database locked.",
+    );
+  });
+
+  it("allows rebuild when cursor fails with expired auth and local manifest has no prior cursor history", async () => {
+    rememberSnapshot();
+    snapshot.failedSources = ["cursor"];
+    (
+      snapshot as typeof snapshot & {
+        failedSourceReasons?: Record<string, string>;
+      }
+    ).failedSourceReasons = {
+      cursor: "Cursor usage export auth failed (401 Unauthorized)",
+    };
+
+    expect(await runSync(config, { ...options, rebuild: true })).toEqual({
+      buckets: 1,
+      sessions: 1,
+    });
+    expect(syncApi.deleteDeviceData).toHaveBeenCalledOnce();
+    expect(syncApi.ingest).toHaveBeenCalledOnce();
+  });
+
+  it("still blocks rebuild when cursor fails with expired auth and local manifest has prior cursor history", async () => {
+    rememberSnapshot();
+    if (!manifest) throw new Error("fixture");
+    manifest.buckets[
+      "device-current|cursor|gpt-5|proj|2026-03-26T10:00:00.000Z"
+    ] = "hash";
+    snapshot.failedSources = ["cursor"];
+    (
+      snapshot as typeof snapshot & {
+        failedSourceReasons?: Record<string, string>;
+      }
+    ).failedSourceReasons = {
+      cursor: "Cursor usage export auth failed (401 Unauthorized)",
+    };
+
+    await expect(
+      runSync(config, { ...options, rebuild: true }),
+    ).rejects.toThrow("incomplete or failed parsers (cursor)");
+    expect(syncApi.deleteDeviceData).not.toHaveBeenCalled();
+  });
+
   it("continues syncing healthy parser results during normal sync", async () => {
     snapshot.failedSources = ["unavailable-tool"];
     expect(await runSync(config, options)).toEqual({ buckets: 1, sessions: 1 });

@@ -976,46 +976,53 @@ describe("Codex usage and replay regressions", () => {
     });
   });
 
-  it("uses 1-second fork tolerance and defers forks whose parent stopped far before cutoff", async () => {
-    const dirWithin1s = makeTempDir("tokenarena-codex-tol-ok-");
-    writeFixture(dirWithin1s, "parent", [
-      metadata("parent"),
-      {
-        ...tokenEvent(1, counters(100)),
-        timestamp: "2026-07-10T03:00:04.500Z",
-      },
-    ]);
-    writeFixture(dirWithin1s, "child", [
-      {
-        ...metadata("child", { forked_from_id: "parent" }),
-        timestamp: "2026-07-10T03:00:05.000Z",
-      },
-      tokenEvent(6, counters(100)),
-      tokenEvent(7, counters(150)),
-    ]);
-    const ok = await new CodexParser(dirWithin1s).parse();
-    expect(ok.partial).toBeUndefined();
-    expect(bucketTotal(ok)).toBe(150);
-
-    const dirStaleParent = makeTempDir("tokenarena-codex-tol-stale-");
-    writeFixture(dirStaleParent, "parent", [
+  it("accepts timestamp-based forks created hours after parent activity and still defers incomplete ordinal forks", async () => {
+    const dirDelayedFork = makeTempDir("tokenarena-codex-delayed-fork-");
+    writeFixture(dirDelayedFork, "parent", [
       metadata("parent"),
       {
         ...tokenEvent(1, counters(100)),
         timestamp: "2026-07-10T02:00:00.000Z",
       },
     ]);
-    writeFixture(dirStaleParent, "child", [
+    writeFixture(dirDelayedFork, "child", [
       {
         ...metadata("child", { forked_from_id: "parent" }),
+        timestamp: "2026-07-10T10:00:05.000Z",
+      },
+      {
+        ...tokenEvent(6, counters(100)),
+        timestamp: "2026-07-10T10:00:06.000Z",
+      },
+      {
+        ...tokenEvent(7, counters(150)),
+        timestamp: "2026-07-10T10:00:07.000Z",
+      },
+    ]);
+    const ok = await new CodexParser(dirDelayedFork).parse();
+    expect(ok.partial).toBeUndefined();
+    expect(bucketTotal(ok)).toBe(150);
+
+    const dirShortOrdinal = makeTempDir("tokenarena-codex-ord-short-");
+    writeFixture(dirShortOrdinal, "parent", [
+      { ...metadata("parent"), ordinal: 0 },
+      { ...tokenEvent(1, counters(100)), ordinal: 3 },
+    ]);
+    writeFixture(dirShortOrdinal, "child", [
+      {
+        ...metadata("child", {
+          forked_from_id: "parent",
+          forked_from_ordinal_exclusive: 10,
+        }),
         timestamp: "2026-07-10T03:00:05.000Z",
+        ordinal: 0,
       },
       tokenEvent(6, counters(100)),
       tokenEvent(7, counters(150)),
     ]);
     const warning = vi.spyOn(logger, "warn").mockImplementation(() => {});
     try {
-      const deferred = await new CodexParser(dirStaleParent).parse();
+      const deferred = await new CodexParser(dirShortOrdinal).parse();
       expect(deferred.partial).toBe(true);
     } finally {
       warning.mockRestore();

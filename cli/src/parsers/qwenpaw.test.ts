@@ -345,7 +345,7 @@ describe("QwenPawParser", () => {
       firstMessageAt: "2026-04-29T06:05:00.000Z",
       lastMessageAt: "2026-04-29T06:10:00.000Z",
       durationSeconds: 300,
-      activeSeconds: 0,
+      activeSeconds: 300,
       messageCount: 2,
       userMessageCount: 1,
       primaryModel: "",

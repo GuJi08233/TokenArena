@@ -50,6 +50,13 @@ export const MAX_INGEST_PAYLOAD_BYTES = 8 * 1024 * 1024;
 const INGEST_MIN_TIMESTAMP_MS = Date.UTC(2020, 0, 1);
 const INGEST_FUTURE_TOLERANCE_MS = 15 * 60 * 60 * 1000;
 const INGEST_MAX_SESSION_MODEL_USAGES = 100;
+const INGEST_MAX_TOKEN_COUNT = 200_000_000;
+const INGEST_MAX_BUCKET_INPUT_TOKENS = 50_000_000;
+const INGEST_MAX_BUCKET_OUTPUT_TOKENS = 20_000_000;
+const INGEST_MAX_BUCKET_REASONING_TOKENS = 20_000_000;
+const INGEST_MAX_BUCKET_GENERATION_TOKENS = 20_000_000;
+const INGEST_MEGA_GENERATION_THRESHOLD = 1_000_000;
+const INGEST_MIN_PROMPT_FOR_MEGA_GENERATION = 1_000;
 /** Bounded parallelism for intermediate (non-achievement) upload batches. */
 const UPLOAD_CONCURRENCY = 3;
 const PROGRESS_THROTTLE_MS = 50;
@@ -165,6 +172,45 @@ export interface SyncResult {
   skipped?: "locked";
 }
 
+const EXPIRED_CURSOR_AUTH_PATTERN =
+  /\b(?:401|403)\b|login expired|auth failed/i;
+
+function manifestHasSource(manifest: UploadManifest, source: string): boolean {
+  for (const key of Object.keys(manifest.buckets)) {
+    if (key.split("|")[1] === source) return true;
+  }
+  for (const key of Object.keys(manifest.sessions)) {
+    if (key.split("|")[1] === source) return true;
+  }
+  return false;
+}
+
+function isExpiredCursorAuthOnly(
+  source: string,
+  reason: string | undefined,
+  manifest: UploadManifest | null,
+): boolean {
+  return (
+    source === "cursor" &&
+    Boolean(reason && EXPIRED_CURSOR_AUTH_PATTERN.test(reason)) &&
+    manifest !== null &&
+    !manifestHasSource(manifest, "cursor")
+  );
+}
+
+function formatFailedSourceDetails(
+  failedSources: string[],
+  failedSourceReasons?: Record<string, string>,
+): string {
+  if (!failedSourceReasons) return "";
+  const entries = failedSources
+    .map((src) =>
+      failedSourceReasons[src] ? `${src}: ${failedSourceReasons[src]}` : null,
+    )
+    .filter((entry): entry is string => entry !== null);
+  return entries.length > 0 ? ` Details: ${entries.join("; ")}.` : "";
+}
+
 function stripNul(value: string): string {
   return value.includes("\u0000") ? value.replaceAll("\u0000", "") : value;
 }
@@ -236,9 +282,24 @@ export function filterValidUploadRecords(
   let skippedBuckets = 0;
 
   for (const bucket of buckets) {
+    const cacheCreation = bucket.cacheCreationTokens ?? 0;
+    const generationTokens = bucket.outputTokens + bucket.reasoningTokens;
+    const promptSideTokens =
+      bucket.inputTokens + bucket.cachedTokens + cacheCreation;
+    const exceedsPhysicalBounds =
+      bucket.inputTokens > INGEST_MAX_BUCKET_INPUT_TOKENS ||
+      bucket.outputTokens > INGEST_MAX_BUCKET_OUTPUT_TOKENS ||
+      bucket.reasoningTokens > INGEST_MAX_BUCKET_REASONING_TOKENS ||
+      bucket.cachedTokens > INGEST_MAX_TOKEN_COUNT ||
+      cacheCreation > INGEST_MAX_TOKEN_COUNT ||
+      generationTokens > INGEST_MAX_BUCKET_GENERATION_TOKENS ||
+      (generationTokens > INGEST_MEGA_GENERATION_THRESHOLD &&
+        promptSideTokens < INGEST_MIN_PROMPT_FOR_MEGA_GENERATION);
+
     if (
       bucket.source.trim().length === 0 ||
-      !isIngestTimestampValid(bucket.bucketStart, maxMs)
+      !isIngestTimestampValid(bucket.bucketStart, maxMs) ||
+      exceedsPhysicalBounds
     ) {
       skippedBuckets++;
       continue;
@@ -581,11 +642,37 @@ export async function runSync(
       sessions: allSessions,
       parserResults,
       failedSources = [],
+      failedSourceReasons,
     } = await runAllParsers();
 
-    if (rebuild && failedSources.length > 0) {
+    const previousManifestForRebuild = rebuild ? loadUploadManifest() : null;
+    const blockingRebuildSources = rebuild
+      ? failedSources.filter((src) => {
+          if (
+            isExpiredCursorAuthOnly(
+              src,
+              failedSourceReasons?.[src],
+              previousManifestForRebuild,
+            )
+          ) {
+            if (!quiet) {
+              logger.warn(
+                "Skipping expired cursor auth during rebuild (no prior Cursor history in local manifest).",
+              );
+            }
+            return false;
+          }
+          return true;
+        })
+      : failedSources;
+
+    if (rebuild && blockingRebuildSources.length > 0) {
+      const details = formatFailedSourceDetails(
+        blockingRebuildSources,
+        failedSourceReasons,
+      );
       throw new SyncFailure(
-        `Cannot rebuild: incomplete or failed parsers (${failedSources.join(", ")}). Remote history has not been changed.`,
+        `Cannot rebuild: incomplete or failed parsers (${blockingRebuildSources.join(", ")}).${details} Remote history has not been changed.`,
         "error",
       );
     }
@@ -743,11 +830,21 @@ export async function runSync(
           previous: previousManifest,
           scopeChangedReasons: uploadDiff.scopeChangedReasons,
         });
-    if (snapshotResetDeviceId && failedSources.length > 0) {
+    const blockingResetSources = failedSources.filter(
+      (src) =>
+        !isExpiredCursorAuthOnly(
+          src,
+          failedSourceReasons?.[src],
+          previousManifest,
+        ),
+    );
+    if (snapshotResetDeviceId && blockingResetSources.length > 0) {
+      const details = formatFailedSourceDetails(
+        blockingResetSources,
+        failedSourceReasons,
+      );
       throw new SyncFailure(
-        "Cannot replace the device snapshot: incomplete or failed parsers (" +
-          failedSources.join(", ") +
-          "). Remote history has not been changed.",
+        `Cannot replace the device snapshot: incomplete or failed parsers (${blockingResetSources.join(", ")}).${details} Remote history has not been changed.`,
         "error",
       );
     }

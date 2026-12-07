@@ -13,6 +13,7 @@ import {
   withSqliteReadonlySession,
 } from "../infrastructure/sqlite";
 import { registerParser } from "./registry";
+import { normalizeTiming } from "./shared/antigravity-meta";
 import {
   extractProjectLeaf,
   safeTimestamp,
@@ -337,8 +338,9 @@ export class MimocodeParser implements IParser {
         projectBySession.set(rawSessionId, project);
       }
 
-      const timestamp =
-        safeTimestamp(row.timeCreated) ?? safeTimestamp(row.timeCompleted);
+      const created = safeTimestamp(row.timeCreated);
+      const completed = safeTimestamp(row.timeCompleted);
+      const timestamp = created ?? completed;
       if (!timestamp) continue;
 
       const model = getNonEmptyString(row.modelID) ?? "unknown";
@@ -364,6 +366,15 @@ export class MimocodeParser implements IParser {
         continue;
       }
 
+      const timing =
+        created && completed && completed.getTime() > created.getTime()
+          ? normalizeTiming(
+              completed.getTime() - created.getTime(),
+              undefined,
+              false,
+            )
+          : undefined;
+
       entries.push({
         sessionId,
         source: TOOL_ID,
@@ -375,6 +386,9 @@ export class MimocodeParser implements IParser {
         reasoningTokens,
         cachedTokens,
         cacheCreationTokens,
+        ...(timing?.durationMs !== undefined
+          ? { durationMs: timing.durationMs }
+          : {}),
       });
     }
 

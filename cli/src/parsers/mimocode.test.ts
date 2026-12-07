@@ -170,6 +170,7 @@ describe("MimocodeParser", () => {
     expect(result.sessions.length).toBeGreaterThan(0);
     expect(result.sessions[0].source).toBe("mimocode");
     expect(result.sessions[0].project).toBe("my-project");
+    expect(result.sessions[0].activeSeconds).toBe(11);
   });
 
   it("skips messages with zero token usage", async () => {

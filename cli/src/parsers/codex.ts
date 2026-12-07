@@ -748,12 +748,10 @@ export class CodexParser implements IParser {
             ? threadIndex.get(file.parentId)
             : undefined;
           const cutoff = file.rootTimestampOrder;
-          // fork 在父会话写入 session_meta 的瞬间发生，父文件此后不会再有
-          // 早于该时刻的增量事件；但时间戳精度（父为整毫秒、fork meta 含
-          // 亚毫秒）会让父最大时间戳显得略早于截止点。fork 元数据带有
-          // forked_from_ordinal_exclusive 时，按父线程记录的 ordinal
-          // 核验覆盖范围；ordinal 允许跳号，也可能分布在多个 rollout 文件。
-          // 旧格式日志没有 ordinal 时回退到时间戳容差（1 秒 = 1_000_000_000ns）。
+          // fork 元数据带有 forked_from_ordinal_exclusive 时，按父线程记录的
+          // ordinal 核验覆盖范围；ordinal 允许跳号，也可能分布在多个 rollout 文件。
+          // 无 ordinal 时，用户可能在父会话结束数秒、数小时甚至数天后才发起 fork，
+          // 只要父线程本身可完整解析，按 cutoff 过滤父时间线即可精确剥离重放前缀。
           const parentMaxOrdinal = parent
             ? parent.files.reduce<number | null>(
                 (max, rollout) =>
@@ -767,8 +765,7 @@ export class CodexParser implements IParser {
           const coverageOk = parent
             ? file.forkOrdinalExclusive !== null && parentMaxOrdinal !== null
               ? parentMaxOrdinal >= file.forkOrdinalExclusive - 1
-              : cutoff !== null &&
-                parent.latestTimestampOrder >= cutoff - 1_000_000_000n
+              : cutoff !== null
             : false;
           if (
             file.parentConflict ||
@@ -887,11 +884,17 @@ export class CodexParser implements IParser {
     }
 
     if (deferred.length === 0) {
+      const failureReason = incomplete
+        ? "unreadable rollout file(s)"
+        : partial
+          ? "malformed or incomplete JSONL line(s)"
+          : undefined;
       return {
         buckets: aggregateToBuckets(entries),
         sessions: extractSessions(sessionEvents, entries),
         ...(partial ? { partial: true } : {}),
         ...(incomplete ? { incomplete: true } : {}),
+        ...(failureReason ? { failureReason } : {}),
       };
     }
 
@@ -904,8 +907,13 @@ export class CodexParser implements IParser {
     const withheldKey = (model: string, timestamp: Date) =>
       `${model}|${roundToHalfHour(timestamp).toISOString()}`;
     const withheldKeys = new Set<string>();
+    const deferredFileNames: string[] = [];
     for (const thread of deferred) {
       for (const file of thread.files) {
+        const name = file.path.split(/[\\/]/).pop();
+        if (name && deferredFileNames.length < 2) {
+          deferredFileNames.push(name);
+        }
         for (const token of file.tokens) {
           if (token.timestamp) {
             withheldKeys.add(withheldKey(token.model, token.timestamp));
@@ -924,6 +932,9 @@ export class CodexParser implements IParser {
         )
         .map((entry) => entry.sessionId),
     );
+    const deferredSummary =
+      deferredFileNames.length > 0 ? ` (${deferredFileNames.join(", ")})` : "";
+    const failureReason = `${deferred.length} unverified fork rollout(s) skipped${deferredSummary}`;
 
     return {
       buckets: aggregateToBuckets(keptEntries),
@@ -935,6 +946,7 @@ export class CodexParser implements IParser {
       ),
       partial: true,
       ...(incomplete ? { incomplete: true } : {}),
+      failureReason,
     };
   }
 }

@@ -84,7 +84,7 @@ async function expectDeferred(parser: SnowAppParser, reason: RegExp) {
   // bypass (Snow App has no listSourceFiles), never a user's registered parsers.
   vi.spyOn(registry, "getAllParsers").mockReturnValue([parser]);
   const warning = vi.spyOn(logger, "warn").mockImplementation(() => {});
-  expect(await runAllParsers()).toEqual({
+  expect(await runAllParsers()).toMatchObject({
     buckets: [],
     sessions: [],
     parserResults: [],

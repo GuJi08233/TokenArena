@@ -107,6 +107,7 @@ describe("LetcodeParser", () => {
       project: "unknown",
       messageCount: 2,
       userMessageCount: 1,
+      activeSeconds: 122,
       inputTokens: 10638 + (10766 - 10240),
       outputTokens: 79 + 65,
       reasoningTokens: 0,

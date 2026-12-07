@@ -38,6 +38,7 @@ export interface AllParsersResult {
   sessions: SessionMetadata[];
   parserResults: ParserResult[];
   failedSources?: string[];
+  failedSourceReasons?: Record<string, string>;
   entries?: CachedRequestEntry[];
 }
 
@@ -184,6 +185,7 @@ export async function runAllParsers(
   const allEntries: CachedRequestEntry[] = [];
   const parserResults: ParserResult[] = [];
   const failedSources = new Set<string>();
+  const failedSourceReasons: Record<string, string> = {};
 
   const parsers = getAllParsers();
   const settled = await mapWithConcurrency<IParser, SettledParse>(
@@ -198,14 +200,17 @@ export async function runAllParsers(
 
     if (outcome.status === "failed") {
       failedSources.add(parser.tool.id);
+      failedSourceReasons[parser.tool.id] = outcome.message;
       logger.warn(`${parser.tool.id} parser failed: ${outcome.message}`);
       continue;
     }
 
-    const { buckets, sessions, incomplete, partial } = outcome.result;
+    const { buckets, sessions, incomplete, partial, failureReason } =
+      outcome.result;
 
     if (incomplete) {
       failedSources.add(parser.tool.id);
+      failedSourceReasons[parser.tool.id] = failureReason ?? "incomplete scan";
       logger.warn(
         `${parser.tool.id} parser reported an incomplete scan; preserving its remote history.`,
       );
@@ -217,6 +222,9 @@ export async function runAllParsers(
       // What was returned is exact and uploads; only a rebuild or snapshot
       // reset, which would drop the withheld part remotely, stays blocked.
       failedSources.add(parser.tool.id);
+      failedSourceReasons[parser.tool.id] =
+        failureReason ??
+        "partial scan (unverified or malformed records withheld)";
       logger.warn(
         `${parser.tool.id} parser withheld usage it could not verify; uploading the rest and preserving its remote history.`,
       );
@@ -249,6 +257,9 @@ export async function runAllParsers(
     sessions: allSessions,
     parserResults,
     failedSources: Array.from(failedSources),
+    ...(Object.keys(failedSourceReasons).length > 0
+      ? { failedSourceReasons }
+      : {}),
     ...(captureEntries ? { entries: allEntries } : {}),
   };
 }

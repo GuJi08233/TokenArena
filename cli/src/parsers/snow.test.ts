@@ -496,7 +496,7 @@ describe("SnowParser", () => {
     expect(session.firstMessageAt).toBe(new Date(1783785917983).toISOString());
     expect(session.lastMessageAt).toBe(new Date(1783786459983).toISOString());
     expect(session.durationSeconds).toBe(542);
-    expect(session.activeSeconds).toBe(2);
+    expect(session.activeSeconds).toBe(4);
     expect(session.totalTokens).toBe(240);
     expect(session.primaryModel).toBe("gpt-5");
     expect(session.userPromptHours).toHaveLength(24);
@@ -749,8 +749,8 @@ describe("SnowParser", () => {
       lastMessageAt: new Date(T0 + 905_000).toISOString(),
       messageCount: 9,
       userMessageCount: 3,
-      // 10s → 600s across the compaction, then two single-reply turns.
-      activeSeconds: 590,
+      // 10s → 600s across the compaction (590s), plus two single-reply turns (15s).
+      activeSeconds: 605,
     });
   });
 

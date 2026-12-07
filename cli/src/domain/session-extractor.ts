@@ -8,6 +8,9 @@ import type {
   TokenUsageEntry,
 } from "./types";
 
+const MAX_SINGLE_RESPONSE_GAP_SECONDS = 600;
+const MAX_CLUSTER_GAP_SECONDS = 300;
+
 function toEntryTotalTokens(entry: TokenUsageEntry) {
   return (
     entry.inputTokens +
@@ -16,6 +19,40 @@ function toEntryTotalTokens(entry: TokenUsageEntry) {
     entry.cachedTokens +
     (entry.cacheCreationTokens ?? 0)
   );
+}
+
+function buildSessionTimedDurationMs(entries: TokenUsageEntry[]) {
+  const timedMsBySession = new Map<string, number>();
+
+  for (const entry of entries) {
+    if (!entry.sessionId) {
+      continue;
+    }
+
+    if (hasInvalidTokenCounts(entry)) {
+      continue;
+    }
+
+    if (
+      !(entry.timestamp instanceof Date) ||
+      !Number.isFinite(entry.timestamp.getTime())
+    ) {
+      continue;
+    }
+
+    if (
+      typeof entry.durationMs === "number" &&
+      Number.isFinite(entry.durationMs) &&
+      entry.durationMs > 0
+    ) {
+      timedMsBySession.set(
+        entry.sessionId,
+        (timedMsBySession.get(entry.sessionId) ?? 0) + entry.durationMs,
+      );
+    }
+  }
+
+  return timedMsBySession;
 }
 
 function buildSessionUsage(entries: TokenUsageEntry[]) {
@@ -95,6 +132,7 @@ export function extractSessions(
   const sessions: SessionMetadata[] = [];
   const host = hostname().replace(/\.local$/, "");
   const usageBySession = buildSessionUsage(entries);
+  const timedDurationBySession = buildSessionTimedDurationMs(entries);
 
   for (const [sessionId, sessionEvents] of groups) {
     sessionEvents.sort((a, b) => a.timestamp.getTime() - b.timestamp.getTime());
@@ -106,33 +144,79 @@ export function extractSessions(
     );
 
     let activeSeconds = 0;
+    let userPromptAt: Date | null = null;
     let turnStart: Date | null = null;
     let turnEnd: Date | null = null;
     let waitingForFirstResponse = false;
+    let assistantCountInTurn = 0;
+
+    const flushTurn = () => {
+      if (turnStart !== null && turnEnd !== null && turnEnd > turnStart) {
+        activeSeconds += Math.round(
+          (turnEnd.getTime() - turnStart.getTime()) / 1000,
+        );
+      } else if (
+        assistantCountInTurn === 1 &&
+        userPromptAt !== null &&
+        turnStart !== null &&
+        turnStart > userPromptAt
+      ) {
+        const gap = Math.round(
+          (turnStart.getTime() - userPromptAt.getTime()) / 1000,
+        );
+        if (gap > 0 && gap <= MAX_SINGLE_RESPONSE_GAP_SECONDS) {
+          activeSeconds += gap;
+        }
+      }
+    };
 
     for (const event of sessionEvents) {
       if (event.role === "user") {
-        if (turnStart !== null && turnEnd !== null && turnEnd > turnStart) {
-          activeSeconds += Math.round(
-            (turnEnd.getTime() - turnStart.getTime()) / 1000,
-          );
-        }
+        flushTurn();
+        userPromptAt = event.timestamp;
         turnStart = null;
         turnEnd = null;
+        assistantCountInTurn = 0;
         waitingForFirstResponse = true;
       } else if (waitingForFirstResponse) {
         turnStart = event.timestamp;
         turnEnd = event.timestamp;
+        assistantCountInTurn = 1;
         waitingForFirstResponse = false;
       } else if (turnStart !== null) {
         turnEnd = event.timestamp;
+        assistantCountInTurn += 1;
       }
     }
-    if (turnStart !== null && turnEnd !== null && turnEnd > turnStart) {
-      activeSeconds += Math.round(
-        (turnEnd.getTime() - turnStart.getTime()) / 1000,
-      );
+    flushTurn();
+
+    if (activeSeconds === 0 && durationSeconds > 0) {
+      const timedMs = timedDurationBySession.get(sessionId) ?? 0;
+      if (timedMs > 0) {
+        activeSeconds = Math.min(Math.round(timedMs / 1000), durationSeconds);
+      }
     }
+
+    if (
+      activeSeconds === 0 &&
+      sessionEvents.length > 1 &&
+      durationSeconds > 0
+    ) {
+      let clusteredSeconds = 0;
+      for (let i = 1; i < sessionEvents.length; i++) {
+        const gap = Math.round(
+          (sessionEvents[i].timestamp.getTime() -
+            sessionEvents[i - 1].timestamp.getTime()) /
+            1000,
+        );
+        if (gap > 0 && gap <= MAX_CLUSTER_GAP_SECONDS) {
+          clusteredSeconds += gap;
+        }
+      }
+      activeSeconds = Math.min(clusteredSeconds, durationSeconds);
+    }
+
+    activeSeconds = Math.max(0, Math.min(activeSeconds, durationSeconds));
 
     const userPromptHours = new Array(24).fill(0);
     let userMessageCount = 0;
