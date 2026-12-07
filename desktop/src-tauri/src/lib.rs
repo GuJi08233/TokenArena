@@ -449,7 +449,8 @@ pub fn run() {
 
       let start_minimized = {
         let state = handle.state::<AppState>();
-        state.lock_runtime().desktop_settings.start_minimized
+        let val = state.lock_runtime().desktop_settings.start_minimized;
+        val
       };
 
       if !(is_autostart_launch && start_minimized) {
