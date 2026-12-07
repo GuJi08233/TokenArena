@@ -26,6 +26,7 @@ import {
 import { type AllParsersResult, runAllParsers } from "./parser-service";
 import {
   buildUploadBatches,
+  filterValidUploadRecords,
   formatBytes,
   MAX_INGEST_PAYLOAD_BYTES,
   renderProgressBar,
@@ -247,6 +248,72 @@ describe("sync-service helpers", () => {
         buckets: [],
         sessions: [{ sessionHash: "session-a" }],
       });
+    });
+  });
+
+  describe("filterValidUploadRecords", () => {
+    function makeBucket(
+      model: string,
+      overrides: Partial<UploadTokenBucket> = {},
+    ): UploadTokenBucket {
+      return {
+        source: "claude-code",
+        model,
+        projectKey: "proj",
+        projectLabel: "proj",
+        bucketStart: "2026-09-26T08:00:00.000Z",
+        deviceId: "dev1",
+        hostname: "test",
+        inputTokens: 10_000,
+        outputTokens: 1_000,
+        reasoningTokens: 0,
+        cachedTokens: 0,
+        cacheCreationTokens: 0,
+        totalTokens: 11_000,
+        ...overrides,
+      };
+    }
+
+    it("keeps heavy unsplit-cache inputs and moderate missing-input buckets while skipping physical ceiling violations", () => {
+      const nowMs = Date.parse("2026-09-26T09:00:00.000Z");
+      const result = filterValidUploadRecords(
+        [
+          makeBucket("heavy-input-ok", {
+            inputTokens: 180_000_000,
+            outputTokens: 500_000,
+            totalTokens: 180_500_000,
+          }),
+          makeBucket("missing-input-ok", {
+            inputTokens: 0,
+            outputTokens: 1_500_000,
+            totalTokens: 1_500_000,
+          }),
+          makeBucket("input-over-200m", {
+            inputTokens: 200_000_001,
+            outputTokens: 1_000,
+            totalTokens: 200_001_001,
+          }),
+          makeBucket("output-over-20m", {
+            inputTokens: 100_000,
+            outputTokens: 20_000_001,
+            totalTokens: 20_100_001,
+          }),
+          makeBucket("zero-prompt-over-10m", {
+            inputTokens: 250,
+            outputTokens: 12_000_000,
+            totalTokens: 12_000_250,
+          }),
+        ],
+        [],
+        nowMs,
+      );
+
+      expect(result.buckets.map((bucket) => bucket.model)).toEqual([
+        "heavy-input-ok",
+        "missing-input-ok",
+      ]);
+      expect(result.skippedBuckets).toBe(3);
+      expect(result.skippedSessions).toBe(0);
     });
   });
 
