@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.35.3](https://github.com/GuJi08233/TokenArena/compare/v0.35.2...v0.35.3) (2026-12-07)
+
+
+### Bug Fixes
+
+* **cli:** align bucket upload filter ceilings with web ingest ([25c1a2e](https://github.com/GuJi08233/TokenArena/commit/25c1a2eea8b9e177d8996a30dd2ca8dda8c7551c))
+* **cli:** improve session activeSeconds, codex fork tolerance, and rebuild diagnostics ([3a61c57](https://github.com/GuJi08233/TokenArena/commit/3a61c57c1abfacb56b27a1917e6bdd388f06f883))
+* **web:** harden ingest bucket limits and dedupe/merge concurrent session duration ([d30db1e](https://github.com/GuJi08233/TokenArena/commit/d30db1e632f97b002344d2a789d0b9df93c4ca0d))
+* **web:** relax bucket input and zero-prompt generation ceilings ([8585d80](https://github.com/GuJi08233/TokenArena/commit/8585d800a8944536b56d07c0c14989576888a739))
+
 ## [0.35.2](https://github.com/GuJi08233/TokenArena/compare/v0.35.1...v0.35.2) (2026-12-07)
 
 
