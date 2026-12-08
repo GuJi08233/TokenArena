@@ -6,8 +6,14 @@ const mocks = vi.hoisted(() => ({
   applyLeaderboardExclusionAndRecompute: vi.fn(),
   prisma: {
     $queryRaw: vi.fn(),
+    leaderboardExclusion: {
+      findFirst: vi.fn(),
+    },
     usageAnomalyReview: {
       create: vi.fn(),
+      findFirst: vi.fn(),
+      update: vi.fn(),
+      count: vi.fn(),
     },
   },
 }));
@@ -30,9 +36,11 @@ vi.mock("@/lib/prisma", () => ({
 }));
 
 import {
+  detectHardAutoQuarantineReason,
   evaluateIngestAnomalyInBackground,
   extractUserTelemetryFeatures,
   type IngestAnomalyPayload,
+  resolveReviewStatus,
   shouldAutoArchiveNewReview,
   shouldTriggerAnomalyTriage,
 } from "./anomaly-triage";
@@ -80,8 +88,14 @@ describe("anomaly-triage", () => {
       .mockResolvedValueOnce([{ dailyTotal: BigInt(1_000_000) }])
       .mockResolvedValueOnce([{ cnt: BigInt(12) }])
       .mockResolvedValueOnce([{ cnt: BigInt(0) }]);
+    mocks.prisma.leaderboardExclusion.findFirst.mockResolvedValue(null);
+    mocks.prisma.usageAnomalyReview.count.mockResolvedValue(0);
+    mocks.prisma.usageAnomalyReview.findFirst.mockResolvedValue(null);
     mocks.prisma.usageAnomalyReview.create.mockResolvedValue({
       id: "review-1",
+    });
+    mocks.prisma.usageAnomalyReview.update.mockResolvedValue({
+      id: "review-existing",
     });
   });
 
@@ -206,7 +220,91 @@ describe("anomaly-triage", () => {
       expect(features.impliedOutputTokensPerSec).toBe(5000);
       expect(features.outputToInputRatio).toBe(9);
       expect(features.dailyJumpVs14dMedian).toBe(20);
+      expect(features.zeroUncachedInputRatio).toBe(0);
       expect(features.sampleBuckets).toHaveLength(2);
+    });
+
+    it("clamps prev14dActiveDays by accountAgeDays and tracks zeroUncachedInputRatio", async () => {
+      mocks.prisma.$queryRaw.mockReset();
+      mocks.prisma.$queryRaw
+        .mockResolvedValueOnce([
+          { accountAgeDays: 1.2, existingDeviceCount: 1 },
+        ])
+        .mockResolvedValueOnce(
+          Array.from({ length: 15 }, () => ({ dailyTotal: BigInt(500_000) })),
+        )
+        .mockResolvedValueOnce([{ cnt: BigInt(0) }])
+        .mockResolvedValueOnce([{ cnt: BigInt(0) }]);
+
+      const payload = makePayload({
+        buckets: [
+          makeBucket({
+            inputTokens: 0,
+            cachedTokens: 7_000_000,
+            outputTokens: 3_000_000,
+            totalTokens: 10_000_000,
+          }),
+          makeBucket({
+            bucketStart: "2026-04-01T10:30:00.000Z",
+            inputTokens: 0,
+            cachedTokens: 7_000_000,
+            outputTokens: 3_000_000,
+            totalTokens: 10_000_000,
+          }),
+        ],
+      });
+
+      const features = await extractUserTelemetryFeatures(
+        "user-1",
+        payload,
+        new Date("2026-04-01T12:00:00.000Z"),
+      );
+
+      expect(features.prev14dActiveDays).toBe(1);
+      expect(features.zeroUncachedInputRatio).toBe(1);
+    });
+
+    it("ignores non-overlapping sessions from other dates when computing impliedOutputTokensPerSec", async () => {
+      mocks.prisma.$queryRaw.mockReset();
+      mocks.prisma.$queryRaw
+        .mockResolvedValueOnce([{ accountAgeDays: 30, existingDeviceCount: 1 }])
+        .mockResolvedValueOnce([{ dailyTotal: BigInt(5_000_000) }])
+        .mockResolvedValueOnce([{ cnt: BigInt(20) }])
+        .mockResolvedValueOnce([{ cnt: BigInt(0) }]);
+
+      const payload = makePayload({
+        buckets: [
+          makeBucket({
+            bucketStart: "2026-04-01T10:00:00.000Z",
+            outputTokens: 360_000,
+            totalTokens: 1_000_000,
+          }),
+        ],
+        sessions: [
+          {
+            source: "codex",
+            projectKey: "proj-1",
+            projectLabel: "proj-1",
+            sessionHash: "unrelated-old-session",
+            firstMessageAt: "2026-03-10T01:00:00.000Z",
+            lastMessageAt: "2026-03-10T01:00:02.000Z",
+            durationSeconds: 2,
+            activeSeconds: 2,
+            messageCount: 2,
+            userMessageCount: 1,
+          },
+        ],
+      });
+
+      const features = await extractUserTelemetryFeatures(
+        "user-1",
+        payload,
+        new Date("2026-04-01T12:00:00.000Z"),
+      );
+
+      // 360_000 / 1800s = 200 tok/s (not inflated to 180,000 tok/s by the 2s unrelated session).
+      expect(features.impliedOutputTokensPerSec).toBe(200);
+      expect(features.bucketSlotOutputTokensPerSec).toBe(200);
     });
   });
 
@@ -393,6 +491,278 @@ describe("anomaly-triage", () => {
           maxQuarantineProb: 0.95,
         }),
       ).toBe(false);
+      expect(
+        shouldAutoArchiveNewReview({
+          status: "approved",
+          consensusVerdict: "uncertain",
+          votesQuarantine: 0,
+          maxQuarantineProb: 0,
+          succeededModels: 0,
+        }),
+      ).toBe(false);
+    });
+
+    it("routes failed, insufficient-quorum, and uncertain evaluations to pending_review instead of approving", () => {
+      expect(
+        resolveReviewStatus({
+          mode: "enforce",
+          votesQuarantine: 0,
+          minVotes: 2,
+          consensusVerdict: "uncertain",
+          succeededModels: 0,
+          modelCount: 3,
+        }),
+      ).toEqual({ status: "pending_review", shouldExclude: false });
+
+      expect(
+        resolveReviewStatus({
+          mode: "enforce",
+          votesQuarantine: 0,
+          minVotes: 2,
+          consensusVerdict: "legitimate",
+          succeededModels: 1,
+          modelCount: 3,
+        }),
+      ).toEqual({ status: "pending_review", shouldExclude: false });
+
+      expect(
+        resolveReviewStatus({
+          mode: "enforce",
+          votesQuarantine: 0,
+          minVotes: 2,
+          consensusVerdict: "uncertain",
+          succeededModels: 3,
+          modelCount: 3,
+        }),
+      ).toEqual({ status: "pending_review", shouldExclude: false });
+
+      expect(
+        resolveReviewStatus({
+          mode: "enforce",
+          votesQuarantine: 0,
+          minVotes: 2,
+          consensusVerdict: "legitimate",
+          succeededModels: 2,
+          modelCount: 3,
+        }),
+      ).toEqual({ status: "approved", shouldExclude: false });
+    });
+
+    it("deduplicates active reviews for the same window and preserves quarantined status", async () => {
+      mocks.getRuntimeSettings.mockResolvedValue({
+        moderation: {
+          enabled: true,
+          mode: "enforce",
+          apiBaseUrl: "https://api.example",
+          apiKey: "secret",
+          models: ["m1", "m2", "m3"],
+          quarantineThreshold: 0.8,
+          minVotes: 2,
+        },
+      });
+      mocks.prisma.usageAnomalyReview.findFirst.mockResolvedValueOnce({
+        id: "review-existing",
+        status: "quarantined",
+      });
+      mocks.evaluateWithDecisionModels.mockResolvedValue({
+        consensusVerdict: "suspected_fraud",
+        maxQuarantineProb: 0.92,
+        votesQuarantine: 2,
+        modelCount: 3,
+        succeededModels: 3,
+        failedModels: 0,
+        results: [],
+      });
+
+      await evaluateIngestAnomalyInBackground(
+        "user-1",
+        makePayload({
+          buckets: [
+            makeBucket({
+              bucketStart: "2026-04-01T10:00:00.000Z",
+              outputTokens: 6_000_000,
+              totalTokens: 6_500_000,
+            }),
+          ],
+        }),
+      );
+
+      expect(mocks.prisma.usageAnomalyReview.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { id: "review-existing" },
+          data: expect.objectContaining({
+            status: "quarantined",
+            archivedAt: null,
+          }),
+        }),
+      );
+      expect(mocks.prisma.usageAnomalyReview.create).not.toHaveBeenCalled();
+      expect(
+        mocks.applyLeaderboardExclusionAndRecompute,
+      ).not.toHaveBeenCalled();
+    });
+
+    it("detects deterministic hard auto-quarantine triggers", () => {
+      expect(
+        detectHardAutoQuarantineReason({
+          batchCachedTokens: 3_200_000_000,
+          batchInputTokens: 0,
+          batchOutputTokens: 0,
+          batchReasoningTokens: 0,
+          crossDeviceExactDupCount: 0,
+          bucketSlotOutputTokensPerSec: 0,
+        }),
+      ).toBe("massive_zero_output_cache");
+
+      expect(
+        detectHardAutoQuarantineReason({
+          batchCachedTokens: 0,
+          batchInputTokens: 1_000_000,
+          batchOutputTokens: 100_000,
+          batchReasoningTokens: 0,
+          crossDeviceExactDupCount: 3,
+          bucketSlotOutputTokensPerSec: 50,
+        }),
+      ).toBe("cross_device_exact_dup");
+
+      expect(
+        detectHardAutoQuarantineReason({
+          batchCachedTokens: 0,
+          batchInputTokens: 1_000_000,
+          batchOutputTokens: 10_000_000,
+          batchReasoningTokens: 0,
+          crossDeviceExactDupCount: 0,
+          bucketSlotOutputTokensPerSec: 6_000,
+        }),
+      ).toBe("extreme_sustained_generation");
+    });
+
+    it("auto-resolves strong fraud consensus, severe parser bugs, and minor parser bugs without manual review", () => {
+      expect(
+        resolveReviewStatus({
+          mode: "enforce",
+          votesQuarantine: 0,
+          minVotes: 2,
+          consensusVerdict: "parser_bug",
+          succeededModels: 3,
+          modelCount: 3,
+          hardAutoQuarantineReason: "massive_zero_output_cache",
+        }),
+      ).toEqual({ status: "quarantined", shouldExclude: true });
+
+      expect(
+        resolveReviewStatus({
+          mode: "enforce",
+          votesQuarantine: 1,
+          minVotes: 2,
+          consensusVerdict: "suspected_fraud",
+          succeededModels: 3,
+          modelCount: 3,
+          fraudVerdictCount: 2,
+          maxQuarantineProb: 0.91,
+          avgRiskSeverity: 2.8,
+        }),
+      ).toEqual({ status: "quarantined", shouldExclude: true });
+
+      expect(
+        resolveReviewStatus({
+          mode: "enforce",
+          votesQuarantine: 0,
+          minVotes: 2,
+          consensusVerdict: "parser_bug",
+          succeededModels: 3,
+          modelCount: 3,
+          batchTotalTokens: 3_200_000_000,
+          maxQuarantineProb: 0.56,
+        }),
+      ).toEqual({ status: "quarantined", shouldExclude: true });
+
+      expect(
+        resolveReviewStatus({
+          mode: "enforce",
+          votesQuarantine: 0,
+          minVotes: 2,
+          consensusVerdict: "parser_bug",
+          succeededModels: 3,
+          modelCount: 3,
+          batchTotalTokens: 60_000_000,
+          maxQuarantineProb: 0.2,
+        }),
+      ).toEqual({ status: "approved", shouldExclude: false });
+    });
+
+    it("short-circuits evaluation when user already has an active whole-account exclusion", async () => {
+      mocks.getRuntimeSettings.mockResolvedValue({
+        moderation: {
+          enabled: true,
+          mode: "enforce",
+          apiBaseUrl: "https://api.example",
+          apiKey: "secret",
+          models: ["m1", "m2", "m3"],
+          quarantineThreshold: 0.8,
+          minVotes: 2,
+        },
+      });
+      mocks.prisma.leaderboardExclusion.findFirst.mockResolvedValueOnce({
+        id: "excl-whole-1",
+      });
+
+      await evaluateIngestAnomalyInBackground(
+        "user-1",
+        makePayload({ buckets: [makeBucket({ totalTokens: 80_000_000 })] }),
+      );
+
+      expect(mocks.evaluateWithDecisionModels).not.toHaveBeenCalled();
+      expect(mocks.prisma.usageAnomalyReview.create).not.toHaveBeenCalled();
+    });
+
+    it("keeps whole-account exclusion manual even after repeated fraud quarantines", async () => {
+      mocks.getRuntimeSettings.mockResolvedValue({
+        moderation: {
+          enabled: true,
+          mode: "enforce",
+          apiBaseUrl: "https://api.example",
+          apiKey: "secret",
+          models: ["m1", "m2", "m3"],
+          quarantineThreshold: 0.8,
+          minVotes: 2,
+        },
+      });
+      mocks.prisma.usageAnomalyReview.count.mockResolvedValueOnce(10);
+      mocks.evaluateWithDecisionModels.mockResolvedValue({
+        consensusVerdict: "suspected_fraud",
+        maxQuarantineProb: 0.94,
+        votesQuarantine: 2,
+        modelCount: 3,
+        succeededModels: 3,
+        failedModels: 0,
+        avgRiskSeverity: 3.3,
+        fraudVerdictCount: 3,
+        results: [],
+      });
+
+      await evaluateIngestAnomalyInBackground(
+        "user-1",
+        makePayload({
+          buckets: [
+            makeBucket({
+              bucketStart: "2026-04-01T10:00:00.000Z",
+              outputTokens: 6_000_000,
+              totalTokens: 6_500_000,
+            }),
+          ],
+        }),
+      );
+
+      expect(mocks.applyLeaderboardExclusionAndRecompute).toHaveBeenCalledWith({
+        userId: "user-1",
+        source: "codex",
+        windowStart: new Date("2026-04-01T10:00:00.000Z"),
+        windowEnd: new Date("2026-04-01T10:00:00.000Z"),
+        reason: expect.stringContaining("Auto-quarantined"),
+        reviewId: "review-1",
+        createdById: null,
+      });
     });
   });
 });

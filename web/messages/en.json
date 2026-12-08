@@ -1356,6 +1356,7 @@
       "pricing": "Model Pricing",
       "moderationSettings": "AI Anti-Fraud",
       "moderationQueue": "Moderation Queue",
+      "suspiciousAccounts": "Suspicious Accounts",
       "users": "Users"
     },
     "sources": {
@@ -1505,6 +1506,15 @@
       "archiveBatchSuccess": "Archived {count} handled/shadow reviews.",
       "archiveBatchNone": "No handled or shadow reviews left to archive.",
       "archiveBatchFailed": "Failed to archive reviews.",
+      "archiveUserAllAction": "Archive All for User",
+      "archiveUserAllSuccess": "Archived {count} active reviews for this user.",
+      "searchPlaceholder": "Filter by @username, name, or user ID...",
+      "searchButton": "Filter",
+      "clearSearch": "Clear",
+      "filterByUserHint": "Click to filter reviews for this user",
+      "paginationSummary": "Page {page} of {totalPages} · {total} total",
+      "prevPage": "Previous",
+      "nextPage": "Next",
       "actionSuccess": "Review updated.",
       "actionFailed": "Failed to update review.",
       "verdicts": {
@@ -1544,10 +1554,12 @@
         "zero_input_high_output": "{count} bucket(s) report 0 prompt tokens alongside heavy output generation.",
         "round_million_tokens": "~{pct}% of buckets are exact multiples of 1,000,000 tokens.",
         "inverted_output_ratio": "Output exceeds input ({ratio}x output/input), opposite of typical coding workloads.",
+        "massive_zero_output_cache": "Cached volume reached {cached} tokens with zero input and virtually zero output — severe cache-only inflation risk.",
         "possible_int_overflow": "Sample bucket contains ~2.1B–4.3B scale values typical of a 32-bit integer counter overflow.",
         "future_timestamp": "Bucket timestamps are ~{hours}h in the future, likely a clock skew or parser bug.",
         "daily_spike": "Batch volume is {jump}x this account's 14-day daily median.",
         "high_speed_parallel": "Implied output rate is ~{speed} tok/s — elevated, possibly heavy multi-agent parallel coding.",
+        "evaluation_failed": "All {total} AI decision models failed to respond; held in pending review instead of auto-approving.",
         "likely_backfill": "Median data age is ~{days} day(s) old — consistent with a first-time historical backfill.",
         "unsplit_cache_proxy": "Near-zero cache share with high input and normal output speed (~{speed} tok/s), typical of unsplit-cache relays.",
         "legacy_cache_double_count": "Cached tokens are ~1:1 with input tokens — a known legacy parser accounting quirk, not fraud.",
@@ -1576,11 +1588,50 @@
       "partialExclusions": "{count} window(s)",
       "promoteAdmin": "Make Admin",
       "demoteUser": "Revoke Admin",
+      "envAdminManaged": "Managed by ENV",
       "excludeLeaderboard": "Exclude",
       "restoreLeaderboard": "Restore",
       "cannotDemoteSelf": "You cannot demote your own admin role.",
+      "paginationSummary": "Page {page} of {totalPages} · {total} users",
+      "prevPage": "Previous",
+      "nextPage": "Next",
       "updateSuccess": "User updated.",
       "updateFailed": "Failed to update user."
+    },
+    "suspiciousAccounts": {
+      "title": "Suspicious Accounts",
+      "description": "Accounts with repeated anomalies or auto-quarantined windows for human review on whole-account leaderboard exclusion.",
+      "policyHint": "All anomalous time windows are automatically quarantined from public leaderboards; whole-account exclusion is strictly a human decision here (and never affects the user's personal dashboard).",
+      "filters": {
+        "pending": "Needs Review",
+        "recommended": "High Risk",
+        "excluded": "Excluded",
+        "all": "All Flagged"
+      },
+      "searchPlaceholder": "Filter by @username, name, or email...",
+      "searchButton": "Filter",
+      "clearSearch": "Clear",
+      "empty": "No suspicious accounts match this filter.",
+      "registeredAt": "Joined",
+      "recommendedBadge": "Recommend Whole-Account Exclusion",
+      "wholeExcludedBadge": "Whole Account Excluded",
+      "windowExclusionsBadge": "{count} auto-quarantined window(s)",
+      "metrics": {
+        "fraudQuarantined": "Fraud quarantines",
+        "totalQuarantined": "Total quarantined",
+        "maxProb": "Max quarantine prob",
+        "pendingReviews": "Pending reviews",
+        "latestAnomaly": "Latest anomaly"
+      },
+      "excludeAccountAction": "Exclude Whole Account",
+      "restoreAccountAction": "Restore Account",
+      "inspectReviewsAction": "Inspect reviews ({count})",
+      "excludedSuccess": "Excluded @{username} from public leaderboards.",
+      "restoredSuccess": "Restored @{username} to public leaderboards.",
+      "actionFailed": "Failed to update account exclusion.",
+      "paginationSummary": "Page {page} of {totalPages} · {total} accounts",
+      "prevPage": "Previous",
+      "nextPage": "Next"
     }
   }
 }

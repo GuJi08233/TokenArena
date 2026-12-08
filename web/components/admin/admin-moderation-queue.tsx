@@ -7,12 +7,14 @@ import {
   CheckCircle2,
   Info,
   RefreshCw,
+  Search,
   ShieldAlert,
   ShieldBan,
   ShieldCheck,
+  X,
 } from "lucide-react";
 import { useTranslations } from "next-intl";
-import { useCallback, useEffect, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useState } from "react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -23,6 +25,7 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
 import type { ModerationVerdict } from "@/lib/moderation/decision-client";
 import {
   extractReviewExplanation,
@@ -191,12 +194,14 @@ type ModerationReviewCardProps = {
   review: ReviewItem;
   isBusy: boolean;
   onAction: (id: string, action: ReviewAction) => void;
+  onFilterUser: (username: string) => void;
 };
 
 function ModerationReviewCard({
   review,
   isBusy,
   onAction,
+  onFilterUser,
 }: ModerationReviewCardProps) {
   const t = useTranslations("admin");
   const explanation = extractReviewExplanation(review);
@@ -222,7 +227,14 @@ function ModerationReviewCard({
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="space-y-1">
             <CardTitle className="flex flex-wrap items-center gap-2 text-base">
-              <span>@{review.user.username}</span>
+              <button
+                type="button"
+                onClick={() => onFilterUser(review.user.username)}
+                title={t("moderationQueue.filterByUserHint")}
+                className="cursor-pointer hover:underline"
+              >
+                @{review.user.username}
+              </button>
               <span className="text-sm font-normal text-muted-foreground">
                 ({review.user.name})
               </span>
@@ -417,7 +429,7 @@ function ModerationReviewCard({
                   <Badge
                     key={`${review.id}-${entry.model}`}
                     variant={style.variant}
-                    className={`gap-1.5 font-normal text-[11px] ${style.className}`}
+                    className={`max-w-full gap-1.5 whitespace-normal break-words font-normal text-[11px] ${style.className}`}
                   >
                     <span className="font-mono font-medium">{entry.model}</span>
                     {entry.ok ? (
@@ -516,10 +528,32 @@ function ModerationReviewCard({
   );
 }
 
-export function AdminModerationQueue() {
+const PAGE_SIZE = 50;
+
+type AdminModerationQueueProps = {
+  initialQuery?: string;
+};
+
+export function AdminModerationQueue({
+  initialQuery = "",
+}: AdminModerationQueueProps) {
   const t = useTranslations("admin");
   const [statusFilter, setStatusFilter] =
     useState<ReviewStatusFilter>("active");
+  const [searchInput, setSearchInput] = useState(initialQuery);
+  const [activeQuery, setActiveQuery] = useState(initialQuery.trim());
+  const [offset, setOffset] = useState(0);
+
+  useEffect(() => {
+    const trimmed = initialQuery.trim();
+    if (trimmed) {
+      setSearchInput(trimmed);
+      setActiveQuery(trimmed);
+      setOffset(0);
+    }
+  }, [initialQuery]);
+  const [total, setTotal] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
   const [reviews, setReviews] = useState<ReviewItem[]>([]);
   const [counts, setCounts] = useState<ReviewCounts | null>(null);
   const [autoArchiveDays, setAutoArchiveDays] = useState<number>(7);
@@ -532,12 +566,22 @@ export function AdminModerationQueue() {
   } | null>(null);
 
   const loadReviews = useCallback(
-    async (filter: ReviewStatusFilter) => {
+    async (filter: ReviewStatusFilter, query: string, pageOffset: number) => {
       setLoading(true);
       setFeedback(null);
       try {
+        const params = new URLSearchParams({
+          status: filter,
+          limit: String(PAGE_SIZE),
+        });
+        if (pageOffset > 0) {
+          params.set("offset", String(pageOffset));
+        }
+        if (query.trim()) {
+          params.set("q", query.trim());
+        }
         const response = await fetch(
-          `/api/admin/moderation/reviews?status=${encodeURIComponent(filter)}&limit=50`,
+          `/api/admin/moderation/reviews?${params.toString()}`,
           { cache: "no-store" },
         );
         if (!response.ok) {
@@ -547,12 +591,21 @@ export function AdminModerationQueue() {
         const body = (await response.json()) as {
           reviews?: ReviewItem[];
           counts?: ReviewCounts | null;
+          total?: number;
+          hasMore?: boolean;
           autoArchiveDays?: number;
         };
-        setReviews(body.reviews ?? []);
+        const loaded = body.reviews ?? [];
+        setReviews(loaded);
         if (body.counts !== undefined) {
           setCounts(body.counts);
         }
+        if (typeof body.total === "number") {
+          setTotal(body.total);
+        } else {
+          setTotal(pageOffset + loaded.length);
+        }
+        setHasMore(Boolean(body.hasMore));
         if (typeof body.autoArchiveDays === "number") {
           setAutoArchiveDays(body.autoArchiveDays);
         }
@@ -566,8 +619,31 @@ export function AdminModerationQueue() {
   );
 
   useEffect(() => {
-    void loadReviews(statusFilter);
-  }, [loadReviews, statusFilter]);
+    void loadReviews(statusFilter, activeQuery, offset);
+  }, [activeQuery, loadReviews, offset, statusFilter]);
+
+  function handleSelectFilter(filter: ReviewStatusFilter) {
+    setStatusFilter(filter);
+    setOffset(0);
+  }
+
+  function handleSearchSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setOffset(0);
+    setActiveQuery(searchInput.trim());
+  }
+
+  function handleClearSearch() {
+    setSearchInput("");
+    setActiveQuery("");
+    setOffset(0);
+  }
+
+  function handleFilterByUser(username: string) {
+    setSearchInput(username);
+    setActiveQuery(username);
+    setOffset(0);
+  }
 
   async function handleAction(id: string, action: ReviewAction) {
     setBusyId(id);
@@ -592,7 +668,7 @@ export function AdminModerationQueue() {
         return;
       }
 
-      await loadReviews(statusFilter);
+      await loadReviews(statusFilter, activeQuery, offset);
       setFeedback({
         type: "success",
         message: t("moderationQueue.actionSuccess"),
@@ -607,14 +683,17 @@ export function AdminModerationQueue() {
     }
   }
 
-  async function handleArchiveResolved() {
+  async function handleArchiveBatch(
+    scope: "resolved" | "all",
+    userId?: string,
+  ) {
     setArchivingBatch(true);
     setFeedback(null);
     try {
       const response = await fetch("/api/admin/moderation/reviews/archive", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ scope: "resolved" }),
+        body: JSON.stringify(userId ? { scope, userId } : { scope }),
       });
       const body = (await response.json()) as {
         archivedCount?: number;
@@ -628,14 +707,19 @@ export function AdminModerationQueue() {
         return;
       }
 
-      await loadReviews(statusFilter);
+      setOffset(0);
+      await loadReviews(statusFilter, activeQuery, 0);
       setFeedback({
         type: "success",
         message:
           body.archivedCount > 0
-            ? t("moderationQueue.archiveBatchSuccess", {
-                count: body.archivedCount,
-              })
+            ? userId
+              ? t("moderationQueue.archiveUserAllSuccess", {
+                  count: body.archivedCount,
+                })
+              : t("moderationQueue.archiveBatchSuccess", {
+                  count: body.archivedCount,
+                })
             : t("moderationQueue.archiveBatchNone"),
       });
     } catch {
@@ -652,8 +736,21 @@ export function AdminModerationQueue() {
     ? counts.shadow + counts.quarantined
     : undefined;
 
+  const uniqueUnarchivedUserIds = Array.from(
+    new Set(reviews.filter((r) => !r.archivedAt).map((r) => r.userId)),
+  );
+  const singleFilteredUserId =
+    activeQuery.trim().length > 0 &&
+    statusFilter !== "archived" &&
+    uniqueUnarchivedUserIds.length === 1
+      ? uniqueUnarchivedUserIds[0]
+      : null;
+
+  const currentPage = Math.floor(offset / PAGE_SIZE) + 1;
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+
   return (
-    <div className="space-y-4">
+    <div className="min-w-0 space-y-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="space-y-1">
           <h2 className="text-base font-semibold text-foreground">
@@ -664,11 +761,28 @@ export function AdminModerationQueue() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          {singleFilteredUserId ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() =>
+                void handleArchiveBatch("all", singleFilteredUserId)
+              }
+              disabled={archivingBatch || loading}
+              className="gap-1.5"
+            >
+              <Archive className="size-3.5" />
+              {archivingBatch
+                ? t("moderationQueue.archiving")
+                : t("moderationQueue.archiveUserAllAction")}
+            </Button>
+          ) : null}
           <Button
             type="button"
             variant="outline"
             size="sm"
-            onClick={() => void handleArchiveResolved()}
+            onClick={() => void handleArchiveBatch("resolved")}
             disabled={archivingBatch || loading || archivableCount === 0}
             className="gap-1.5"
           >
@@ -681,7 +795,7 @@ export function AdminModerationQueue() {
             type="button"
             variant="outline"
             size="sm"
-            onClick={() => void loadReviews(statusFilter)}
+            onClick={() => void loadReviews(statusFilter, activeQuery, offset)}
             disabled={loading}
             className="gap-1.5"
           >
@@ -697,27 +811,59 @@ export function AdminModerationQueue() {
         {t("moderationQueue.autoArchiveHint", { days: autoArchiveDays })}
       </p>
 
-      <div className="flex flex-wrap gap-2">
-        {FILTERS.map((filter) => {
-          const count = counts ? counts[filter] : null;
-          return (
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap gap-2">
+          {FILTERS.map((filter) => {
+            const count = counts ? counts[filter] : null;
+            return (
+              <Button
+                key={filter}
+                type="button"
+                size="sm"
+                variant={statusFilter === filter ? "default" : "outline"}
+                onClick={() => handleSelectFilter(filter)}
+                className="gap-1.5"
+              >
+                <span>{t(`moderationQueue.filters.${filter}`)}</span>
+                {count !== null ? (
+                  <span className="rounded-full bg-background/20 px-1.5 text-[11px] tabular-nums opacity-80">
+                    {count}
+                  </span>
+                ) : null}
+              </Button>
+            );
+          })}
+        </div>
+
+        <form
+          onSubmit={handleSearchSubmit}
+          className="flex w-full flex-wrap items-center gap-2 sm:w-auto"
+        >
+          <div className="relative min-w-52 flex-1 sm:w-64">
+            <Search className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              value={searchInput}
+              onChange={(event) => setSearchInput(event.target.value)}
+              placeholder={t("moderationQueue.searchPlaceholder")}
+              className="h-8 pl-8 text-xs"
+            />
+          </div>
+          <Button type="submit" variant="secondary" size="sm">
+            {t("moderationQueue.searchButton")}
+          </Button>
+          {activeQuery ? (
             <Button
-              key={filter}
               type="button"
+              variant="ghost"
               size="sm"
-              variant={statusFilter === filter ? "default" : "outline"}
-              onClick={() => setStatusFilter(filter)}
-              className="gap-1.5"
+              onClick={handleClearSearch}
+              className="gap-1"
             >
-              <span>{t(`moderationQueue.filters.${filter}`)}</span>
-              {count !== null ? (
-                <span className="rounded-full bg-background/20 px-1.5 text-[11px] tabular-nums opacity-80">
-                  {count}
-                </span>
-              ) : null}
+              <X className="size-3.5" />
+              {t("moderationQueue.clearSearch")}
             </Button>
-          );
-        })}
+          ) : null}
+        </form>
       </div>
 
       {feedback ? (
@@ -735,7 +881,7 @@ export function AdminModerationQueue() {
       ) : reviews.length === 0 ? (
         <Card>
           <CardContent className="py-8 text-center text-sm text-muted-foreground">
-            {statusFilter === "active"
+            {statusFilter === "active" && !activeQuery
               ? t("moderationQueue.emptyActive")
               : t("moderationQueue.empty")}
           </CardContent>
@@ -748,8 +894,41 @@ export function AdminModerationQueue() {
               review={review}
               isBusy={busyId === review.id}
               onAction={(id, action) => void handleAction(id, action)}
+              onFilterUser={handleFilterByUser}
             />
           ))}
+
+          {total > PAGE_SIZE || offset > 0 ? (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border/60 bg-muted/20 px-4 py-2.5 text-xs text-muted-foreground">
+              <span>
+                {t("moderationQueue.paginationSummary", {
+                  page: currentPage,
+                  totalPages,
+                  total,
+                })}
+              </span>
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={loading || offset === 0}
+                  onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}
+                >
+                  {t("moderationQueue.prevPage")}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={loading || !hasMore}
+                  onClick={() => setOffset(offset + PAGE_SIZE)}
+                >
+                  {t("moderationQueue.nextPage")}
+                </Button>
+              </div>
+            </div>
+          ) : null}
         </div>
       )}
     </div>

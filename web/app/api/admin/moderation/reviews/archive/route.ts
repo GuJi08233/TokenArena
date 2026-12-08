@@ -10,6 +10,7 @@ const NO_STORE_HEADERS = {
 const archiveBatchSchema = z
   .object({
     scope: z.enum(["resolved", "all"]).optional(),
+    userId: z.string().trim().min(1).max(128).optional(),
   })
   .optional();
 
@@ -20,6 +21,7 @@ export async function POST(request: Request) {
   }
 
   let scope: "resolved" | "all" = "resolved";
+  let userId: string | undefined;
   try {
     const text = await request.text();
     if (text.trim()) {
@@ -31,6 +33,7 @@ export async function POST(request: Request) {
         );
       }
       scope = parsed.data?.scope ?? "resolved";
+      userId = parsed.data?.userId;
     }
   } catch {
     return NextResponse.json(
@@ -39,6 +42,10 @@ export async function POST(request: Request) {
     );
   }
 
-  const { archivedCount } = await archiveModerationReviewsBatch(scope);
+  const { archivedCount } = await archiveModerationReviewsBatch(
+    scope,
+    new Date(),
+    userId ? { userId } : undefined,
+  );
   return NextResponse.json({ archivedCount }, { headers: NO_STORE_HEADERS });
 }

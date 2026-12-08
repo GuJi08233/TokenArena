@@ -34,10 +34,15 @@ type AdminUsersPanelProps = {
   currentUserId: string;
 };
 
+const PAGE_SIZE = 50;
+
 export function AdminUsersPanel({ currentUserId }: AdminUsersPanelProps) {
   const t = useTranslations("admin");
   const [searchInput, setSearchInput] = useState("");
   const [activeQuery, setActiveQuery] = useState("");
+  const [offset, setOffset] = useState(0);
+  const [total, setTotal] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
   const [users, setUsers] = useState<AdminUserRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [busyUserId, setBusyUserId] = useState<string | null>(null);
@@ -47,11 +52,14 @@ export function AdminUsersPanel({ currentUserId }: AdminUsersPanelProps) {
   } | null>(null);
 
   const loadUsers = useCallback(
-    async (query: string) => {
+    async (query: string, pageOffset: number) => {
       setLoading(true);
       setFeedback(null);
       try {
-        const params = new URLSearchParams({ limit: "50" });
+        const params = new URLSearchParams({ limit: String(PAGE_SIZE) });
+        if (pageOffset > 0) {
+          params.set("offset", String(pageOffset));
+        }
         if (query.trim()) {
           params.set("q", query.trim());
         }
@@ -62,8 +70,19 @@ export function AdminUsersPanel({ currentUserId }: AdminUsersPanelProps) {
           setFeedback({ type: "error", message: t("common.loadFailed") });
           return;
         }
-        const body = (await response.json()) as { users?: AdminUserRow[] };
-        setUsers(body.users ?? []);
+        const body = (await response.json()) as {
+          users?: AdminUserRow[];
+          total?: number;
+          hasMore?: boolean;
+        };
+        const loaded = body.users ?? [];
+        setUsers(loaded);
+        setTotal(
+          typeof body.total === "number"
+            ? body.total
+            : pageOffset + loaded.length,
+        );
+        setHasMore(Boolean(body.hasMore));
       } catch {
         setFeedback({ type: "error", message: t("common.loadFailed") });
       } finally {
@@ -74,11 +93,12 @@ export function AdminUsersPanel({ currentUserId }: AdminUsersPanelProps) {
   );
 
   useEffect(() => {
-    void loadUsers(activeQuery);
-  }, [activeQuery, loadUsers]);
+    void loadUsers(activeQuery, offset);
+  }, [activeQuery, loadUsers, offset]);
 
   function handleSearchSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    setOffset(0);
     setActiveQuery(searchInput.trim());
   }
 
@@ -125,8 +145,11 @@ export function AdminUsersPanel({ currentUserId }: AdminUsersPanelProps) {
     }
   }
 
+  const currentPage = Math.floor(offset / PAGE_SIZE) + 1;
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+
   return (
-    <div className="space-y-4">
+    <div className="min-w-0 space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-base font-semibold text-foreground">
@@ -141,7 +164,7 @@ export function AdminUsersPanel({ currentUserId }: AdminUsersPanelProps) {
           type="button"
           variant="outline"
           size="sm"
-          onClick={() => void loadUsers(activeQuery)}
+          onClick={() => void loadUsers(activeQuery, offset)}
           disabled={loading}
           className="gap-1.5"
         >
@@ -172,7 +195,7 @@ export function AdminUsersPanel({ currentUserId }: AdminUsersPanelProps) {
       ) : null}
 
       <Card>
-        <CardContent className="p-0">
+        <CardContent className="min-w-0 p-0">
           {loading ? (
             <div className="py-8 text-center text-sm text-muted-foreground">
               {t("common.loading")}
@@ -202,6 +225,8 @@ export function AdminUsersPanel({ currentUserId }: AdminUsersPanelProps) {
                   );
                   const isEffectiveAdmin =
                     user.role === "admin" || user.isEnvAdmin;
+                  const isEnvOnlyAdmin =
+                    user.isEnvAdmin && user.role !== "admin";
                   const disableDemoteSelf =
                     user.id === currentUserId &&
                     user.role === "admin" &&
@@ -209,18 +234,24 @@ export function AdminUsersPanel({ currentUserId }: AdminUsersPanelProps) {
 
                   return (
                     <TableRow key={user.id}>
-                      <TableCell>
-                        <div className="flex flex-col">
-                          <span className="font-medium text-foreground">
+                      <TableCell className="max-w-[260px]">
+                        <div className="flex min-w-0 flex-col">
+                          <span
+                            className="truncate font-medium text-foreground"
+                            title={user.name}
+                          >
                             {user.name}
                           </span>
-                          <span className="text-xs text-muted-foreground">
+                          <span
+                            className="truncate text-xs text-muted-foreground"
+                            title={`@${user.username} · ${user.email}`}
+                          >
                             @{user.username} · {user.email}
                           </span>
                         </div>
                       </TableCell>
                       <TableCell>
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <Badge
                             variant={isEffectiveAdmin ? "default" : "secondary"}
                           >
@@ -236,7 +267,7 @@ export function AdminUsersPanel({ currentUserId }: AdminUsersPanelProps) {
                         </div>
                       </TableCell>
                       <TableCell>
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <Badge
                             variant={
                               isWholeExcluded ? "destructive" : "secondary"
@@ -263,16 +294,20 @@ export function AdminUsersPanel({ currentUserId }: AdminUsersPanelProps) {
                             type="button"
                             size="xs"
                             variant="outline"
-                            disabled={isBusy || disableDemoteSelf}
+                            disabled={
+                              isBusy || disableDemoteSelf || isEnvOnlyAdmin
+                            }
                             onClick={() =>
                               void patchUser(user.id, {
                                 role: user.role === "admin" ? "user" : "admin",
                               })
                             }
                           >
-                            {user.role === "admin"
-                              ? t("users.demoteUser")
-                              : t("users.promoteAdmin")}
+                            {isEnvOnlyAdmin
+                              ? t("users.envAdminManaged")
+                              : user.role === "admin"
+                                ? t("users.demoteUser")
+                                : t("users.promoteAdmin")}
                           </Button>
                           <Button
                             type="button"
@@ -301,6 +336,38 @@ export function AdminUsersPanel({ currentUserId }: AdminUsersPanelProps) {
           )}
         </CardContent>
       </Card>
+
+      {total > PAGE_SIZE || offset > 0 ? (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border/60 bg-muted/20 px-4 py-2.5 text-xs text-muted-foreground">
+          <span>
+            {t("users.paginationSummary", {
+              page: currentPage,
+              totalPages,
+              total,
+            })}
+          </span>
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={loading || offset === 0}
+              onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}
+            >
+              {t("users.prevPage")}
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={loading || !hasMore}
+              onClick={() => setOffset(offset + PAGE_SIZE)}
+            >
+              {t("users.nextPage")}
+            </Button>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

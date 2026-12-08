@@ -20,6 +20,17 @@ function parseLimit(raw: string | null): number {
   return Math.min(MAX_LIMIT, parsed);
 }
 
+function parseOffset(raw: string | null): number {
+  if (!raw) {
+    return 0;
+  }
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    return 0;
+  }
+  return parsed;
+}
+
 export async function GET(request: Request) {
   const auth = await requireAdminApiSession();
   if (!auth.ok) {
@@ -29,42 +40,49 @@ export async function GET(request: Request) {
   const url = new URL(request.url);
   const query = url.searchParams.get("q")?.trim() ?? "";
   const limit = parseLimit(url.searchParams.get("limit"));
+  const offset = parseOffset(url.searchParams.get("offset"));
 
-  const users = await prisma.user.findMany({
-    where: query
-      ? {
-          OR: [
-            { username: { contains: query, mode: "insensitive" } },
-            { name: { contains: query, mode: "insensitive" } },
-            { email: { contains: query, mode: "insensitive" } },
-          ],
-        }
-      : undefined,
-    orderBy: { createdAt: "desc" },
-    take: limit,
-    select: {
-      id: true,
-      name: true,
-      username: true,
-      email: true,
-      role: true,
-      createdAt: true,
-      leaderboardExclusions: {
-        where: { active: true },
-        select: {
-          id: true,
-          source: true,
-          windowStart: true,
-          windowEnd: true,
+  const where = query
+    ? {
+        OR: [
+          { username: { contains: query, mode: "insensitive" as const } },
+          { name: { contains: query, mode: "insensitive" as const } },
+          { email: { contains: query, mode: "insensitive" as const } },
+        ],
+      }
+    : undefined;
+
+  const [users, total] = await Promise.all([
+    prisma.user.findMany({
+      where,
+      orderBy: { createdAt: "desc" },
+      ...(offset > 0 ? { skip: offset } : {}),
+      take: limit,
+      select: {
+        id: true,
+        name: true,
+        username: true,
+        email: true,
+        role: true,
+        createdAt: true,
+        leaderboardExclusions: {
+          where: { active: true },
+          select: {
+            id: true,
+            source: true,
+            windowStart: true,
+            windowEnd: true,
+          },
+        },
+        _count: {
+          select: {
+            anomalyReviews: true,
+          },
         },
       },
-      _count: {
-        select: {
-          anomalyReviews: true,
-        },
-      },
-    },
-  });
+    }),
+    prisma.user.count({ where }),
+  ]);
 
   const payload = users.map((user) => {
     const wholeAccountExclusion = user.leaderboardExclusions.find(
@@ -88,5 +106,14 @@ export async function GET(request: Request) {
     };
   });
 
-  return NextResponse.json({ users: payload }, { headers: NO_STORE_HEADERS });
+  return NextResponse.json(
+    {
+      users: payload,
+      total,
+      hasMore: offset + payload.length < total,
+      limit,
+      offset,
+    },
+    { headers: NO_STORE_HEADERS },
+  );
 }

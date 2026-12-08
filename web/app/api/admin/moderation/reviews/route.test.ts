@@ -170,4 +170,36 @@ describe("admin moderation reviews route", () => {
       }),
     );
   });
+
+  it("supports offset pagination and user search query q", async () => {
+    const response = await GET(
+      new Request(
+        "https://arena.example/api/admin/moderation/reviews?status=pending_review&limit=25&offset=50&q=alice",
+      ),
+    );
+
+    expect(response.status).toBe(200);
+    expect(mocks.findManyReviews).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        where: {
+          status: "pending_review",
+          archivedAt: null,
+          user: {
+            OR: [
+              { username: { contains: "alice", mode: "insensitive" } },
+              { name: { contains: "alice", mode: "insensitive" } },
+              { id: "alice" },
+            ],
+          },
+        },
+        skip: 50,
+        take: 25,
+      }),
+    );
+
+    const body = await response.json();
+    expect(body.offset).toBe(50);
+    expect(body.limit).toBe(25);
+    expect(body.hasMore).toBe(false);
+  });
 });

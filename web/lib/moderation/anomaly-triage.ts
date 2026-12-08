@@ -49,10 +49,12 @@ export type UserTelemetryFeatures = {
   exactMillionRoundRatio: number;
   identicalBucketValueRatio: number;
   zeroCacheRatio: number;
+  zeroUncachedInputRatio: number;
   zeroInputHighOutputCount: number;
   crossDeviceExactDupCount: number;
   medianIngestLagHours: number;
   impliedOutputTokensPerSec: number;
+  bucketSlotOutputTokensPerSec: number;
   cachedToInputRatio: number;
   outputToInputRatio: number;
   dailyJumpVs14dMedian: number | null;
@@ -67,6 +69,7 @@ export const ANOMALY_TRIGGER_ZERO_INPUT_HIGH_OUTPUT_MIN_GEN = 100_000;
 export const ANOMALY_TRIGGER_ZERO_INPUT_HIGH_OUTPUT_COUNT = 3;
 export const ANOMALY_TRIGGER_BUCKET_COUNT = 30;
 export const BENIGN_SHADOW_MAX_QUARANTINE_PROB = 0.3;
+const REPEAT_OFFENDER_AUTO_QUARANTINE_MIN_WINDOWS = 3;
 
 const MS_PER_HOUR = 60 * 60 * 1000;
 const MS_PER_DAY = 24 * MS_PER_HOUR;
@@ -203,6 +206,7 @@ export async function extractUserTelemetryFeatures(
 
   let exactMillionRoundCount = 0;
   let zeroCacheCount = 0;
+  let zeroUncachedInputCount = 0;
   let zeroInputHighOutputCount = 0;
 
   const valueTupleCounts = new Map<string, number>();
@@ -242,6 +246,10 @@ export async function extractUserTelemetryFeatures(
       zeroCacheCount += 1;
     }
 
+    if (bucket.inputTokens === 0 && bucket.totalTokens > 0) {
+      zeroUncachedInputCount += 1;
+    }
+
     if (isZeroInputHighOutputBucket(bucket)) {
       zeroInputHighOutputCount += 1;
     }
@@ -263,6 +271,8 @@ export async function extractUserTelemetryFeatures(
     buckets.length > 0 ? round4(exactMillionRoundCount / buckets.length) : 0;
   const zeroCacheRatio =
     buckets.length > 0 ? round4(zeroCacheCount / buckets.length) : 0;
+  const zeroUncachedInputRatio =
+    buckets.length > 0 ? round4(zeroUncachedInputCount / buckets.length) : 0;
 
   const minTsMs =
     bucketTimestampsMs.length > 0 ? Math.min(...bucketTimestampsMs) : null;
@@ -273,6 +283,7 @@ export async function extractUserTelemetryFeatures(
 
   const historyEnd = new Date(nowMs);
   const historyStart = new Date(nowMs - 14 * MS_PER_DAY);
+  const historyIngestCutoff = new Date(nowMs - MS_PER_DAY);
 
   const dupTuples = buckets
     .filter((b) => b.totalTokens > 0)
@@ -298,6 +309,7 @@ export async function extractUserTelemetryFeatures(
         WHERE b."userId" = ${userId}
           AND b."bucketStart" >= ${historyStart}
           AND b."bucketStart" < ${historyEnd}
+          AND b."createdAt" < ${historyIngestCutoff}
           ${
             windowStartDate && windowEndDate
               ? Prisma.sql`AND NOT (b."bucketStart" >= ${windowStartDate} AND b."bucketStart" <= ${windowEndDate})`
@@ -311,6 +323,7 @@ export async function extractUserTelemetryFeatures(
         WHERE b."userId" = ${userId}
           AND b."bucketStart" >= ${historyStart}
           AND b."bucketStart" <= ${historyEnd}
+          AND b."createdAt" < ${historyIngestCutoff}
           AND b."totalTokens" > 0
           AND b."totalTokens" < 20000000
           AND (b."outputTokens" + b."reasoningTokens") < 2000000
@@ -341,7 +354,14 @@ export async function extractUserTelemetryFeatures(
       prevDailyTotals.push(total);
     }
   }
-  const prev14dActiveDays = prevDailyTotals.length;
+  const maxPossiblePriorDays = Math.min(
+    14,
+    Math.max(0, Math.floor(accountAgeDays)),
+  );
+  const prev14dActiveDays = Math.min(
+    maxPossiblePriorDays,
+    prevDailyTotals.length,
+  );
   const prev14dDailyMedianTokens = Math.round(median(prevDailyTotals));
   const otherRecentNormalBucketCount = Number(normalBucketRows[0]?.cnt ?? 0);
   const crossDeviceExactDupCount = Number(crossDeviceDupRows[0]?.cnt ?? 0);
@@ -351,26 +371,46 @@ export async function extractUserTelemetryFeatures(
     lastMessageAt: new Date(s.lastMessageAt),
     activeSeconds: s.activeSeconds,
   }));
-  const rawActiveSeconds = parsedSessions.reduce(
+  const overlappingSessions =
+    minTsMs !== null && maxTsMs !== null
+      ? parsedSessions.filter((s) => {
+          const start = s.firstMessageAt.getTime();
+          const end = s.lastMessageAt.getTime();
+          return (
+            Number.isFinite(start) &&
+            Number.isFinite(end) &&
+            end >= minTsMs - BUCKET_SLOT_MS &&
+            start <= maxTsMs + BUCKET_SLOT_MS
+          );
+        })
+      : parsedSessions;
+  const rawActiveSeconds = overlappingSessions.reduce(
     (sum, s) => sum + s.activeSeconds,
     0,
   );
   const mergedActiveSeconds =
-    parsedSessions.length > 0 ? computeMergedActiveSeconds(parsedSessions) : 0;
+    overlappingSessions.length > 0
+      ? computeMergedActiveSeconds(overlappingSessions)
+      : 0;
   const rawVsMergedActiveSecondsRatio =
     mergedActiveSeconds > 0
       ? round4(rawActiveSeconds / mergedActiveSeconds)
       : 1;
 
   const uniqueBucketSlotCount = new Set(bucketTimestampsMs).size;
+  const bucketSlotSeconds = Math.max(
+    1,
+    uniqueBucketSlotCount * BUCKET_SLOT_SECONDS,
+  );
   const effectiveSeconds =
-    mergedActiveSeconds > 0
-      ? mergedActiveSeconds
-      : Math.max(1, uniqueBucketSlotCount * BUCKET_SLOT_SECONDS);
+    mergedActiveSeconds > 0 ? mergedActiveSeconds : bucketSlotSeconds;
 
   const batchGenerationTokens = batchOutputTokens + batchReasoningTokens;
   const impliedOutputTokensPerSec = round2(
     batchGenerationTokens / effectiveSeconds,
+  );
+  const bucketSlotOutputTokensPerSec = round2(
+    batchGenerationTokens / bucketSlotSeconds,
   );
 
   const cachedToInputRatio =
@@ -426,10 +466,12 @@ export async function extractUserTelemetryFeatures(
     exactMillionRoundRatio,
     identicalBucketValueRatio,
     zeroCacheRatio,
+    zeroUncachedInputRatio,
     zeroInputHighOutputCount,
     crossDeviceExactDupCount,
     medianIngestLagHours: round2(median(ingestLagHours)),
     impliedOutputTokensPerSec,
+    bucketSlotOutputTokensPerSec,
     cachedToInputRatio,
     outputToInputRatio,
     dailyJumpVs14dMedian,
@@ -465,29 +507,126 @@ function resolveBatchExclusionScope(payload: IngestAnomalyPayload): {
   };
 }
 
-function resolveReviewStatus(input: {
+export function detectHardAutoQuarantineReason(
+  features: Pick<
+    UserTelemetryFeatures,
+    | "batchCachedTokens"
+    | "batchInputTokens"
+    | "batchOutputTokens"
+    | "batchReasoningTokens"
+    | "crossDeviceExactDupCount"
+    | "bucketSlotOutputTokensPerSec"
+  >,
+): string | null {
+  const generationTokens =
+    features.batchOutputTokens + features.batchReasoningTokens;
+
+  if (
+    features.batchCachedTokens >= 500_000_000 &&
+    features.batchInputTokens === 0 &&
+    generationTokens < 1_000
+  ) {
+    return "massive_zero_output_cache";
+  }
+
+  if (features.crossDeviceExactDupCount >= 3) {
+    return "cross_device_exact_dup";
+  }
+
+  if (
+    features.bucketSlotOutputTokensPerSec > 5_000 &&
+    generationTokens >= 5_000_000
+  ) {
+    return "extreme_sustained_generation";
+  }
+
+  return null;
+}
+
+export function resolveReviewStatus(input: {
   mode: "shadow" | "enforce";
   votesQuarantine: number;
   minVotes: number;
   consensusVerdict: string;
+  succeededModels?: number;
+  modelCount?: number;
+  hardAutoQuarantineReason?: string | null;
+  fraudVerdictCount?: number;
+  avgRiskSeverity?: number;
+  maxQuarantineProb?: number;
+  batchTotalTokens?: number;
+  priorFraudQuarantineCount?: number;
 }): { status: UsageAnomalyReviewStatus; shouldExclude: boolean } {
   if (input.mode === "shadow") {
     return { status: "shadow", shouldExclude: false };
+  }
+
+  if (input.hardAutoQuarantineReason) {
+    return { status: "quarantined", shouldExclude: true };
   }
 
   if (input.votesQuarantine >= input.minVotes) {
     return { status: "quarantined", shouldExclude: true };
   }
 
-  if (
-    input.votesQuarantine > 0 ||
-    input.consensusVerdict === "suspected_fraud" ||
-    input.consensusVerdict === "parser_bug"
-  ) {
+  const requiredQuorum =
+    input.modelCount !== undefined && input.modelCount > 0
+      ? Math.min(input.minVotes, input.modelCount)
+      : 1;
+  const evaluationIncomplete =
+    typeof input.succeededModels === "number" &&
+    (input.succeededModels === 0 || input.succeededModels < requiredQuorum);
+
+  if (evaluationIncomplete) {
     return { status: "pending_review", shouldExclude: false };
   }
 
-  return { status: "approved", shouldExclude: false };
+  const activeModelCount = input.succeededModels ?? input.modelCount ?? 1;
+  const majorityCount = Math.ceil(Math.max(1, activeModelCount) / 2);
+
+  if (
+    input.consensusVerdict === "suspected_fraud" &&
+    ((input.fraudVerdictCount ?? 0) >= majorityCount ||
+      input.votesQuarantine >= 1 ||
+      (input.maxQuarantineProb ?? 0) >= 0.7 ||
+      (input.avgRiskSeverity ?? 0) >= 2.5)
+  ) {
+    return { status: "quarantined", shouldExclude: true };
+  }
+
+  if (
+    input.consensusVerdict === "parser_bug" &&
+    ((input.batchTotalTokens ?? 0) >= 200_000_000 ||
+      (input.maxQuarantineProb ?? 0) >= 0.5 ||
+      input.votesQuarantine >= 1)
+  ) {
+    return { status: "quarantined", shouldExclude: true };
+  }
+
+  if (
+    (input.priorFraudQuarantineCount ?? 0) >=
+      REPEAT_OFFENDER_AUTO_QUARANTINE_MIN_WINDOWS &&
+    (input.votesQuarantine >= 1 ||
+      input.consensusVerdict === "suspected_fraud" ||
+      input.consensusVerdict === "parser_bug")
+  ) {
+    return { status: "quarantined", shouldExclude: true };
+  }
+
+  if (input.consensusVerdict === "legitimate" && input.votesQuarantine === 0) {
+    return { status: "approved", shouldExclude: false };
+  }
+
+  if (
+    input.consensusVerdict === "parser_bug" &&
+    input.votesQuarantine === 0 &&
+    (input.maxQuarantineProb ?? 0) < 0.5 &&
+    (input.batchTotalTokens ?? 0) < 200_000_000
+  ) {
+    return { status: "approved", shouldExclude: false };
+  }
+
+  return { status: "pending_review", shouldExclude: false };
 }
 
 /**
@@ -500,9 +639,16 @@ export function shouldAutoArchiveNewReview(input: {
   consensusVerdict: string;
   votesQuarantine: number;
   maxQuarantineProb: number;
+  succeededModels?: number;
 }): boolean {
+  if (input.succeededModels === 0) {
+    return false;
+  }
   if (input.status === "approved") {
-    return true;
+    return (
+      input.consensusVerdict === "legitimate" ||
+      input.consensusVerdict === "parser_bug"
+    );
   }
   if (
     input.status === "shadow" &&
@@ -532,7 +678,38 @@ export async function evaluateIngestAnomalyInBackground(
       return;
     }
 
+    let priorFraudQuarantineCount = 0;
+    if (moderation.mode === "enforce") {
+      if (typeof prisma.leaderboardExclusion?.findFirst === "function") {
+        const existingWholeAccountExclusion =
+          await prisma.leaderboardExclusion.findFirst({
+            where: {
+              userId,
+              active: true,
+              source: null,
+              windowStart: null,
+              windowEnd: null,
+            },
+            select: { id: true },
+          });
+        if (existingWholeAccountExclusion) {
+          return;
+        }
+      }
+
+      if (typeof prisma.usageAnomalyReview?.count === "function") {
+        priorFraudQuarantineCount = await prisma.usageAnomalyReview.count({
+          where: {
+            userId,
+            status: "quarantined",
+            consensusVerdict: "suspected_fraud",
+          },
+        });
+      }
+    }
+
     const features = await extractUserTelemetryFeatures(userId, payload);
+    const hardAutoQuarantineReason = detectHardAutoQuarantineReason(features);
     const consensus = await evaluateWithDecisionModels(
       {
         apiBaseUrl: moderation.apiBaseUrl,
@@ -543,12 +720,37 @@ export async function evaluateIngestAnomalyInBackground(
       features,
     );
 
+    const succeededModels =
+      typeof consensus.succeededModels === "number"
+        ? consensus.succeededModels
+        : consensus.results.length > 0
+          ? consensus.results.filter((r) => r.ok).length
+          : consensus.modelCount;
+    const fraudVerdictCount =
+      typeof consensus.fraudVerdictCount === "number"
+        ? consensus.fraudVerdictCount
+        : consensus.results.filter(
+            (r) => r.ok && r.verdict === "suspected_fraud",
+          ).length;
+    const avgRiskSeverity =
+      typeof consensus.avgRiskSeverity === "number"
+        ? consensus.avgRiskSeverity
+        : 0;
+
     const scope = resolveBatchExclusionScope(payload);
     const { status, shouldExclude } = resolveReviewStatus({
       mode: moderation.mode,
       votesQuarantine: consensus.votesQuarantine,
       minVotes: moderation.minVotes,
       consensusVerdict: consensus.consensusVerdict,
+      succeededModels,
+      modelCount: consensus.modelCount,
+      hardAutoQuarantineReason,
+      fraudVerdictCount,
+      avgRiskSeverity,
+      maxQuarantineProb: consensus.maxQuarantineProb,
+      batchTotalTokens: features.batchTotalTokens,
+      priorFraudQuarantineCount,
     });
 
     const autoArchive = shouldAutoArchiveNewReview({
@@ -556,35 +758,92 @@ export async function evaluateIngestAnomalyInBackground(
       consensusVerdict: consensus.consensusVerdict,
       votesQuarantine: consensus.votesQuarantine,
       maxQuarantineProb: consensus.maxQuarantineProb,
+      succeededModels,
     });
 
-    const review = await prisma.usageAnomalyReview.create({
-      data: {
-        userId,
-        source: scope.source,
-        windowStart: scope.windowStart,
-        windowEnd: scope.windowEnd,
-        triggeredReason: trigger.reason,
-        status,
-        consensusVerdict: consensus.consensusVerdict,
-        maxQuarantineProb: consensus.maxQuarantineProb,
-        votesQuarantine: consensus.votesQuarantine,
-        modelCount: consensus.modelCount,
-        featuresJson: features as unknown as Prisma.InputJsonValue,
-        providerResultsJson:
-          consensus.results as unknown as Prisma.InputJsonValue,
-        archivedAt: autoArchive ? new Date() : null,
-      },
-    });
+    const triggeredReason = hardAutoQuarantineReason
+      ? `${trigger.reason},${hardAutoQuarantineReason}`
+      : trigger.reason;
 
-    if (shouldExclude) {
+    const canDeduplicate =
+      Boolean(scope.windowStart && scope.windowEnd) &&
+      typeof prisma.usageAnomalyReview?.findFirst === "function" &&
+      typeof prisma.usageAnomalyReview?.update === "function";
+
+    const existingActiveReview = canDeduplicate
+      ? await prisma.usageAnomalyReview.findFirst({
+          where: {
+            userId,
+            source: scope.source,
+            windowStart: scope.windowStart,
+            windowEnd: scope.windowEnd,
+            archivedAt: null,
+          },
+          orderBy: { createdAt: "desc" },
+        })
+      : null;
+
+    let reviewId: string;
+    let shouldApplyExclusion = shouldExclude;
+
+    if (existingActiveReview) {
+      const finalStatus: UsageAnomalyReviewStatus =
+        existingActiveReview.status === "quarantined" ? "quarantined" : status;
+      const finalArchivedAt =
+        finalStatus === "quarantined" || finalStatus === "pending_review"
+          ? null
+          : autoArchive
+            ? new Date()
+            : null;
+
+      const updated = await prisma.usageAnomalyReview.update({
+        where: { id: existingActiveReview.id },
+        data: {
+          triggeredReason,
+          status: finalStatus,
+          consensusVerdict: consensus.consensusVerdict,
+          maxQuarantineProb: consensus.maxQuarantineProb,
+          votesQuarantine: consensus.votesQuarantine,
+          modelCount: consensus.modelCount,
+          featuresJson: features as unknown as Prisma.InputJsonValue,
+          providerResultsJson:
+            consensus.results as unknown as Prisma.InputJsonValue,
+          archivedAt: finalArchivedAt,
+        },
+      });
+      reviewId = updated.id;
+      shouldApplyExclusion =
+        shouldExclude && existingActiveReview.status !== "quarantined";
+    } else {
+      const review = await prisma.usageAnomalyReview.create({
+        data: {
+          userId,
+          source: scope.source,
+          windowStart: scope.windowStart,
+          windowEnd: scope.windowEnd,
+          triggeredReason,
+          status,
+          consensusVerdict: consensus.consensusVerdict,
+          maxQuarantineProb: consensus.maxQuarantineProb,
+          votesQuarantine: consensus.votesQuarantine,
+          modelCount: consensus.modelCount,
+          featuresJson: features as unknown as Prisma.InputJsonValue,
+          providerResultsJson:
+            consensus.results as unknown as Prisma.InputJsonValue,
+          archivedAt: autoArchive ? new Date() : null,
+        },
+      });
+      reviewId = review.id;
+    }
+
+    if (shouldApplyExclusion) {
       await applyLeaderboardExclusionAndRecompute({
         userId,
         source: scope.source,
         windowStart: scope.windowStart,
         windowEnd: scope.windowEnd,
-        reason: `Auto-quarantined (${consensus.consensusVerdict}): ${trigger.reason}`,
-        reviewId: review.id,
+        reason: `Auto-quarantined (${consensus.consensusVerdict}): ${triggeredReason}`,
+        reviewId,
         createdById: null,
       });
     }

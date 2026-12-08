@@ -1356,6 +1356,7 @@
       "pricing": "模型价格",
       "moderationSettings": "AI 反作弊",
       "moderationQueue": "审核队列",
+      "suspiciousAccounts": "可疑名单",
       "users": "用户管理"
     },
     "sources": {
@@ -1505,6 +1506,15 @@
       "archiveBatchSuccess": "已将 {count} 条已处理/影子记录归档。",
       "archiveBatchNone": "当前没有需要归档的已处理或影子记录。",
       "archiveBatchFailed": "批量归档失败。",
+      "archiveUserAllAction": "归档该用户全部记录",
+      "archiveUserAllSuccess": "已将该用户的 {count} 条活跃记录归档。",
+      "searchPlaceholder": "按 @用户名、昵称或用户 ID 筛选...",
+      "searchButton": "筛选",
+      "clearSearch": "清除筛选",
+      "filterByUserHint": "点击仅看该用户的审核记录",
+      "paginationSummary": "第 {page} / {totalPages} 页 · 共 {total} 条",
+      "prevPage": "上一页",
+      "nextPage": "下一页",
       "actionSuccess": "审核状态已更新。",
       "actionFailed": "更新审核状态失败。",
       "verdicts": {
@@ -1544,10 +1554,12 @@
         "zero_input_high_output": "有 {count} 个时段输入为 0 却产生大量输出，不符合真实模型对话特征。",
         "round_million_tokens": "约 {pct}% 的时段数值恰好是整百万，疑似人工捏造凑整。",
         "inverted_output_ratio": "输出远高于输入（输出/输入约 {ratio} 倍），与常规写代码「长输入、短输出」明显相反。",
+        "massive_zero_output_cache": "缓存总量高达 {cached} Token，但输入与输出几乎为 0，存在严重的纯缓存异常膨胀风险。",
         "possible_int_overflow": "样本时段出现接近 21 亿/42 亿级超大数字，高度疑似客户端 32 位整数计数溢出。",
         "future_timestamp": "上报的数据时间比当前时间还晚约 {hours} 小时，可能是本机时钟错乱或日志解析 Bug。",
         "daily_spike": "本批用量达到该用户近 14 天日中位数的 {jump} 倍，属于突发大幅跃升。",
         "high_speed_parallel": "折算输出速度约 {speed} tok/s，偏高，可能是多 Agent 并行重度开发，建议结合其他特征确认。",
+        "evaluation_failed": "全部 {total} 个 AI 决策模型均调用失败，本次记录已转入人工待审核，未自动放行。",
         "likely_backfill": "数据时间中位数距今约 {days} 天，很可能是首次安装或换机后的历史记录补录。",
         "unsplit_cache_proxy": "缓存占比极低但输入高、输出速度正常（约 {speed} tok/s），常见于未单独上报缓存的第三方中转代理。",
         "legacy_cache_double_count": "缓存读取量与输入量接近 1:1，属于已知旧版解析器的统计口径现象，通常不是作弊。",
@@ -1576,11 +1588,50 @@
       "partialExclusions": "{count} 个窗口",
       "promoteAdmin": "设为管理员",
       "demoteUser": "取消管理员",
+      "envAdminManaged": "由环境变量管理",
       "excludeLeaderboard": "排除出榜",
       "restoreLeaderboard": "恢复上榜",
       "cannotDemoteSelf": "不能取消自己的管理员权限。",
+      "paginationSummary": "第 {page} / {totalPages} 页 · 共 {total} 位用户",
+      "prevPage": "上一页",
+      "nextPage": "下一页",
       "updateSuccess": "用户信息已更新。",
       "updateFailed": "更新用户信息失败。"
+    },
+    "suspiciousAccounts": {
+      "title": "可疑账号名单",
+      "description": "汇总反复触发异常或被自动隔离时段的账号，供管理员人工决定是否整号拒绝入榜。",
+      "policyHint": "所有异常时段数据均已全自动隔离出排行榜；整号拒绝入榜仅由管理员在此人工确认（整号排除仅隐藏公开排行榜排名，不影响用户个人统计面板）。",
+      "filters": {
+        "pending": "待评估",
+        "recommended": "高危建议",
+        "excluded": "已整号排除",
+        "all": "全部异常账号"
+      },
+      "searchPlaceholder": "按 @用户名、昵称或邮箱筛选...",
+      "searchButton": "筛选",
+      "clearSearch": "清除筛选",
+      "empty": "当前筛选条件下没有可疑账号。",
+      "registeredAt": "注册时间",
+      "recommendedBadge": "建议评估整号排除",
+      "wholeExcludedBadge": "已整号拒绝入榜",
+      "windowExclusionsBadge": "已自动隔离 {count} 个时段",
+      "metrics": {
+        "fraudQuarantined": "欺诈隔离次数",
+        "totalQuarantined": "总隔离时段",
+        "maxProb": "最高隔离概率",
+        "pendingReviews": "待审核数",
+        "latestAnomaly": "最近异常时间"
+      },
+      "excludeAccountAction": "整号拒绝入榜",
+      "restoreAccountAction": "恢复整号入榜",
+      "inspectReviewsAction": "查看异常明细 ({count})",
+      "excludedSuccess": "已将 @{username} 整号拒绝入榜。",
+      "restoredSuccess": "已恢复 @{username} 的排行榜入榜资格。",
+      "actionFailed": "更新账号入榜状态失败。",
+      "paginationSummary": "第 {page} / {totalPages} 页 · 共 {total} 个账号",
+      "prevPage": "上一页",
+      "nextPage": "下一页"
     }
   }
 }

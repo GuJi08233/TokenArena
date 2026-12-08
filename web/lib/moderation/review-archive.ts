@@ -103,17 +103,21 @@ export async function autoArchiveStaleAnomalyReviews(options?: {
 export async function archiveModerationReviewsBatch(
   scope: ArchiveBatchScope,
   now = new Date(),
+  options?: { userId?: string },
 ): Promise<{ archivedCount: number }> {
   if (!prisma?.usageAnomalyReview?.updateMany) {
     return { archivedCount: 0 };
   }
 
+  const userFilter = options?.userId ? { userId: options.userId } : {};
+
   const where: Prisma.UsageAnomalyReviewWhereInput =
     scope === "all"
-      ? { archivedAt: null }
+      ? { archivedAt: null, ...userFilter }
       : {
           archivedAt: null,
           status: { in: ["approved", "quarantined", "shadow"] },
+          ...userFilter,
         };
 
   const result = await prisma.usageAnomalyReview.updateMany({

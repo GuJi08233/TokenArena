@@ -159,4 +159,38 @@ describe("explain-review", () => {
     ]);
     expect(parseProviderResults(null)).toEqual([]);
   });
+
+  it("suppresses established_normal_account for new accounts and detects massive cache-only and all-failed reviews", () => {
+    const cfHtml =
+      'HTTP 429: <!doctype html>\n<!--[if lt IE 7]> <html class="no-js ie6 oldie" lang="en-US"> <![endif]-->';
+    const result = extractReviewExplanation({
+      triggeredReason: "batch_total_tokens_ge_50m",
+      consensusVerdict: "uncertain",
+      featuresJson: {
+        accountAgeDays: 1.2,
+        prev14dActiveDays: 15,
+        otherRecentNormalBucketCount: 520,
+        batchTotalTokens: 3_205_000_000,
+        batchInputTokens: 0,
+        batchOutputTokens: 0,
+        batchReasoningTokens: 0,
+        batchCachedTokens: 3_205_000_000,
+      },
+      providerResultsJson: [
+        { model: "m1", ok: false, verdict: "uncertain", error: cfHtml },
+        { model: "m2", ok: false, verdict: "uncertain", error: cfHtml },
+      ],
+    });
+
+    expect(result.signals.map((s) => s.code)).not.toContain(
+      "established_normal_account",
+    );
+    expect(result.signals.map((s) => s.code)).toEqual([
+      "massive_zero_output_cache",
+      "evaluation_failed",
+    ]);
+    expect(result.modelBreakdown[0]?.error).toBe(
+      "HTTP 429 (HTML rate-limit page)",
+    );
+  });
 });

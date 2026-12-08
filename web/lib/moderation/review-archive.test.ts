@@ -94,6 +94,15 @@ describe("review-archive", () => {
         where: { archivedAt: null },
       }),
     );
+
+    await archiveModerationReviewsBatch("all", new Date(), {
+      userId: "user-42",
+    });
+    expect(mocks.prisma.usageAnomalyReview.updateMany).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        where: { archivedAt: null, userId: "user-42" },
+      }),
+    );
   });
 
   it("aggregates active, per-status, approved, and archived counts", async () => {

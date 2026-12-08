@@ -1,4 +1,7 @@
-import type { ModerationVerdict } from "./decision-client";
+import {
+  type ModerationVerdict,
+  sanitizeProviderError,
+} from "./decision-client";
 
 export type KnownTriggerReasonCode =
   | "batch_total_tokens_ge_50m"
@@ -15,10 +18,12 @@ export type ReviewSignalCode =
   | "zero_input_high_output"
   | "round_million_tokens"
   | "inverted_output_ratio"
+  | "massive_zero_output_cache"
   | "possible_int_overflow"
   | "future_timestamp"
   | "daily_spike"
   | "high_speed_parallel"
+  | "evaluation_failed"
   | "likely_backfill"
   | "unsplit_cache_proxy"
   | "legacy_cache_double_count"
@@ -154,7 +159,7 @@ export function parseProviderResults(raw: unknown): ParsedModelBreakdownItem[] {
     if (!rec) continue;
 
     const model = readString(rec, "model") ?? `model-${i + 1}`;
-    const error = readString(rec, "error");
+    const error = sanitizeProviderError(readString(rec, "error"));
     const ok = typeof rec.ok === "boolean" ? rec.ok : error === null;
     const shouldQuarantineProb =
       readNumber(rec, "shouldQuarantineProb") ??
@@ -338,6 +343,19 @@ export function extractReviewExplanation(input: {
     });
   }
 
+  if (
+    batchCachedTokens !== null &&
+    batchCachedTokens >= 500_000_000 &&
+    (batchInputTokens ?? 0) === 0 &&
+    generationTokens < 1_000
+  ) {
+    signals.push({
+      severity: "risk",
+      code: "massive_zero_output_cache",
+      params: { cached: formatCompactTokenCount(batchCachedTokens) },
+    });
+  }
+
   // Warning signals (parser bug or unusual jump).
   if (hasLikelyIntegerOverflow(features)) {
     signals.push({
@@ -422,17 +440,19 @@ export function extractReviewExplanation(input: {
   }
 
   if (
+    accountAgeDays !== null &&
+    accountAgeDays >= 7 &&
     prev14dActiveDays !== null &&
-    prev14dActiveDays > 0 &&
+    prev14dActiveDays >= 3 &&
     otherRecentNormalBucketCount !== null &&
-    otherRecentNormalBucketCount > 0
+    otherRecentNormalBucketCount >= 10
   ) {
     signals.push({
       severity: "ok",
       code: "established_normal_account",
       params: {
-        age: Math.max(1, Math.round(accountAgeDays ?? 0)),
-        days: Math.round(prev14dActiveDays),
+        age: Math.max(1, Math.round(accountAgeDays)),
+        days: Math.min(14, Math.round(prev14dActiveDays)),
         normalCount: Math.round(otherRecentNormalBucketCount),
       },
     });
@@ -447,6 +467,15 @@ export function extractReviewExplanation(input: {
       severity: "ok",
       code: "clean_multi_device",
       params: { devices: Math.round(existingDeviceCount) },
+    });
+  }
+
+  const modelBreakdown = parseProviderResults(input.providerResultsJson);
+  if (modelBreakdown.length > 0 && modelBreakdown.every((item) => !item.ok)) {
+    signals.push({
+      severity: "warn",
+      code: "evaluation_failed",
+      params: { total: modelBreakdown.length },
     });
   }
 
@@ -470,6 +499,6 @@ export function extractReviewExplanation(input: {
       windowStart: input.windowStart ?? readString(features, "windowStart"),
       windowEnd: input.windowEnd ?? readString(features, "windowEnd"),
     },
-    modelBreakdown: parseProviderResults(input.providerResultsJson),
+    modelBreakdown,
   };
 }

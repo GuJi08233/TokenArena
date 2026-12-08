@@ -6,6 +6,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Users,
+  UserX,
 } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { useState } from "react";
@@ -18,6 +19,7 @@ import { AdminModerationQueue } from "./admin-moderation-queue";
 import { AdminModerationSettingsPanel } from "./admin-moderation-settings-panel";
 import { AdminPricingPanel } from "./admin-pricing-panel";
 import { AdminSettingsPanel } from "./admin-settings-panel";
+import { AdminSuspiciousAccountsPanel } from "./admin-suspicious-accounts-panel";
 import { AdminUsersPanel } from "./admin-users-panel";
 
 type AdminTab =
@@ -25,6 +27,7 @@ type AdminTab =
   | "pricing"
   | "moderationSettings"
   | "moderationQueue"
+  | "suspiciousAccounts"
   | "users";
 
 export type AdminSettingsMap = Record<SystemSettingKey, AdminSettingValueView>;
@@ -42,6 +45,7 @@ export function AdminDashboard({
 }: AdminDashboardProps) {
   const t = useTranslations("admin");
   const [activeTab, setActiveTab] = useState<AdminTab>("auth");
+  const [queueInitialQuery, setQueueInitialQuery] = useState("");
   const [settings, setSettings] = useState<AdminSettingsMap>(initialSettings);
   const [resolvedCallbackBase, setResolvedCallbackBase] =
     useState(callbackBaseUrl);
@@ -63,8 +67,18 @@ export function AdminDashboard({
       label: t("tabs.moderationQueue"),
       icon: ShieldAlert,
     },
+    {
+      id: "suspiciousAccounts",
+      label: t("tabs.suspiciousAccounts"),
+      icon: UserX,
+    },
     { id: "users", label: t("tabs.users"), icon: Users },
   ];
+
+  function handleInspectUserReviews(username: string) {
+    setQueueInitialQuery(username);
+    setActiveTab("moderationQueue");
+  }
 
   function handleSettingsUpdated(
     nextSettings: AdminSettingsMap,
@@ -134,7 +148,15 @@ export function AdminDashboard({
           />
         ) : null}
 
-        {activeTab === "moderationQueue" ? <AdminModerationQueue /> : null}
+        {activeTab === "moderationQueue" ? (
+          <AdminModerationQueue initialQuery={queueInitialQuery} />
+        ) : null}
+
+        {activeTab === "suspiciousAccounts" ? (
+          <AdminSuspiciousAccountsPanel
+            onInspectUserReviews={handleInspectUserReviews}
+          />
+        ) : null}
 
         {activeTab === "users" ? (
           <AdminUsersPanel currentUserId={currentUserId} />

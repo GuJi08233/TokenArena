@@ -2,7 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   DOMAIN_BASELINES,
   evaluateWithDecisionModels,
+  formatHttpErrorMessage,
   MODERATION_QUESTIONS,
+  sanitizeProviderError,
   testDecisionModelConnection,
 } from "./decision-client";
 
@@ -121,7 +123,11 @@ describe("decision-client", () => {
     expect(parsedReqBody.questions.should_quarantine.type).toBe("noul");
 
     expect(consensus.modelCount).toBe(3);
+    expect(consensus.succeededModels).toBe(3);
+    expect(consensus.failedModels).toBe(0);
     expect(consensus.votesQuarantine).toBe(2);
+    expect(consensus.fraudVerdictCount).toBe(2);
+    expect(consensus.avgRiskSeverity).toBeCloseTo(2.93, 2);
     expect(consensus.maxQuarantineProb).toBeCloseTo(0.94, 4);
     expect(consensus.consensusVerdict).toBe("suspected_fraud");
     expect(consensus.results[2].shouldQuarantineProb).toBeCloseTo(0.1, 4);
@@ -151,11 +157,14 @@ describe("decision-client", () => {
         apiKey: "k",
         models: ["m1", "m2", "m3"],
         quarantineThreshold: 0.8,
+        maxRetries: 0,
       },
       { batchTotalTokens: 100_000_000 },
     );
 
     expect(consensus.modelCount).toBe(3);
+    expect(consensus.succeededModels).toBe(1);
+    expect(consensus.failedModels).toBe(2);
     expect(consensus.votesQuarantine).toBe(1);
     expect(consensus.maxQuarantineProb).toBeCloseTo(0.88, 4);
     expect(consensus.consensusVerdict).toBe("parser_bug");
@@ -207,5 +216,107 @@ describe("decision-client", () => {
     };
     expect(typeof body.state).toBe("string");
     expect(Object.keys(body.questions)).toEqual(["ping"]);
+  });
+
+  it("sanitizes HTML error pages such as Cloudflare 429 responses", async () => {
+    const cfHtml =
+      '<!doctype html>\n<!--[if lt IE 7]> <html class="no-js ie6 oldie" lang="en-US"> <![endif]-->';
+    expect(
+      formatHttpErrorMessage(429, cfHtml, "text/html; charset=UTF-8"),
+    ).toBe("HTTP 429 (HTML rate-limit page)");
+    expect(
+      formatHttpErrorMessage(
+        502,
+        "<html><head><title>Bad Gateway</title></head><body>Oops</body></html>",
+        "text/html",
+      ),
+    ).toBe("HTTP 502 (HTML error page: Bad Gateway)");
+    expect(formatHttpErrorMessage(500, "  upstream   failed  ")).toBe(
+      "HTTP 500: upstream failed",
+    );
+    expect(sanitizeProviderError(`HTTP 429: ${cfHtml}`)).toBe(
+      "HTTP 429 (HTML rate-limit page)",
+    );
+    expect(sanitizeProviderError("Timeout after 12000ms")).toBe(
+      "Timeout after 12000ms",
+    );
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(cfHtml, {
+        status: 429,
+        headers: { "Content-Type": "text/html" },
+      }),
+    );
+    const consensus = await evaluateWithDecisionModels(
+      {
+        apiBaseUrl: "https://api.systemone.example",
+        apiKey: "k",
+        models: ["m1"],
+        quarantineThreshold: 0.8,
+        maxRetries: 0,
+      },
+      { batchTotalTokens: 60_000_000 },
+    );
+    expect(consensus.succeededModels).toBe(0);
+    expect(consensus.failedModels).toBe(1);
+    expect(consensus.results[0]?.error).toBe("HTTP 429 (HTML rate-limit page)");
+  });
+
+  it("retries transient 429 and network errors but does not retry 401", async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        new Response("<!doctype html><html></html>", {
+          status: 429,
+          headers: { "Content-Type": "text/html" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            answers: {
+              verdict: "legitimate",
+              should_quarantine: { noul: 0.05 },
+              is_malicious_spoofing: { noul: 0.02 },
+              risk_severity: { score: 0.4 },
+            },
+          }),
+          { status: 200 },
+        ),
+      );
+
+    const recovered = await evaluateWithDecisionModels(
+      {
+        apiBaseUrl: "https://api.systemone.example",
+        apiKey: "k",
+        models: ["m1"],
+        quarantineThreshold: 0.8,
+        maxRetries: 2,
+        retryBaseDelayMs: 0,
+      },
+      { batchTotalTokens: 60_000_000 },
+    );
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(recovered.succeededModels).toBe(1);
+    expect(recovered.consensusVerdict).toBe("legitimate");
+
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValueOnce(
+      new Response("Unauthorized", { status: 401 }),
+    );
+    const authFail = await evaluateWithDecisionModels(
+      {
+        apiBaseUrl: "https://api.systemone.example",
+        apiKey: "bad-key",
+        models: ["m1"],
+        quarantineThreshold: 0.8,
+        maxRetries: 2,
+        retryBaseDelayMs: 0,
+      },
+      { batchTotalTokens: 60_000_000 },
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(authFail.succeededModels).toBe(0);
+    expect(authFail.results[0]?.error).toContain("HTTP 401");
   });
 });

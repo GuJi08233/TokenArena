@@ -3,8 +3,10 @@ import { requireAdminApiSession } from "@/lib/admin-auth";
 import {
   autoArchiveStaleAnomalyReviews,
   getModerationReviewCounts,
+  type ModerationReviewCounts,
 } from "@/lib/moderation/review-archive";
 import { prisma } from "@/lib/prisma";
+import type { Prisma } from "../../../../../generated/prisma/client";
 
 const NO_STORE_HEADERS = {
   "Cache-Control": "no-store",
@@ -31,6 +33,7 @@ type FilterStatus =
 
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 100;
+const MAX_QUERY_LENGTH = 100;
 
 function parseStatus(raw: string | null): FilterStatus | null {
   if (!raw) {
@@ -50,7 +53,20 @@ function parseLimit(raw: string | null): number {
   return Math.min(MAX_LIMIT, parsed);
 }
 
-function buildWhereClause(status: FilterStatus) {
+function parseOffset(raw: string | null): number {
+  if (!raw) {
+    return 0;
+  }
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    return 0;
+  }
+  return parsed;
+}
+
+function buildStatusWhereClause(
+  status: FilterStatus,
+): Prisma.UsageAnomalyReviewWhereInput | undefined {
   switch (status) {
     case "all":
       return undefined;
@@ -62,6 +78,53 @@ function buildWhereClause(status: FilterStatus) {
       return { status: "approved" as const };
     default:
       return { status, archivedAt: null };
+  }
+}
+
+function buildWhereClause(
+  status: FilterStatus,
+  query: string,
+): Prisma.UsageAnomalyReviewWhereInput | undefined {
+  const statusWhere = buildStatusWhereClause(status);
+  if (!query) {
+    return statusWhere;
+  }
+
+  const userWhere: Prisma.UsageAnomalyReviewWhereInput = {
+    user: {
+      OR: [
+        { username: { contains: query, mode: "insensitive" } },
+        { name: { contains: query, mode: "insensitive" } },
+        { id: query },
+      ],
+    },
+  };
+
+  return statusWhere ? { ...statusWhere, ...userWhere } : userWhere;
+}
+
+function deriveCountFromSummary(
+  status: FilterStatus,
+  counts: ModerationReviewCounts | null,
+): number | null {
+  if (!counts) {
+    return null;
+  }
+  switch (status) {
+    case "active":
+      return counts.active;
+    case "pending_review":
+      return counts.pending_review;
+    case "shadow":
+      return counts.shadow;
+    case "quarantined":
+      return counts.quarantined;
+    case "approved":
+      return counts.approved;
+    case "archived":
+      return counts.archived;
+    case "all":
+      return counts.active + counts.archived;
   }
 }
 
@@ -81,13 +144,22 @@ export async function GET(request: Request) {
   }
 
   const limit = parseLimit(url.searchParams.get("limit"));
+  const offset = parseOffset(url.searchParams.get("offset"));
+  const query = (url.searchParams.get("q")?.trim() ?? "").slice(
+    0,
+    MAX_QUERY_LENGTH,
+  );
+  const where = buildWhereClause(status, query);
 
   const sweep = await autoArchiveStaleAnomalyReviews();
 
-  const [reviews, counts] = await Promise.all([
+  const canCount = typeof prisma.usageAnomalyReview?.count === "function";
+
+  const [reviews, counts, matchedTotal] = await Promise.all([
     prisma.usageAnomalyReview.findMany({
-      where: buildWhereClause(status),
+      where,
       orderBy: { createdAt: "desc" },
+      ...(offset > 0 ? { skip: offset } : {}),
       take: limit,
       include: {
         user: {
@@ -101,12 +173,24 @@ export async function GET(request: Request) {
       },
     }),
     getModerationReviewCounts(),
+    canCount
+      ? prisma.usageAnomalyReview.count({ where })
+      : Promise.resolve(null),
   ]);
+
+  const total =
+    matchedTotal ??
+    (!query ? deriveCountFromSummary(status, counts) : null) ??
+    offset + reviews.length;
 
   return NextResponse.json(
     {
       reviews,
       counts,
+      total,
+      hasMore: offset + reviews.length < total,
+      limit,
+      offset,
       autoArchiveDays: sweep.autoArchiveDays,
       autoArchivedCount: sweep.archivedCount,
     },
