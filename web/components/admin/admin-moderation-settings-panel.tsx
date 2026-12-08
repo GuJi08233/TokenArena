@@ -64,6 +64,9 @@ export function AdminModerationSettingsPanel({
   const [minVotes, setMinVotes] = useState(
     () => readPlain(settings, "moderation.minVotes") || "2",
   );
+  const [autoArchiveDays, setAutoArchiveDays] = useState(
+    () => readPlain(settings, "moderation.autoArchiveDays") || "7",
+  );
 
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -94,6 +97,7 @@ export function AdminModerationSettingsPanel({
       "moderation.models": modelsCsv.trim() || null,
       "moderation.quarantineThreshold": threshold.trim() || null,
       "moderation.minVotes": minVotes.trim() || null,
+      "moderation.autoArchiveDays": autoArchiveDays.trim() || null,
     };
 
     if (clearApiKey) {
@@ -324,7 +328,7 @@ export function AdminModerationSettingsPanel({
             />
           </div>
 
-          <div className="grid gap-4 sm:grid-cols-2">
+          <div className="grid gap-4 sm:grid-cols-3">
             <div className="space-y-1.5">
               <Label htmlFor="moderation-threshold">
                 {t("moderationSettings.quarantineThreshold")}
@@ -354,7 +358,26 @@ export function AdminModerationSettingsPanel({
                 onChange={(event) => setMinVotes(event.target.value)}
               />
             </div>
+
+            <div className="space-y-1.5">
+              <Label htmlFor="moderation-auto-archive-days">
+                {t("moderationSettings.autoArchiveDays")}
+              </Label>
+              <Input
+                id="moderation-auto-archive-days"
+                type="number"
+                step="1"
+                min="1"
+                max="90"
+                value={autoArchiveDays}
+                onChange={(event) => setAutoArchiveDays(event.target.value)}
+              />
+            </div>
           </div>
+
+          <p className="text-xs text-muted-foreground">
+            {t("moderationSettings.autoArchiveDaysHint")}
+          </p>
 
           <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
             <Button

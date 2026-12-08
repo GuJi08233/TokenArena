@@ -4,10 +4,17 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   requireAdminApiSession: vi.fn(),
   findManyReviews: vi.fn(),
+  autoArchiveStaleAnomalyReviews: vi.fn(),
+  getModerationReviewCounts: vi.fn(),
 }));
 
 vi.mock("@/lib/admin-auth", () => ({
   requireAdminApiSession: mocks.requireAdminApiSession,
+}));
+
+vi.mock("@/lib/moderation/review-archive", () => ({
+  autoArchiveStaleAnomalyReviews: mocks.autoArchiveStaleAnomalyReviews,
+  getModerationReviewCounts: mocks.getModerationReviewCounts,
 }));
 
 vi.mock("@/lib/prisma", () => ({
@@ -33,18 +40,31 @@ describe("admin moderation reviews route", () => {
         },
       },
     });
+    mocks.autoArchiveStaleAnomalyReviews.mockResolvedValue({
+      archivedCount: 0,
+      autoArchiveDays: 7,
+    });
+    mocks.getModerationReviewCounts.mockResolvedValue({
+      active: 1,
+      pending_review: 1,
+      shadow: 0,
+      quarantined: 0,
+      approved: 0,
+      archived: 3,
+    });
     mocks.findManyReviews.mockResolvedValue([
       {
         id: "rev-1",
         userId: "user-1",
         status: "pending_review",
-        consensusVerdict: "quarantine",
+        consensusVerdict: "suspected_fraud",
         maxQuarantineProb: 0.91,
         votesQuarantine: 2,
         modelCount: 3,
-        triggeredReason: "spike",
-        featuresJson: { totalTokens: 123456 },
+        triggeredReason: "batch_total_tokens_ge_50m",
+        featuresJson: { batchTotalTokens: 123_456_789 },
         providerResultsJson: [],
+        archivedAt: null,
         user: {
           id: "user-1",
           name: "Alice",
@@ -85,7 +105,7 @@ describe("admin moderation reviews route", () => {
     expect(mocks.findManyReviews).not.toHaveBeenCalled();
   });
 
-  it("filters by status and respects capped limit", async () => {
+  it("filters unarchived pending reviews and returns counts and autoArchiveDays", async () => {
     const response = await GET(
       new Request(
         "https://arena.example/api/admin/moderation/reviews?status=pending_review&limit=250",
@@ -95,7 +115,7 @@ describe("admin moderation reviews route", () => {
     expect(response.status).toBe(200);
     expect(response.headers.get("cache-control")).toBe("no-store");
     expect(mocks.findManyReviews).toHaveBeenCalledWith({
-      where: { status: "pending_review" },
+      where: { status: "pending_review", archivedAt: null },
       orderBy: { createdAt: "desc" },
       take: 100,
       include: {
@@ -113,15 +133,37 @@ describe("admin moderation reviews route", () => {
     const body = await response.json();
     expect(body.reviews).toHaveLength(1);
     expect(body.reviews[0].user.username).toBe("alice");
+    expect(body.counts.archived).toBe(3);
+    expect(body.autoArchiveDays).toBe(7);
   });
 
-  it("returns all reviews when status=all or omitted", async () => {
-    const response = await GET(
-      new Request("https://arena.example/api/admin/moderation/reviews"),
+  it("supports active, archived, and all status filters", async () => {
+    await GET(
+      new Request(
+        "https://arena.example/api/admin/moderation/reviews?status=active",
+      ),
+    );
+    expect(mocks.findManyReviews).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        where: { archivedAt: null },
+      }),
     );
 
-    expect(response.status).toBe(200);
-    expect(mocks.findManyReviews).toHaveBeenCalledWith(
+    await GET(
+      new Request(
+        "https://arena.example/api/admin/moderation/reviews?status=archived",
+      ),
+    );
+    expect(mocks.findManyReviews).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        where: { archivedAt: { not: null } },
+      }),
+    );
+
+    await GET(
+      new Request("https://arena.example/api/admin/moderation/reviews"),
+    );
+    expect(mocks.findManyReviews).toHaveBeenLastCalledWith(
       expect.objectContaining({
         where: undefined,
         take: 50,

@@ -66,6 +66,7 @@ export const ANOMALY_TRIGGER_BUCKET_GENERATION_TOKENS = 5_000_000;
 export const ANOMALY_TRIGGER_ZERO_INPUT_HIGH_OUTPUT_MIN_GEN = 100_000;
 export const ANOMALY_TRIGGER_ZERO_INPUT_HIGH_OUTPUT_COUNT = 3;
 export const ANOMALY_TRIGGER_BUCKET_COUNT = 30;
+export const BENIGN_SHADOW_MAX_QUARANTINE_PROB = 0.3;
 
 const MS_PER_HOUR = 60 * 60 * 1000;
 const MS_PER_DAY = 24 * MS_PER_HOUR;
@@ -489,6 +490,31 @@ function resolveReviewStatus(input: {
   return { status: "approved", shouldExclude: false };
 }
 
+/**
+ * Automatically archive clearly benign review rows on creation so the active
+ * moderation inbox only surfaces actionable alerts, while preserving full audit
+ * history under the Archived view.
+ */
+export function shouldAutoArchiveNewReview(input: {
+  status: UsageAnomalyReviewStatus;
+  consensusVerdict: string;
+  votesQuarantine: number;
+  maxQuarantineProb: number;
+}): boolean {
+  if (input.status === "approved") {
+    return true;
+  }
+  if (
+    input.status === "shadow" &&
+    input.consensusVerdict === "legitimate" &&
+    input.votesQuarantine === 0 &&
+    input.maxQuarantineProb < BENIGN_SHADOW_MAX_QUARANTINE_PROB
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export async function evaluateIngestAnomalyInBackground(
   userId: string,
   payload: IngestAnomalyPayload,
@@ -525,6 +551,13 @@ export async function evaluateIngestAnomalyInBackground(
       consensusVerdict: consensus.consensusVerdict,
     });
 
+    const autoArchive = shouldAutoArchiveNewReview({
+      status,
+      consensusVerdict: consensus.consensusVerdict,
+      votesQuarantine: consensus.votesQuarantine,
+      maxQuarantineProb: consensus.maxQuarantineProb,
+    });
+
     const review = await prisma.usageAnomalyReview.create({
       data: {
         userId,
@@ -540,6 +573,7 @@ export async function evaluateIngestAnomalyInBackground(
         featuresJson: features as unknown as Prisma.InputJsonValue,
         providerResultsJson:
           consensus.results as unknown as Prisma.InputJsonValue,
+        archivedAt: autoArchive ? new Date() : null,
       },
     });
 

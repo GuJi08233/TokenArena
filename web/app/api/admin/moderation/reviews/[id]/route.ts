@@ -12,7 +12,7 @@ const NO_STORE_HEADERS = {
 } as const;
 
 const reviewActionSchema = z.object({
-  action: z.enum(["quarantine", "approve", "dismiss"]),
+  action: z.enum(["quarantine", "approve", "dismiss", "archive", "unarchive"]),
   note: z.string().trim().max(1000).optional(),
 });
 
@@ -65,6 +65,31 @@ export async function POST(request: Request, context: RouteContext) {
 
   const now = new Date();
   const note = parsed.data.note || null;
+  const userInclude = {
+    user: {
+      select: {
+        id: true,
+        name: true,
+        username: true,
+        image: true,
+      },
+    },
+  } as const;
+
+  if (parsed.data.action === "archive" || parsed.data.action === "unarchive") {
+    const updated = await prisma.usageAnomalyReview.update({
+      where: { id },
+      data: {
+        archivedAt: parsed.data.action === "archive" ? now : null,
+      },
+      include: userInclude,
+    });
+
+    return NextResponse.json(
+      { review: updated },
+      { headers: NO_STORE_HEADERS },
+    );
+  }
 
   if (parsed.data.action === "quarantine") {
     const updated = await prisma.usageAnomalyReview.update({
@@ -74,17 +99,9 @@ export async function POST(request: Request, context: RouteContext) {
         reviewedById: auth.session.user.id,
         reviewedAt: now,
         reviewNote: note,
+        archivedAt: null,
       },
-      include: {
-        user: {
-          select: {
-            id: true,
-            name: true,
-            username: true,
-            image: true,
-          },
-        },
-      },
+      include: userInclude,
     });
 
     const existingExclusion = await prisma.leaderboardExclusion.findFirst({
@@ -123,17 +140,9 @@ export async function POST(request: Request, context: RouteContext) {
       reviewedById: auth.session.user.id,
       reviewedAt: now,
       reviewNote: note,
+      archivedAt: now,
     },
-    include: {
-      user: {
-        select: {
-          id: true,
-          name: true,
-          username: true,
-          image: true,
-        },
-      },
-    },
+    include: userInclude,
   });
 
   const activeReviewExclusions = await prisma.leaderboardExclusion.findMany({

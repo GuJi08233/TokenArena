@@ -73,6 +73,11 @@ function validateSettingValue(
     if (!Number.isInteger(parsed) || parsed < 1 || parsed > 5) {
       return "moderation.minVotes must be an integer between 1 and 5.";
     }
+  } else if (key === "moderation.autoArchiveDays") {
+    const parsed = Number(trimmed);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 90) {
+      return "moderation.autoArchiveDays must be an integer between 1 and 90.";
+    }
   } else if (key === "pricing.ai.enabled") {
     if (trimmed !== "true" && trimmed !== "false") {
       return `Invalid pricing.ai.enabled "${trimmed}". Expected "true" or "false".`;

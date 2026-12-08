@@ -1,5 +1,9 @@
 import { NextResponse } from "next/server";
 import { requireAdminApiSession } from "@/lib/admin-auth";
+import {
+  autoArchiveStaleAnomalyReviews,
+  getModerationReviewCounts,
+} from "@/lib/moderation/review-archive";
 import { prisma } from "@/lib/prisma";
 
 const NO_STORE_HEADERS = {
@@ -7,19 +11,23 @@ const NO_STORE_HEADERS = {
 } as const;
 
 const VALID_STATUSES = new Set([
+  "active",
   "all",
   "shadow",
   "pending_review",
   "quarantined",
   "approved",
+  "archived",
 ] as const);
 
 type FilterStatus =
+  | "active"
   | "all"
   | "shadow"
   | "pending_review"
   | "quarantined"
-  | "approved";
+  | "approved"
+  | "archived";
 
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 100;
@@ -42,6 +50,21 @@ function parseLimit(raw: string | null): number {
   return Math.min(MAX_LIMIT, parsed);
 }
 
+function buildWhereClause(status: FilterStatus) {
+  switch (status) {
+    case "all":
+      return undefined;
+    case "active":
+      return { archivedAt: null };
+    case "archived":
+      return { archivedAt: { not: null } };
+    case "approved":
+      return { status: "approved" as const };
+    default:
+      return { status, archivedAt: null };
+  }
+}
+
 export async function GET(request: Request) {
   const auth = await requireAdminApiSession();
   if (!auth.ok) {
@@ -59,21 +82,34 @@ export async function GET(request: Request) {
 
   const limit = parseLimit(url.searchParams.get("limit"));
 
-  const reviews = await prisma.usageAnomalyReview.findMany({
-    where: status === "all" ? undefined : { status },
-    orderBy: { createdAt: "desc" },
-    take: limit,
-    include: {
-      user: {
-        select: {
-          id: true,
-          name: true,
-          username: true,
-          image: true,
+  const sweep = await autoArchiveStaleAnomalyReviews();
+
+  const [reviews, counts] = await Promise.all([
+    prisma.usageAnomalyReview.findMany({
+      where: buildWhereClause(status),
+      orderBy: { createdAt: "desc" },
+      take: limit,
+      include: {
+        user: {
+          select: {
+            id: true,
+            name: true,
+            username: true,
+            image: true,
+          },
         },
       },
-    },
-  });
+    }),
+    getModerationReviewCounts(),
+  ]);
 
-  return NextResponse.json({ reviews }, { headers: NO_STORE_HEADERS });
+  return NextResponse.json(
+    {
+      reviews,
+      counts,
+      autoArchiveDays: sweep.autoArchiveDays,
+      autoArchivedCount: sweep.archivedCount,
+    },
+    { headers: NO_STORE_HEADERS },
+  );
 }

@@ -28,6 +28,7 @@ export const SYSTEM_SETTING_KEYS = [
   "moderation.models",
   "moderation.quarantineThreshold",
   "moderation.minVotes",
+  "moderation.autoArchiveDays",
   "pricing.ai.enabled",
   "pricing.ai.apiBaseUrl",
   "pricing.ai.apiKey",
@@ -97,6 +98,7 @@ export type RuntimeSettings = {
     models: string[];
     quarantineThreshold: number;
     minVotes: number;
+    autoArchiveDays: number;
   };
   pricingAi: {
     enabled: boolean;
@@ -130,6 +132,7 @@ const DEFAULT_MODERATION_MODELS = [
 ];
 const DEFAULT_MODERATION_THRESHOLD = 0.8;
 const DEFAULT_MODERATION_MIN_VOTES = 2;
+export const DEFAULT_MODERATION_AUTO_ARCHIVE_DAYS = 7;
 const DEFAULT_PRICING_AI_MODELS = [
   "drex-max-v1.2",
   "subq-snap-1.3",
@@ -323,6 +326,12 @@ export async function getRuntimeSettings(
         1,
         Math.max(1, models.length),
       ),
+      autoArchiveDays: parseClampedInt(
+        get("moderation.autoArchiveDays"),
+        DEFAULT_MODERATION_AUTO_ARCHIVE_DAYS,
+        1,
+        90,
+      ),
     },
     pricingAi: {
       enabled: get("pricing.ai.enabled") === "true",
@@ -361,6 +370,7 @@ export async function getAdminSettingsView(
       runtime.moderation.quarantineThreshold,
     ),
     "moderation.minVotes": String(runtime.moderation.minVotes),
+    "moderation.autoArchiveDays": String(runtime.moderation.autoArchiveDays),
     "pricing.ai.enabled": String(runtime.pricingAi.enabled),
     "pricing.ai.models": runtime.pricingAi.models.join(","),
     "pricing.ai.minConfidence": String(runtime.pricingAi.minConfidence),

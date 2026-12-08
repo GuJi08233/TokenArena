@@ -33,6 +33,7 @@ import {
   evaluateIngestAnomalyInBackground,
   extractUserTelemetryFeatures,
   type IngestAnomalyPayload,
+  shouldAutoArchiveNewReview,
   shouldTriggerAnomalyTriage,
 } from "./anomaly-triage";
 
@@ -349,6 +350,49 @@ describe("anomaly-triage", () => {
 
       expect(errorSpy).toHaveBeenCalled();
       errorSpy.mockRestore();
+    });
+
+    it("auto-archives clearly benign approved and low-risk shadow reviews on creation", () => {
+      expect(
+        shouldAutoArchiveNewReview({
+          status: "approved",
+          consensusVerdict: "legitimate",
+          votesQuarantine: 0,
+          maxQuarantineProb: 0.05,
+        }),
+      ).toBe(true);
+      expect(
+        shouldAutoArchiveNewReview({
+          status: "shadow",
+          consensusVerdict: "legitimate",
+          votesQuarantine: 0,
+          maxQuarantineProb: 0.12,
+        }),
+      ).toBe(true);
+      expect(
+        shouldAutoArchiveNewReview({
+          status: "shadow",
+          consensusVerdict: "legitimate",
+          votesQuarantine: 0,
+          maxQuarantineProb: 0.45,
+        }),
+      ).toBe(false);
+      expect(
+        shouldAutoArchiveNewReview({
+          status: "pending_review",
+          consensusVerdict: "parser_bug",
+          votesQuarantine: 1,
+          maxQuarantineProb: 0.6,
+        }),
+      ).toBe(false);
+      expect(
+        shouldAutoArchiveNewReview({
+          status: "quarantined",
+          consensusVerdict: "suspected_fraud",
+          votesQuarantine: 2,
+          maxQuarantineProb: 0.95,
+        }),
+      ).toBe(false);
     });
   });
 });
