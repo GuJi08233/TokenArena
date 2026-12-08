@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.39.0](https://github.com/GuJi08233/TokenArena/compare/v0.38.0...v0.39.0) (2026-12-08)
+
+
+### Features
+
+* **web:** automate window-level anti-fraud quarantine and add suspicious accounts panel ([96deeea](https://github.com/GuJi08233/TokenArena/commit/96deeeaf218cd1b673ba36f98f8c1239784ae00a))
+
 ## [0.38.0](https://github.com/GuJi08233/TokenArena/compare/v0.37.0...v0.38.0) (2026-12-08)
 
 
