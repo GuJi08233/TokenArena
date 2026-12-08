@@ -30,6 +30,12 @@ const EFFORT_SUFFIX_MODEL_PREFIXES = [
   "o4-",
   "grok-",
   "deepseek-",
+  "glm-",
+  "kimi-",
+  "minimax-",
+  "mimo-",
+  "step-",
+  "doubao-",
 ];
 const RELAY_CHANNEL_SUFFIX_PATTERN = /-(?:free|uncensored)$/;
 const RELAY_CHANNEL_SUFFIX_MODEL_PREFIXES = [
@@ -137,6 +143,18 @@ export function buildModelLookupCandidates(rawModel: string) {
       const withoutBrackets = candidate.replace(BRACKET_TAG_PATTERN, "").trim();
       if (withoutBrackets) {
         seen.add(withoutBrackets);
+      }
+    }
+  }
+
+  // Normalize internal whitespace runs into hyphens (e.g. `deepseek v4.1 flash`
+  // -> `deepseek-v4.1-flash`, `glm 5.4` -> `glm-5.4`) after exact candidates so
+  // literal catalog ids still win first.
+  for (const candidate of Array.from(seen)) {
+    if (/\s/.test(candidate)) {
+      const hyphenated = candidate.replace(/\s+/g, "-");
+      if (hyphenated) {
+        seen.add(hyphenated);
       }
     }
   }

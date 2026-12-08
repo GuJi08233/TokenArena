@@ -321,6 +321,31 @@ const catalog: PricingCatalog = new Map([
     },
   ],
   [
+    "zai",
+    {
+      id: "zai",
+      name: "Z.AI",
+      modelsByLower: new Map([
+        [
+          "glm-5.2",
+          {
+            id: "glm-5.2",
+            name: "GLM-5.2",
+            cost: { input: 1.4, output: 4.4 },
+          },
+        ],
+        [
+          "glm-5.4",
+          {
+            id: "glm-5.4",
+            name: "GLM-5.4",
+            cost: { input: 1.4, output: 4.4 },
+          },
+        ],
+      ]),
+    },
+  ],
+  [
     "deepseek",
     {
       id: "deepseek",
@@ -863,6 +888,43 @@ describe("Date snapshot and DeepSeek aliases", () => {
     ).toBe("deepseek-flash");
   });
 
+  it("normalizes whitespace-separated model names and extended effort suffixes deterministically", () => {
+    expect(
+      resolveOfficialPricingMatch(catalog, "sepia/deepseek v4.1 flash"),
+    ).toEqual(
+      expect.objectContaining({
+        providerId: "deepseek",
+        modelId: "deepseek-flash",
+        cost: {
+          input: 0.15,
+          output: 0.6,
+          reasoning: 0.6,
+          cache_read: 0.003,
+        },
+      }),
+    );
+    expect(resolveOfficialPricingMatch(catalog, "sepia/glm 5.4")).toEqual(
+      expect.objectContaining({
+        providerId: "zai",
+        modelId: "glm-5.4",
+        cost: { input: 1.4, output: 4.4 },
+      }),
+    );
+    expect(resolveOfficialPricingMatch(catalog, "glm-5.2-high")).toEqual(
+      expect.objectContaining({
+        providerId: "zai",
+        modelId: "glm-5.2",
+        cost: { input: 1.4, output: 4.4 },
+      }),
+    );
+    expect(
+      resolveOfficialPricingMatch(catalog, "kimi-k2.5-high")?.modelId,
+    ).toBe("kimi-k2.5");
+    expect(
+      resolveOfficialPricingMatch(catalog, "minimax-m2.5-high")?.modelId,
+    ).toBe("MiniMax-M2.5");
+  });
+
   it("applies strict precedence: manual > official > fallback > local price table", () => {
     const layeredCatalog: PricingCatalog = new Map([
       ...catalog.entries(),
@@ -886,6 +948,19 @@ describe("Date snapshot and DeepSeek aliases", () => {
                 id: "nex-agi/nex-n2.6",
                 name: "Nex N2.6",
                 cost: { input: 0.15, output: 0.5 },
+              },
+            ],
+            [
+              "claude-3-7-sonnet",
+              {
+                id: "claude-3.7-sonnet",
+                name: "Anthropic: Claude 3.7 Sonnet",
+                cost: {
+                  input: 3,
+                  output: 15,
+                  cache_read: 0.3,
+                  cache_write: 3.75,
+                },
               },
             ],
           ]),
@@ -958,5 +1033,14 @@ describe("Date snapshot and DeepSeek aliases", () => {
       providerId: "zai",
       providerName: "Z.AI",
     });
+    expect(
+      resolveOfficialPricingMatch(layeredCatalog, "claude-3-7-sonnet-20250219"),
+    ).toEqual(
+      expect.objectContaining({
+        providerId: FALLBACK_CATALOG_PROVIDER_ID,
+        modelId: "claude-3.7-sonnet",
+        cost: { input: 3, output: 15, cache_read: 0.3, cache_write: 3.75 },
+      }),
+    );
   });
 });

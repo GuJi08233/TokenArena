@@ -992,4 +992,49 @@ describe("fetchPricingCatalogSnapshot", () => {
     const keys = (fallbackProvider?.[2] ?? []).map(([k]) => k);
     expect(keys).toEqual(["glm-5.3-prime", "mimo-v2.5-pro", "nex-n2.6"]);
   });
+
+  it("extracts retired Claude models from helicone and mirrors dotted Claude ids under dashed keys", () => {
+    const officialSnapshot = createPricingCatalogSnapshot(
+      {
+        anthropic: {
+          id: "anthropic",
+          models: {
+            "claude-sonnet-4-6": { cost: { input: 3, output: 15 } },
+          },
+        },
+      },
+      new Set(["anthropic"]),
+    );
+
+    const fallbackProvider = extractFallbackPricingProvider(
+      [
+        {
+          helicone: {
+            id: "helicone",
+            models: {
+              "claude-3.7-sonnet": {
+                id: "claude-3.7-sonnet",
+                name: "Anthropic: Claude 3.7 Sonnet",
+                cost: {
+                  input: 3,
+                  output: 15,
+                  cache_read: 0.3,
+                  cache_write: 3.75,
+                },
+              },
+              "claude-sonnet-4.6": {
+                id: "claude-sonnet-4.6",
+                cost: { input: 9, output: 45 },
+              },
+            },
+          },
+        },
+      ],
+      officialSnapshot,
+    );
+
+    expect(fallbackProvider?.[0]).toBe("__fallback__");
+    const keys = (fallbackProvider?.[2] ?? []).map(([k]) => k);
+    expect(keys).toEqual(["claude-3.7-sonnet", "claude-3-7-sonnet"]);
+  });
 });

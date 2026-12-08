@@ -7,6 +7,7 @@ import {
   normalizeModelLookupKey,
   type PricingCatalog,
   type PricingCost,
+  stripDateSnapshotSuffix,
 } from "./catalog";
 import {
   MATCHED_CACHE_TTL_MS,
@@ -18,7 +19,10 @@ import {
   LOCAL_PRICE_TABLE_PROVIDER_ID,
   MANUAL_PRICE_TABLE_PROVIDER_ID,
 } from "./providers";
-import { resolveOfficialPricingMatch } from "./resolve";
+import {
+  resolveOfficialPricingMatch,
+  resolveOfficialPricingProviderIds,
+} from "./resolve";
 
 export type PricingAiConfig = {
   apiBaseUrl: string;
@@ -86,6 +90,11 @@ const DEFAULT_CONCURRENCY = 4;
 const MIN_CANDIDATE_SCORE = 0.15;
 const MIN_SHOULD_MAP_PROB = 0.5;
 const SKIPPED_PLACEHOLDER_MODELS = new Set(["", "unknown", "none", "null"]);
+// Pure vendor prefixes that precede a distinct model name in cross-listed
+// catalog ids (never strip model-family prefixes like `kimi-`, `minimax-`,
+// `deepseek-`, or `qwen-`).
+const PURE_VENDOR_PREFIX_PATTERN =
+  /^(?:openai|anthropic|google|zai-org|z-ai|zai|zhipu|zhipuai|moonshotai|moonshot|alibaba|mistralai|xai|x-ai|xiaomi|meta|volcengine|perplexity|cohere|stepfun|vanchin|nvidia)-/;
 
 const BRAND_PROVIDER_HINTS: ReadonlyArray<{
   token: string;
@@ -347,11 +356,60 @@ function parseNoulProbability(raw: unknown): number {
   return 0;
 }
 
+function extractCanonicalLeaf(modelId: string): string {
+  const normalized = normalizeModelLookupKey(modelId);
+  const leaf = normalized.includes("/")
+    ? (normalized.split("/").at(-1) ?? normalized)
+    : normalized;
+  return leaf.replace(PURE_VENDOR_PREFIX_PATTERN, "");
+}
+
+function buildCanonicalDedupeStem(modelId: string): string {
+  const leaf = extractCanonicalLeaf(modelId);
+  const beforeColon = leaf.includes(":")
+    ? leaf.slice(0, leaf.indexOf(":"))
+    : leaf;
+  const withoutDate = stripDateSnapshotSuffix(beforeColon) ?? beforeColon;
+  const cleaned = withoutDate.replace(/-ga$/, "");
+  return toCompactAlnum(cleaned);
+}
+
 /**
- * Retrieve the top-K most lexically plausible priced catalog models for an
- * unrecognized raw model string so `jev-1.14.0` can make a bounded, calibrated
- * multiple-choice decision. Returns `[]` immediately for empty, `unknown`, or
- * non-Latin/non-digit custom names (e.g. `"安魂"`) to avoid wasted API calls.
+ * Determine how authoritative `(providerId, modelId)` is as a canonical price
+ * source for AI matching:
+ *  3 = primary official owner (e.g. `zai` for `glm-5.2`)
+ *  2 = secondary/regional official owner (e.g. `zhipuai`, `moonshotai-cn`) or
+ *      an official provider's unlisted own prefix
+ *  1 = third-party reseller listing hosted inside another lab's official
+ *      provider (e.g. `alibaba-cn/deepseek-v4.1-flash`, `volcengine/glm-5-2-*`)
+ *  0 = `__fallback__` reference catalog
+ */
+function getProviderAuthorityTier(providerId: string, modelId: string): number {
+  if (providerId === FALLBACK_CATALOG_PROVIDER_ID) {
+    return 0;
+  }
+  const leaf = extractCanonicalLeaf(modelId);
+  const owners = resolveOfficialPricingProviderIds(leaf);
+  if (owners.length === 0) {
+    return 2;
+  }
+  if (owners[0] === providerId) {
+    return 3;
+  }
+  if (owners.includes(providerId)) {
+    return 2;
+  }
+  return 1;
+}
+
+/**
+ * Retrieve the top-K most lexically plausible, deduplicated priced catalog
+ * models for an unrecognized raw model string so decision models can make a
+ * bounded, calibrated multiple-choice decision without probability mass being
+ * split across duplicate regional/reseller copies of the same model.
+ *
+ * Returns `[]` immediately for empty, `unknown`, or non-Latin/non-digit custom
+ * names (e.g. `"安魂"`) to avoid wasted API calls.
  */
 export function rankCatalogCandidatesForRawModel(
   catalog: PricingCatalog | null,
@@ -391,8 +449,15 @@ export function rankCatalogCandidatesForRawModel(
     }
   }
 
+  type ScoredCandidate = RankedCatalogCandidate & {
+    authority: number;
+    dedupeStem: string;
+    nameCompact: string;
+    hasColonTag: boolean;
+  };
+
   const seenCanonical = new Set<string>();
-  const scored: RankedCatalogCandidate[] = [];
+  const scored: ScoredCandidate[] = [];
 
   for (const [providerId, provider] of catalog.entries()) {
     if (
@@ -402,8 +467,6 @@ export function rankCatalogCandidatesForRawModel(
       continue;
     }
 
-    const isFallback = providerId === FALLBACK_CATALOG_PROVIDER_ID;
-
     for (const model of provider.modelsByLower.values()) {
       if (!model.cost) continue;
       const canonicalKey = `${providerId}/${normalizeModelLookupKey(model.id)}`;
@@ -412,47 +475,75 @@ export function rankCatalogCandidatesForRawModel(
       }
       seenCanonical.add(canonicalKey);
 
-      const modelLeaf = normalizeModelLookupKey(model.id).includes("/")
-        ? (normalizeModelLookupKey(model.id).split("/").at(-1) ??
-          normalizeModelLookupKey(model.id))
-        : normalizeModelLookupKey(model.id);
-      const compactModel = toCompactAlnum(modelLeaf);
-      if (!compactModel) continue;
-
-      let score = 0;
-
-      // Exact compact substring containment (e.g. `xopglm52` contains `glm52`).
-      if (compactModel.length >= 4 && compactRaw.includes(compactModel)) {
-        score += 0.55 + Math.min(0.35, compactModel.length / 25);
-      } else if (compactRaw.length >= 4 && compactModel.includes(compactRaw)) {
-        score += 0.45 + Math.min(0.25, compactRaw.length / 25);
+      const authority = getProviderAuthorityTier(providerId, model.id);
+      // Exclude third-party reseller listings hosted inside another lab's
+      // official provider so official pricing isn't shadowed by reseller markup
+      // or split across multiple duplicate options.
+      if (authority === 1) {
+        continue;
       }
 
-      // Token overlap.
-      const modelTokens = tokenizeModelName(modelLeaf);
-      let tokenHits = 0;
-      for (const token of modelTokens) {
-        if (rawTokens.has(token)) {
-          tokenHits += 1;
+      const modelNorm = normalizeModelLookupKey(model.id);
+      const modelLeaf = modelNorm.includes("/")
+        ? (modelNorm.split("/").at(-1) ?? modelNorm)
+        : modelNorm;
+      const strippedLeaf = stripDateSnapshotSuffix(modelLeaf) ?? modelLeaf;
+
+      let bestLexical = 0;
+      for (const variantLeaf of Array.from(
+        new Set([modelLeaf, strippedLeaf]),
+      )) {
+        const compactModel = toCompactAlnum(variantLeaf);
+        if (!compactModel) continue;
+
+        let lexical = 0;
+
+        // Exact compact substring containment (e.g. `xopglm52` contains `glm52`,
+        // `xdeepseekv41flash` contains date-stripped `deepseekv41flash`).
+        if (compactModel.length >= 4 && compactRaw.includes(compactModel)) {
+          lexical += 0.55 + Math.min(0.35, compactModel.length / 25);
+        } else if (
+          compactRaw.length >= 4 &&
+          compactModel.includes(compactRaw)
+        ) {
+          lexical += 0.45 + Math.min(0.25, compactRaw.length / 25);
+        }
+
+        // Token overlap.
+        const modelTokens = tokenizeModelName(variantLeaf);
+        let tokenHits = 0;
+        for (const token of modelTokens) {
+          if (rawTokens.has(token)) {
+            tokenHits += 1;
+          }
+        }
+        if (modelTokens.length > 0 && tokenHits > 0) {
+          lexical +=
+            0.35 * (tokenHits / Math.max(rawTokens.size, modelTokens.length));
+        }
+
+        // Character trigram Dice similarity on compact alphanumeric strings.
+        const modelTrigrams = buildTrigrams(compactModel);
+        lexical += 0.4 * diceSimilarity(rawTrigrams, modelTrigrams);
+
+        if (lexical > bestLexical) {
+          bestLexical = lexical;
         }
       }
-      if (modelTokens.length > 0 && tokenHits > 0) {
-        score +=
-          0.35 * (tokenHits / Math.max(rawTokens.size, modelTokens.length));
-      }
 
-      // Character trigram Dice similarity on compact alphanumeric strings.
-      const modelTrigrams = buildTrigrams(compactModel);
-      score += 0.4 * diceSimilarity(rawTrigrams, modelTrigrams);
+      let score = bestLexical;
 
       // Brand/provider hint bonus.
       if (hintedProviders.has(providerId)) {
         score += 0.18;
       }
 
-      // Mild tie-breaker preferring official providers over curated fallback.
-      if (!isFallback) {
-        score += 0.03;
+      // Authority tie-breaker preferring primary official > secondary official
+      // > curated fallback.
+      if (authority === 3) {
+        score += 0.08;
+      } else if (authority === 2) {
+        score += 0.04;
       }
 
       if (score > MIN_CANDIDATE_SCORE) {
@@ -464,19 +555,77 @@ export function rankCatalogCandidatesForRawModel(
           modelName: model.name,
           cost: model.cost,
           score,
+          authority,
+          dedupeStem: buildCanonicalDedupeStem(model.id),
+          nameCompact: toCompactAlnum(model.name),
+          hasColonTag: modelLeaf.includes(":"),
         });
       }
     }
   }
 
-  scored.sort((left, right) => {
+  // Collapse logically identical models mirrored across regional providers
+  // (e.g. `zai/glm-5.2` vs `zhipuai/glm-5.2`, `moonshotai/kimi-k3` vs
+  // `moonshotai-cn/kimi-k3`) or `__fallback__` copies/colon-variants into one
+  // authoritative candidate so softmax choice probability is not fragmented.
+  const bestByStem = new Map<string, ScoredCandidate>();
+  for (const item of scored) {
+    const existing = bestByStem.get(item.dedupeStem);
+    if (
+      !existing ||
+      item.authority > existing.authority ||
+      (item.authority === existing.authority &&
+        !item.hasColonTag &&
+        existing.hasColonTag) ||
+      (item.authority === existing.authority &&
+        item.hasColonTag === existing.hasColonTag &&
+        item.score > existing.score) ||
+      (item.authority === existing.authority &&
+        item.hasColonTag === existing.hasColonTag &&
+        item.score === existing.score &&
+        item.key.localeCompare(existing.key) < 0)
+    ) {
+      bestByStem.set(item.dedupeStem, item);
+    }
+  }
+
+  // Within the same provider, collapse aliases pointing to the exact same
+  // display model name (e.g. `deepseek/deepseek-flash` "DeepSeek V4.1 Flash
+  // 1017" vs `deepseek/deepseek-v4.1-flash-1017`), keeping the more explicit
+  // versioned id.
+  const dedupedByProviderName = new Map<string, ScoredCandidate>();
+  for (const item of bestByStem.values()) {
+    const providerNameKey = `${item.providerId}::${item.nameCompact}`;
+    const existing = dedupedByProviderName.get(providerNameKey);
+    if (
+      !existing ||
+      item.modelId.length > existing.modelId.length ||
+      (item.modelId.length === existing.modelId.length &&
+        item.score > existing.score)
+    ) {
+      dedupedByProviderName.set(providerNameKey, item);
+    }
+  }
+
+  const deduped = Array.from(dedupedByProviderName.values());
+  deduped.sort((left, right) => {
     if (right.score !== left.score) {
       return right.score - left.score;
     }
     return left.key.localeCompare(right.key);
   });
 
-  return scored.slice(0, limit);
+  return deduped
+    .slice(0, limit)
+    .map(
+      ({
+        authority: _authority,
+        dedupeStem: _dedupeStem,
+        nameCompact: _nameCompact,
+        hasColonTag: _hasColonTag,
+        ...candidate
+      }) => candidate,
+    );
 }
 
 function resolveRequiredVotes(
@@ -531,19 +680,22 @@ async function callSinglePricingModel(
             type: "choice",
             instructions: [
               "Match `raw_model` (an AI coding-tool or proxy model identifier) to its canonical official model in `candidate_models` for token cost estimation.",
-              "Match when `raw_model` clearly refers to the exact same model family and version, differing only by proxy/channel prefixes (e.g. `xop`, `group/`, `anti/`), effort/thinking/tiered/free/uncensored/context/date tags (e.g. `-high`, `-tiered`, `[1m]`, `-free`), or punctuation/casing (`glm52` == `glm-5.2`).",
-              "Choose NONE if `raw_model` is a different version/generation (e.g. v2.5 vs v2.6), a different model (e.g. obsidian vs flash/pro), a custom/roleplay/non-official name, or `unknown`.",
+              "Match when `raw_model` clearly names the exact same model family, tier, and version, differing only by:",
+              "- proxy/relay/vendor prefixes (e.g. `xop`, `lingxi-`, `x-`, `group/`, `sepia/`, `anti/`),",
+              "- effort/thinking/tiered/free/uncensored/preview/fast/eco/go/eas/quantization/format/context/date tags (e.g. `-high`, `-preview`, `-fast-preview`, `-fp8`, `-eco`, `-go`, `-eas`, `-cc-format`, `-tiered`, `[1m]`, `-free`),",
+              "- punctuation, whitespace, casing, or token order (`glm52` == `glm-5.2`, `deepseek v4.1 flash` == `deepseek-v4.1-flash`, `deepseek-flash-v4.1` == `deepseek-v4.1-flash`).",
+              "Choose NONE if `raw_model` is a different version/generation (e.g. v4.5 vs v4, k2.7 vs k3, 3.8 vs 3.5), a different tier/modality (e.g. obsidian vs flash/pro, image-generation model vs text LLM), missing a required tier/version (`qwen`, `cfglm`, `deepseek-v4.1` without flash/pro), a cryptic abbreviated code without the full model name (e.g. `c-fb5`, `g-3.8f`), a custom/roleplay/stealth/non-official name, or `unknown`.",
             ].join("\n"),
             criteria,
           },
           should_map: {
             type: "noul",
             instructions:
-              "Does `raw_model` clearly correspond to one of the listed `candidate_models` (same model & version, ignoring proxy prefixes, effort/tiered/free/context/channel suffixes, or punctuation)? Answer false if it is a different version, an unrelated model, ambiguous, or a custom/unknown name.",
+              "Does `raw_model` clearly name one of the listed `candidate_models` (same model family, tier, and version, ignoring proxy prefixes, deployment/quantization/preview/format/effort/free/context/channel tags, whitespace, punctuation, or word order)? Answer false if it is a different version, a different tier or image/non-text modality, missing a version/tier, a cryptic shorthand abbreviation without the model name (e.g. `c-fb5`, `g-3.8f`), ambiguous, or a custom/stealth/unknown model.",
             criteria: {
-              true: "Clear match to one of the candidate models of the same version.",
+              true: "Clear match to one of the candidate models of the same version and tier.",
               false:
-                "No match, different version, ambiguous, or custom/unknown model.",
+                "No match, different version/tier/modality, missing version/tier, cryptic abbreviation, ambiguous, or custom/unknown model.",
             },
           },
         },
@@ -781,7 +933,7 @@ export async function evaluateModelPricingWithJev(
     criteria[candidate.key] = `${candidate.key} (${candidate.modelName})`;
   }
   criteria.NONE =
-    "None of the candidates is the same model (different version/generation, unrelated model, or custom/local/unknown name).";
+    "None of the candidates is the same model (different version/generation, different tier/modality, bare family name, cryptic abbreviation, unrelated model, or custom/local/unknown name).";
 
   const validChoices = new Set<string>([
     ...candidates.map((c) => c.key),
@@ -1070,7 +1222,10 @@ export async function resolveAndCacheModels(
 
   await Promise.all(Array.from({ length: workerCount }, () => worker()));
 
-  if (summary.matchedByJev > 0) {
+  if (
+    summary.matchedByJev > 0 ||
+    (options?.forceUnmatched && summary.matchedByCatalog > 0)
+  ) {
     try {
       await invalidateLeaderboardSnapshots(prisma, { dates: [new Date()] });
     } catch {

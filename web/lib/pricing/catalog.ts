@@ -19,7 +19,7 @@ export const PRIMARY_PRICING_MANIFEST_URL =
 export const FALLBACK_PRICING_CATALOG_URL = "https://models.dev/api.json";
 
 export const PRICING_CATALOG_REVALIDATE_SECONDS = 60 * 60;
-const PRICING_CATALOG_CACHE_KEY = "pricing-catalog-v5";
+const PRICING_CATALOG_CACHE_KEY = "pricing-catalog-v6";
 const PRICING_CATALOG_FETCH_TIMEOUT_MS = 15_000;
 const PRICING_MANIFEST_FETCH_TIMEOUT_MS = 5_000;
 
@@ -625,6 +625,29 @@ export function extractFallbackPricingProvider(
 
         seenKeys.add(leafKey);
         serializedModels.push([leafKey, modelId, modelNameOverride, cost]);
+
+        // Mirror dotted Claude versions (e.g. Helicone's `claude-3.7-sonnet`)
+        // under their canonical dashed key (`claude-3-7-sonnet`) so dated or
+        // dashed Anthropic ids resolve deterministically.
+        if (leafKey.startsWith("claude-")) {
+          const dashedClaude = leafKey.replace(/(\d)\.(?=\d)/g, "$1-");
+          if (
+            dashedClaude !== leafKey &&
+            !seenKeys.has(dashedClaude) &&
+            !isPricedUnderOfficialProvider(
+              dashedClaude,
+              pricedByOfficialProvider,
+            )
+          ) {
+            seenKeys.add(dashedClaude);
+            serializedModels.push([
+              dashedClaude,
+              modelId,
+              modelNameOverride,
+              cost,
+            ]);
+          }
+        }
 
         const dateStripped = stripDateSnapshotSuffix(leafKey);
         if (

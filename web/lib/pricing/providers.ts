@@ -138,4 +138,5 @@ export const FALLBACK_REFERENCE_PROVIDER_IDS = [
   "siliconflow-cn",
   "nano-gpt",
   "venice",
+  "helicone",
 ] as const;

@@ -161,6 +161,250 @@ describe("jev-resolver", () => {
     );
   });
 
+  it("deduplicates regional/fallback mirrors, skips foreign-brand resellers, and collapses same-provider aliases", () => {
+    const noisyCatalog: PricingCatalog = new Map([
+      [
+        "zai",
+        {
+          id: "zai",
+          name: "Z.AI",
+          modelsByLower: new Map([
+            [
+              "glm-5.2",
+              {
+                id: "glm-5.2",
+                name: "GLM-5.2",
+                cost: { input: 1.4, output: 4.4 },
+              },
+            ],
+          ]),
+        },
+      ],
+      [
+        "zhipuai",
+        {
+          id: "zhipuai",
+          name: "Zhipu AI",
+          modelsByLower: new Map([
+            [
+              "glm-5.2",
+              {
+                id: "glm-5.2",
+                name: "GLM-5.2",
+                cost: { input: 1.09, output: 3.83 },
+              },
+            ],
+          ]),
+        },
+      ],
+      [
+        "moonshotai",
+        {
+          id: "moonshotai",
+          name: "Moonshot AI",
+          modelsByLower: new Map([
+            [
+              "kimi-k3.1-pro",
+              {
+                id: "kimi-k3.1-pro",
+                name: "Kimi K3.1 Pro",
+                cost: { input: 2, output: 10 },
+              },
+            ],
+          ]),
+        },
+      ],
+      [
+        "moonshotai-cn",
+        {
+          id: "moonshotai-cn",
+          name: "Moonshot AI (China)",
+          modelsByLower: new Map([
+            [
+              "kimi-k3.1-pro",
+              {
+                id: "kimi-k3.1-pro",
+                name: "Kimi K3.1 Pro",
+                cost: { input: 1.94, output: 10.17 },
+              },
+            ],
+          ]),
+        },
+      ],
+      [
+        "minimax",
+        {
+          id: "minimax",
+          name: "MiniMax",
+          modelsByLower: new Map([
+            [
+              "minimax-m3.1-flash",
+              {
+                id: "MiniMax-M3.1-Flash",
+                name: "MiniMax M3.1 Flash",
+                cost: { input: 0.15, output: 0.6 },
+              },
+            ],
+          ]),
+        },
+      ],
+      [
+        "minimax-cn",
+        {
+          id: "minimax-cn",
+          name: "MiniMax (China)",
+          modelsByLower: new Map([
+            [
+              "minimax-m3.1-flash",
+              {
+                id: "MiniMax-M3.1-Flash",
+                name: "MiniMax M3.1 Flash",
+                cost: { input: 0.149, output: 0.597 },
+              },
+            ],
+          ]),
+        },
+      ],
+      [
+        "deepseek",
+        {
+          id: "deepseek",
+          name: "DeepSeek",
+          modelsByLower: new Map([
+            [
+              "deepseek-flash",
+              {
+                id: "deepseek-flash",
+                name: "DeepSeek V4.1 Flash 1017",
+                cost: { input: 0.15, output: 0.6 },
+              },
+            ],
+            [
+              "deepseek-v4.1-flash-1017",
+              {
+                id: "deepseek-v4.1-flash-1017",
+                name: "DeepSeek-V4.1-Flash-1017",
+                cost: { input: 0.15, output: 0.6 },
+              },
+            ],
+          ]),
+        },
+      ],
+      [
+        "alibaba-cn",
+        {
+          id: "alibaba-cn",
+          name: "Alibaba (China)",
+          modelsByLower: new Map([
+            [
+              "deepseek-v4.1-flash",
+              {
+                id: "deepseek-v4.1-flash",
+                name: "DeepSeek V4.1 Flash",
+                cost: { input: 0.3, output: 1.2 },
+              },
+            ],
+            [
+              "glm-5.2",
+              {
+                id: "glm-5.2",
+                name: "GLM-5.2",
+                cost: { input: 1.1, output: 3.85 },
+              },
+            ],
+            [
+              "kimi-k3.1-pro",
+              {
+                id: "kimi-k3.1-pro",
+                name: "Kimi K3.1 Pro",
+                cost: { input: 1.95, output: 10.18 },
+              },
+            ],
+          ]),
+        },
+      ],
+      [
+        "__fallback__",
+        {
+          id: "__fallback__",
+          name: "Reference Catalog",
+          modelsByLower: new Map([
+            [
+              "kimi-k3-1-pro",
+              {
+                id: "kimi-k3-1-pro",
+                name: "Kimi K3.1 Pro",
+                cost: { input: 2, output: 10 },
+              },
+            ],
+            [
+              "glm-5.2:thinking",
+              {
+                id: "z-ai/glm-5.2:thinking",
+                name: "GLM-5.2 Thinking",
+                cost: { input: 0.53, output: 1.79 },
+              },
+            ],
+          ]),
+        },
+      ],
+    ]);
+
+    const glmCandidates = rankCatalogCandidatesForRawModel(
+      noisyCatalog,
+      "glm-5.2-fp8",
+    );
+    expect(glmCandidates.map((c) => c.key)).toEqual(["zai/glm-5.2"]);
+
+    const kimiCandidates = rankCatalogCandidatesForRawModel(
+      noisyCatalog,
+      "lingxi-kimi-k3.1-pro",
+    );
+    expect(kimiCandidates[0]?.key).toBe("moonshotai/kimi-k3.1-pro");
+    expect(
+      kimiCandidates.filter((c) => c.modelId.toLowerCase().includes("kimi")),
+    ).toHaveLength(1);
+    expect(kimiCandidates.map((c) => c.key)).not.toContain(
+      "moonshotai-cn/kimi-k3.1-pro",
+    );
+    expect(kimiCandidates.map((c) => c.key)).not.toContain(
+      "alibaba-cn/kimi-k3.1-pro",
+    );
+    expect(kimiCandidates.map((c) => c.key)).not.toContain(
+      "__fallback__/kimi-k3-1-pro",
+    );
+
+    const minimaxCandidates = rankCatalogCandidatesForRawModel(
+      noisyCatalog,
+      "minimax-m3.1-flash-preview",
+    );
+    expect(minimaxCandidates[0]?.key).toBe("minimax/MiniMax-M3.1-Flash");
+    expect(
+      minimaxCandidates.filter((c) =>
+        c.modelId.toLowerCase().includes("minimax"),
+      ),
+    ).toHaveLength(1);
+
+    const deepseekCandidates = rankCatalogCandidatesForRawModel(
+      noisyCatalog,
+      "x-deepseek-v4.1-flash",
+    );
+    expect(deepseekCandidates[0]?.key).toBe(
+      "deepseek/deepseek-v4.1-flash-1017",
+    );
+    expect(
+      deepseekCandidates.filter((c) =>
+        c.modelId.toLowerCase().includes("deepseek"),
+      ),
+    ).toHaveLength(1);
+    expect(deepseekCandidates.map((c) => c.key)).not.toContain(
+      "alibaba-cn/deepseek-v4.1-flash",
+    );
+    expect(deepseekCandidates.map((c) => c.key)).not.toContain(
+      "deepseek/deepseek-flash",
+    );
+  });
+
   it("supports single-model mode (1/1 match, 1/1 NONE, 1/1 failure)", async () => {
     const candidates = rankCatalogCandidatesForRawModel(
       sampleCatalog,
@@ -358,6 +602,32 @@ describe("jev-resolver", () => {
     });
     // 3 models called once for `xopglm52`; 2 agreed despite 1 failing -> matched!
     expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(mocks.invalidateLeaderboardSnapshots).toHaveBeenCalledTimes(1);
+  });
+
+  it("invalidates leaderboard snapshots when forceUnmatched upgrades previously unmatched entries via catalog", async () => {
+    mocks.prisma.modelPricingCache.findMany.mockResolvedValueOnce([
+      {
+        rawModel: "glm-5.2-high",
+        status: "unmatched",
+        source: "jev",
+        expiresAt: new Date(Date.now() + 86_400_000),
+      },
+    ]);
+
+    const summary = await resolveAndCacheModels(["glm-5.2-high"], {
+      forceUnmatched: true,
+    });
+
+    expect(summary).toEqual({
+      scanned: 1,
+      matchedByCatalog: 1,
+      matchedByJev: 0,
+      unmatched: 0,
+      skippedCached: 0,
+      skippedAiDisabled: 0,
+      errors: 0,
+    });
     expect(mocks.invalidateLeaderboardSnapshots).toHaveBeenCalledTimes(1);
   });
 
