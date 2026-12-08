@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.38.0](https://github.com/GuJi08233/TokenArena/compare/v0.37.0...v0.38.0) (2026-12-08)
+
+
+### Features
+
+* **web:** add moderation queue auto-archiving and plain-language explanations ([4fa65d5](https://github.com/GuJi08233/TokenArena/commit/4fa65d52e7a9bf81bdb65b35d8290ef66ba32a46))
+
+
+### Bug Fixes
+
+* **web:** deduplicate AI pricing candidates and expand fallback/alias matching ([f1d1a80](https://github.com/GuJi08233/TokenArena/commit/f1d1a80b79b63824c27e2c97894b56933b6eac6b))
+
 ## [0.37.0](https://github.com/GuJi08233/TokenArena/compare/v0.36.2...v0.37.0) (2026-12-07)
 
 
