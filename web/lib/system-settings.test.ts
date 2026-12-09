@@ -129,9 +129,9 @@ describe("system-settings", () => {
       enabled: true,
       apiBaseUrl: "https://api.example.com",
       apiKey: "sk-mod-shared",
-      models: ["drex-max-v1.2", "subq-snap-1.3", "jev-1.14.0"],
-      minConfidence: 0.8,
-      minVotes: 2,
+      models: ["drex-latest"],
+      minConfidence: 0.85,
+      minVotes: 1,
     });
   });
 });

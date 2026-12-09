@@ -105,15 +105,13 @@ export function AdminPricingPanel({
   const [apiKeyDraft, setApiKeyDraft] = useState("");
   const [clearApiKey, setClearApiKey] = useState(false);
   const [modelsCsv, setModelsCsv] = useState(
-    () =>
-      readPlain(settings, "pricing.ai.models") ||
-      "drex-max-v1.2,subq-snap-1.3,jev-1.14.0",
+    () => readPlain(settings, "pricing.ai.models") || "drex-latest",
   );
   const [minConfidence, setMinConfidence] = useState(
-    () => readPlain(settings, "pricing.ai.minConfidence") || "0.8",
+    () => readPlain(settings, "pricing.ai.minConfidence") || "0.85",
   );
   const [minVotes, setMinVotes] = useState(
-    () => readPlain(settings, "pricing.ai.minVotes") || "2",
+    () => readPlain(settings, "pricing.ai.minVotes") || "1",
   );
 
   const [saving, setSaving] = useState(false);
@@ -437,7 +435,7 @@ export function AdminPricingPanel({
                 id="pricing-ai-models"
                 value={modelsCsv}
                 onChange={(e) => setModelsCsv(e.target.value)}
-                placeholder="drex-max-v1.2,subq-snap-1.3,jev-1.14.0"
+                placeholder="drex-latest"
               />
             </div>
 
@@ -449,7 +447,7 @@ export function AdminPricingPanel({
                 id="pricing-ai-confidence"
                 value={minConfidence}
                 onChange={(e) => setMinConfidence(e.target.value)}
-                placeholder="0.8"
+                placeholder="0.85"
               />
             </div>
 
@@ -461,7 +459,7 @@ export function AdminPricingPanel({
                 id="pricing-ai-min-votes"
                 value={minVotes}
                 onChange={(e) => setMinVotes(e.target.value)}
-                placeholder="2"
+                placeholder="1"
               />
             </div>
           </div>

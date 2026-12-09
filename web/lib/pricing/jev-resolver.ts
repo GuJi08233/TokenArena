@@ -85,7 +85,7 @@ export type ResolveAndCacheModelsSummary = {
   errors: number;
 };
 
-const DEFAULT_TIMEOUT_MS = 12_000;
+const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_CONCURRENCY = 4;
 const MIN_CANDIDATE_SCORE = 0.15;
 const MIN_SHOULD_MAP_PROB = 0.5;

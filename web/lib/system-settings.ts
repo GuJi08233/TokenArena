@@ -128,12 +128,8 @@ const SETTINGS_CACHE_TTL_MS = 5_000;
 const DEFAULT_MODERATION_MODELS = ["drex-latest"];
 const DEFAULT_MODERATION_THRESHOLD = 0.85;
 export const DEFAULT_MODERATION_AUTO_ARCHIVE_DAYS = 7;
-const DEFAULT_PRICING_AI_MODELS = [
-  "drex-max-v1.2",
-  "subq-snap-1.3",
-  "jev-1.14.0",
-];
-const DEFAULT_PRICING_AI_MIN_CONFIDENCE = 0.8;
+const DEFAULT_PRICING_AI_MODELS = ["drex-latest"];
+const DEFAULT_PRICING_AI_MIN_CONFIDENCE = 0.85;
 
 let cachedDbRows: {
   rows: Map<string, { value: string; isSecret: boolean }>;
