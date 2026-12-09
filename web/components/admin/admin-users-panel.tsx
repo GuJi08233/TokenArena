@@ -1,6 +1,6 @@
 "use client";
 
-import { RefreshCw, Search } from "lucide-react";
+import { LayoutDashboard, RefreshCw, Search } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { type FormEvent, useCallback, useEffect, useState } from "react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -16,6 +16,8 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { buildAdminUserUsageHref } from "@/components/usage/filter-query";
+import { Link } from "@/i18n/navigation";
 
 type AdminUserRow = {
   id: string;
@@ -289,7 +291,18 @@ export function AdminUsersPanel({ currentUserId }: AdminUsersPanelProps) {
                       </TableCell>
                       <TableCell>{user.recentReviewCount}</TableCell>
                       <TableCell className="text-right">
-                        <div className="inline-flex items-center justify-end gap-2">
+                        <div className="inline-flex flex-wrap items-center justify-end gap-2">
+                          <Button
+                            asChild
+                            size="xs"
+                            variant="secondary"
+                            className="gap-1"
+                          >
+                            <Link href={buildAdminUserUsageHref(user.id)}>
+                              <LayoutDashboard className="size-3" />
+                              {t("users.viewDashboard")}
+                            </Link>
+                          </Button>
                           <Button
                             type="button"
                             size="xs"

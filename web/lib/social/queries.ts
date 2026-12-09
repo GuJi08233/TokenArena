@@ -752,6 +752,7 @@ async function resolveLinkedIdentity(
 export async function getPublicProfilePageData(input: {
   username: string;
   viewerUserId?: string | null;
+  viewerIsAdmin?: boolean;
   range?: ProfileRangeQuery;
 }): Promise<PublicProfilePageData | null> {
   const user = await prisma.user.findUnique({
@@ -769,7 +770,7 @@ export async function getPublicProfilePageData(input: {
     user.usagePreference?.publicProfileEnabled ?? false;
   const isSelf = input.viewerUserId === user.id;
 
-  if (!publicProfileEnabled && !isSelf) {
+  if (!publicProfileEnabled && !isSelf && !input.viewerIsAdmin) {
     return null;
   }
 

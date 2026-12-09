@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act } from "react";
+import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -106,10 +106,13 @@ describe("FiltersBar", () => {
     filters?: UsageFilters;
     options?: UsageFilterOptions;
     lastSyncedAt?: string | null;
+    basePath?: string;
+    adminSlot?: ReactNode;
   }) {
     act(() => {
       root.render(
         <FiltersBar
+          basePath={overrides?.basePath}
           preset={overrides?.preset ?? "custom"}
           range={{
             // 2026-03-26 00:00 up to 2026-03-28 00:00 in Asia/Shanghai.
@@ -121,6 +124,7 @@ describe("FiltersBar", () => {
           options={overrides?.options ?? emptyOptions}
           lastSyncedAt={overrides?.lastSyncedAt}
           lastSyncedText="synced"
+          adminSlot={overrides?.adminSlot}
         />,
       );
     });
@@ -303,5 +307,26 @@ describe("FiltersBar", () => {
 
     const clearedHref = mocks.replace.mock.calls[1][0] as string;
     expect(clearedHref).toBe("/usage");
+  });
+
+  it("targets custom basePath and renders optional adminSlot", () => {
+    mocks.searchParams = new URLSearchParams("preset=7d&source=codex");
+    render({
+      preset: "7d",
+      basePath: "/admin/users/user-9/usage",
+      options: populatedOptions,
+      filters: { source: ["codex"] },
+      adminSlot: <div data-slot="admin-switcher">Inspect User</div>,
+    });
+
+    expect(container.textContent).toContain("Inspect User");
+
+    act(() => {
+      buttonByText("preset30d").click();
+    });
+
+    expect(mocks.replace).toHaveBeenCalledWith(
+      "/admin/users/user-9/usage?source=codex&preset=30d",
+    );
   });
 });

@@ -58,10 +58,12 @@ type FiltersBarProps = {
   };
   filters: UsageFilters;
   options: UsageFilterOptions;
+  basePath?: string;
   lastSyncedAt?: string | null;
   lastSyncedText?: string;
   cliSetupSlot?: ReactNode;
   shareSlot?: ReactNode;
+  adminSlot?: ReactNode;
   /** Legacy alias kept for compatibility. */
   badgesSlot?: ReactNode;
 };
@@ -128,10 +130,12 @@ function FiltersBarInner({
   range,
   filters,
   options,
+  basePath = "/usage",
   lastSyncedAt,
   lastSyncedText,
   cliSetupSlot,
   shareSlot,
+  adminSlot,
   badgesSlot,
 }: FiltersBarProps) {
   const t = useTranslations("usage.filters");
@@ -158,7 +162,7 @@ function FiltersBarInner({
   );
 
   const updateParams = (updates: UsageHrefUpdates) => {
-    replace(buildUsageHref(searchParams.toString(), updates));
+    replace(buildUsageHref(searchParams.toString(), updates, basePath));
   };
 
   const setPreset = (nextPreset: DashboardPreset) => {
@@ -601,6 +605,7 @@ function FiltersBarInner({
             cliSetupSlot={cliSetupSlot}
           />
           {rightShareSlot}
+          {adminSlot}
         </div>
       </div>
 

@@ -10,7 +10,39 @@ import { getAdminSettingsView } from "@/lib/system-settings";
 
 type AdminPageProps = {
   params: Promise<{ locale: string }>;
+  searchParams?: Promise<Record<string, string | string[] | undefined>>;
 };
+
+const VALID_ADMIN_TABS = new Set([
+  "auth",
+  "pricing",
+  "moderationSettings",
+  "moderationQueue",
+  "suspiciousAccounts",
+  "users",
+]);
+
+function resolveInitialTab(
+  raw: string | string[] | undefined,
+):
+  | "auth"
+  | "pricing"
+  | "moderationSettings"
+  | "moderationQueue"
+  | "suspiciousAccounts"
+  | "users" {
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  if (value && VALID_ADMIN_TABS.has(value)) {
+    return value as
+      | "auth"
+      | "pricing"
+      | "moderationSettings"
+      | "moderationQueue"
+      | "suspiciousAccounts"
+      | "users";
+  }
+  return "auth";
+}
 
 export async function generateMetadata({
   params,
@@ -28,9 +60,17 @@ export async function generateMetadata({
   };
 }
 
-export default async function AdminPage({ params }: AdminPageProps) {
-  const { locale } = await params;
-  const session = await getOptionalSession();
+export default async function AdminPage({
+  params,
+  searchParams,
+}: AdminPageProps) {
+  const [{ locale }, resolvedSearchParams, session] = await Promise.all([
+    params,
+    searchParams
+      ? searchParams.then((value) => value ?? {})
+      : Promise.resolve<Record<string, string | string[] | undefined>>({}),
+    getOptionalSession(),
+  ]);
   if (!session) {
     redirect({ href: "/login", locale });
   }
@@ -61,6 +101,7 @@ export default async function AdminPage({ params }: AdminPageProps) {
         initialSettings={settings}
         callbackBaseUrl={callbackBaseUrl}
         currentUserId={adminSession.user.id}
+        initialTab={resolveInitialTab(resolvedSearchParams.tab)}
       />
     </AppShell>
   );

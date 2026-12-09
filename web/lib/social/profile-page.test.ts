@@ -365,4 +365,18 @@ describe("public profile optional achievements", () => {
     expect(mocks.getArenaSummaryForProfile).not.toHaveBeenCalled();
     expect(mocks.getProfileAchievementWall).not.toHaveBeenCalled();
   });
+
+  it("allows an admin viewer to load a private profile", async () => {
+    mocks.userFindUnique.mockResolvedValue(publicUser(false));
+
+    const profile = await getPublicProfilePageData({
+      username: "example",
+      viewerUserId: "admin-1",
+      viewerIsAdmin: true,
+    });
+
+    expectUsagePreserved(profile);
+    expect(profile?.publicProfileEnabled).toBe(false);
+    expect(profile?.isSelf).toBe(false);
+  });
 });

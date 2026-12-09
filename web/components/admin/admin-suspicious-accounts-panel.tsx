@@ -3,6 +3,7 @@
 import {
   CheckCircle2,
   ExternalLink,
+  LayoutDashboard,
   RefreshCw,
   Search,
   ShieldAlert,
@@ -22,6 +23,8 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { buildAdminUserUsageHref } from "@/components/usage/filter-query";
+import { Link } from "@/i18n/navigation";
 import type {
   SuspiciousAccountCounts,
   SuspiciousAccountFilter,
@@ -406,18 +409,32 @@ export function AdminSuspiciousAccountsPanel({
                       )}
                     </Button>
 
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      onClick={() => onInspectUserReviews(item.user.username)}
-                      className="gap-1.5 text-muted-foreground hover:text-foreground"
-                    >
-                      <ExternalLink className="size-3.5" />
-                      {t("suspiciousAccounts.inspectReviewsAction", {
-                        count: item.totalReviewCount,
-                      })}
-                    </Button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        asChild
+                        size="sm"
+                        variant="outline"
+                        className="gap-1.5"
+                      >
+                        <Link href={buildAdminUserUsageHref(item.user.id)}>
+                          <LayoutDashboard className="size-3.5" />
+                          {t("suspiciousAccounts.viewDashboardAction")}
+                        </Link>
+                      </Button>
+
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => onInspectUserReviews(item.user.username)}
+                        className="gap-1.5 text-muted-foreground hover:text-foreground"
+                      >
+                        <ExternalLink className="size-3.5" />
+                        {t("suspiciousAccounts.inspectReviewsAction", {
+                          count: item.totalReviewCount,
+                        })}
+                      </Button>
+                    </div>
                   </div>
                 </CardContent>
               </Card>

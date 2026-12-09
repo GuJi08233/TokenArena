@@ -277,4 +277,32 @@ describe("ToolModelOverviewSection", () => {
       root.unmount();
     });
   });
+
+  it("uses custom basePath when toggling a tool or model filter", async () => {
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(
+        <ToolModelOverviewSection
+          basePath="/admin/users/user-9/usage"
+          tools={[makeRow("codex", { name: "Codex" })]}
+          models={[makeRow("gpt-5.4", { name: "gpt-5.4" })]}
+        />,
+      );
+    });
+
+    const modelButton = Array.from(container.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.includes("gpt-5.4"),
+    );
+    await act(async () => {
+      modelButton?.click();
+    });
+
+    expect(mocks.replace).toHaveBeenCalledWith(
+      "/admin/users/user-9/usage?preset=7d&model=gpt-5.4",
+    );
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
 });

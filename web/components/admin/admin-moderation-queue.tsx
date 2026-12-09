@@ -6,6 +6,7 @@ import {
   ArchiveRestore,
   CheckCircle2,
   Info,
+  LayoutDashboard,
   RefreshCw,
   Search,
   ShieldAlert,
@@ -26,6 +27,8 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { buildAdminUserUsageHref } from "@/components/usage/filter-query";
+import { Link } from "@/i18n/navigation";
 import type { ModerationVerdict } from "@/lib/moderation/decision-client";
 import {
   extractReviewExplanation,
@@ -500,28 +503,44 @@ function ModerationReviewCard({
             </Button>
           </div>
 
-          <Button
-            type="button"
-            size="sm"
-            variant="ghost"
-            disabled={isBusy}
-            onClick={() =>
-              onAction(review.id, isArchived ? "unarchive" : "archive")
-            }
-            className="gap-1.5 text-muted-foreground hover:text-foreground"
-          >
-            {isArchived ? (
-              <>
-                <ArchiveRestore className="size-3.5" />
-                {t("moderationQueue.unarchiveAction")}
-              </>
-            ) : (
-              <>
-                <Archive className="size-3.5" />
-                {t("moderationQueue.archiveAction")}
-              </>
-            )}
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button asChild size="sm" variant="outline" className="gap-1.5">
+              <Link
+                href={buildAdminUserUsageHref(review.userId, {
+                  from: explanation.metrics.windowStart,
+                  to: explanation.metrics.windowEnd,
+                  source: review.source,
+                })}
+                title={t("moderationQueue.viewDashboardHint")}
+              >
+                <LayoutDashboard className="size-3.5" />
+                {t("moderationQueue.viewDashboardAction")}
+              </Link>
+            </Button>
+
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              disabled={isBusy}
+              onClick={() =>
+                onAction(review.id, isArchived ? "unarchive" : "archive")
+              }
+              className="gap-1.5 text-muted-foreground hover:text-foreground"
+            >
+              {isArchived ? (
+                <>
+                  <ArchiveRestore className="size-3.5" />
+                  {t("moderationQueue.unarchiveAction")}
+                </>
+              ) : (
+                <>
+                  <Archive className="size-3.5" />
+                  {t("moderationQueue.archiveAction")}
+                </>
+              )}
+            </Button>
+          </div>
         </div>
       </CardContent>
     </Card>

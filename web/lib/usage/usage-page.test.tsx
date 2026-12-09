@@ -5,6 +5,7 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   redirect: vi.fn(),
   getSessionOrRedirect: vi.fn(),
+  isUserIdAdmin: vi.fn(),
   formatDateTime: vi.fn(),
   getUsageDashboardData: vi.fn(),
   getActivityHeatmap365: vi.fn(),
@@ -17,6 +18,9 @@ const mocks = vi.hoisted(() => ({
         return `Last synced ${values?.value ?? ""}`.trim();
       return key;
     },
+  ),
+  AdminUserSwitcher: vi.fn(() =>
+    React.createElement("div", { "data-slot": "admin-user-switcher" }),
   ),
   AppShell: vi.fn(({ children }: { children: React.ReactNode }) =>
     React.createElement("div", { "data-slot": "app-shell" }, children),
@@ -34,15 +38,18 @@ const mocks = vi.hoisted(() => ({
     ({
       shareSlot,
       cliSetupSlot,
+      adminSlot,
     }: {
       shareSlot?: React.ReactNode;
       cliSetupSlot?: React.ReactNode;
+      adminSlot?: React.ReactNode;
     }) =>
       React.createElement(
         "div",
         { "data-slot": "filters-bar" },
         cliSetupSlot ?? null,
         shareSlot ?? null,
+        adminSlot ?? null,
       ),
   ),
   KpiGrid: vi.fn(() => React.createElement("div", { "data-slot": "kpi-grid" })),
@@ -74,6 +81,10 @@ vi.mock("@/i18n/navigation", () => ({
 
 vi.mock("next-intl/server", () => ({
   getTranslations: mocks.getTranslations,
+}));
+
+vi.mock("@/components/admin/admin-user-switcher", () => ({
+  AdminUserSwitcher: mocks.AdminUserSwitcher,
 }));
 
 vi.mock("@/components/app/app-shell", () => ({
@@ -124,6 +135,10 @@ vi.mock("@/components/usage/usage-visualization-card", () => ({
   UsageVisualizationCard: mocks.UsageVisualizationCard,
 }));
 
+vi.mock("@/lib/admin-auth", () => ({
+  isUserIdAdmin: mocks.isUserIdAdmin,
+}));
+
 vi.mock("@/lib/session", () => ({
   getSessionOrRedirect: mocks.getSessionOrRedirect,
 }));
@@ -153,6 +168,7 @@ describe("UsagePage", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.isUserIdAdmin.mockResolvedValue(false);
     mocks.getSessionOrRedirect.mockResolvedValue({
       user: {
         id: "user_123",
@@ -437,5 +453,23 @@ describe("UsagePage", () => {
     ).rejects.toThrow("NEXT_REDIRECT");
 
     expect(mocks.redirect).toHaveBeenCalledWith("/zh/usage");
+  });
+
+  it("shows the quick user inspect switcher in FiltersBar only for admins", async () => {
+    mocks.isUserIdAdmin.mockResolvedValueOnce(true);
+    const { default: UsagePage } = await import("@/app/[locale]/usage/page");
+
+    const markup = renderToStaticMarkup(
+      await UsagePage({
+        params: Promise.resolve({ locale: "en" }),
+        searchParams: Promise.resolve({ preset: "7d" }),
+      }),
+    );
+
+    expect(markup).toContain('data-slot="admin-user-switcher"');
+    expect(mocks.AdminUserSwitcher).toHaveBeenCalledWith(
+      expect.objectContaining({ mode: "inspect" }),
+      undefined,
+    );
   });
 });

@@ -1,4 +1,4 @@
-import { Users } from "lucide-react";
+import { LayoutDashboard, Users } from "lucide-react";
 import type { Metadata } from "next";
 import Image from "next/image";
 import { notFound } from "next/navigation";
@@ -17,7 +17,9 @@ import { SocialShell } from "@/components/social/social-shell";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { buildAdminUserUsageHref } from "@/components/usage/filter-query";
 import { Link } from "@/i18n/navigation";
+import { isUserIdAdmin } from "@/lib/admin-auth";
 import { createFormatterCache } from "@/lib/bounded-map";
 import { getOptionalSession } from "@/lib/session";
 import { buildAbsoluteUrl, getAppOrigin } from "@/lib/site-url";
@@ -117,11 +119,19 @@ export default async function PublicProfilePage({
       getOptionalSession(),
       searchParams ?? Promise.resolve(undefined),
     ]);
+  const viewerIsAdmin = viewer
+    ? await isUserIdAdmin({
+        id: viewer.user.id,
+        email: viewer.user.email,
+        username: viewer.user.username,
+      })
+    : false;
   const [t, profile] = await Promise.all([
     getTranslations({ locale, namespace: "social.profile" }),
     getPublicProfilePageData({
       username,
       viewerUserId: viewer?.user.id ?? null,
+      viewerIsAdmin,
       range: parseProfileRangeQuery(resolvedSearchParams ?? {}),
     }),
   ]);
@@ -259,6 +269,15 @@ export default async function PublicProfilePage({
                   isAuthenticated={Boolean(viewer)}
                   canFollow={profile.publicProfileEnabled}
                 />
+              ) : null}
+
+              {viewerIsAdmin && !profile.isSelf ? (
+                <Button asChild className="w-full gap-2" variant="outline">
+                  <Link href={buildAdminUserUsageHref(profile.id)}>
+                    <LayoutDashboard className="size-4" />
+                    {t("adminViewDashboard")}
+                  </Link>
+                </Button>
               ) : null}
 
               <div className="flex flex-wrap items-center gap-x-1.5 text-sm">

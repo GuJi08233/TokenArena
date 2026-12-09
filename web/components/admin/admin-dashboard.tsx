@@ -36,15 +36,17 @@ type AdminDashboardProps = {
   initialSettings: AdminSettingsMap;
   callbackBaseUrl: string;
   currentUserId: string;
+  initialTab?: AdminTab;
 };
 
 export function AdminDashboard({
   initialSettings,
   callbackBaseUrl,
   currentUserId,
+  initialTab = "auth",
 }: AdminDashboardProps) {
   const t = useTranslations("admin");
-  const [activeTab, setActiveTab] = useState<AdminTab>("auth");
+  const [activeTab, setActiveTab] = useState<AdminTab>(initialTab);
   const [queueInitialQuery, setQueueInitialQuery] = useState("");
   const [settings, setSettings] = useState<AdminSettingsMap>(initialSettings);
   const [resolvedCallbackBase, setResolvedCallbackBase] =

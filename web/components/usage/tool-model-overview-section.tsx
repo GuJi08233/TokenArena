@@ -770,6 +770,7 @@ type ToolModelOverviewSectionProps = {
   models: BreakdownRow[];
   modelPricingRows?: ModelPricingRow[];
   activeFilters?: UsageFilters;
+  basePath?: string;
   defaultToolMetric?: DistributionMetric;
   defaultModelMetric?: DistributionMetric;
 };
@@ -779,6 +780,7 @@ function ToolModelOverviewSectionInner({
   models,
   modelPricingRows,
   activeFilters,
+  basePath = "/usage",
   defaultToolMetric = "tokens",
   defaultModelMetric = "tokens",
 }: ToolModelOverviewSectionProps) {
@@ -802,7 +804,11 @@ function ToolModelOverviewSectionInner({
   const handleToggleFilter = (filterKey: UsageFilterKey, value: string) => {
     const nextValue = toggleFilterValue(activeFilters?.[filterKey], value);
     replace(
-      buildUsageHref(searchParams.toString(), { [filterKey]: nextValue }),
+      buildUsageHref(
+        searchParams.toString(),
+        { [filterKey]: nextValue },
+        basePath,
+      ),
     );
   };
 

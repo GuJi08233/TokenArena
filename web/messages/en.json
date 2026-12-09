@@ -816,6 +816,7 @@
       "privateBannerTitle": "Your profile is private",
       "privateBannerDescription": "Enable Public profile in Settings on the dashboard to let other people discover this page.",
       "goToDashboard": "Open dashboard",
+      "adminViewDashboard": "View Full Dashboard",
       "noTopTools": "No tool usage yet.",
       "noTopModels": "No model usage yet.",
       "less": "Less",
@@ -1500,6 +1501,8 @@
       "approveAction": "Approve & Restore",
       "archiveAction": "Archive",
       "unarchiveAction": "Restore to Active",
+      "viewDashboardAction": "View Dashboard",
+      "viewDashboardHint": "Open this user's full usage dashboard scoped to this anomaly window",
       "archivedBadge": "Archived",
       "archiveResolvedAction": "Archive Handled",
       "archiving": "Archiving...",
@@ -1582,6 +1585,7 @@
       },
       "roleAdmin": "Admin",
       "roleUser": "User",
+      "viewDashboard": "Dashboard",
       "envAdminBadge": "ENV",
       "leaderboardActive": "Active",
       "leaderboardExcluded": "Excluded",
@@ -1625,6 +1629,7 @@
       },
       "excludeAccountAction": "Exclude Whole Account",
       "restoreAccountAction": "Restore Account",
+      "viewDashboardAction": "View Dashboard",
       "inspectReviewsAction": "Inspect reviews ({count})",
       "excludedSuccess": "Excluded @{username} from public leaderboards.",
       "restoredSuccess": "Restored @{username} to public leaderboards.",
@@ -1632,6 +1637,35 @@
       "paginationSummary": "Page {page} of {totalPages} · {total} accounts",
       "prevPage": "Previous",
       "nextPage": "Next"
+    },
+    "userUsage": {
+      "title": "User Dashboard",
+      "bannerAriaLabel": "Admin dashboard inspection banner",
+      "adminViewBadge": "Admin View",
+      "viewingSelfBadge": "Yourself",
+      "roleAdmin": "Admin",
+      "privateProfileBadge": "Private profile",
+      "excludedBadge": "Excluded",
+      "partialExclusionsBadge": "{count} excluded window(s)",
+      "timezoneLabel": "Timezone: {timezone}",
+      "projectModeLabel": "Projects: {mode}",
+      "projectModes": {
+        "hashed": "Hashed",
+        "raw": "Raw",
+        "disabled": "Disabled"
+      },
+      "switchUserAction": "Switch User",
+      "inspectOtherAction": "Inspect User",
+      "switcherPlaceholder": "Search name, @username, or email...",
+      "switcherLoading": "Searching users...",
+      "switcherLoadFailed": "Failed to load users.",
+      "switcherEmpty": "No matching users.",
+      "manageAllUsers": "Manage users",
+      "viewProfileAction": "Profile",
+      "myDashboardAction": "My Dashboard",
+      "backToAdminAction": "Admin",
+      "emptyTitle": "No usage in this range",
+      "emptyDescription": "@{username} has no synced usage records in the selected time range. Try switching to a wider range such as 30 days or a custom window."
     }
   }
 }

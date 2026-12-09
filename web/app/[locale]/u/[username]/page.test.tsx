@@ -5,9 +5,16 @@ import type { PublicProfilePageData } from "@/lib/social/queries";
 
 const mocks = vi.hoisted(() => ({
   getOptionalSession: vi.fn(),
+  isUserIdAdmin: vi.fn(),
   getPublicProfilePageData: vi.fn(),
-  container: ({ children }: { children?: React.ReactNode }) =>
-    React.createElement("div", null, children),
+  container: ({
+    children,
+    href,
+  }: {
+    children?: React.ReactNode;
+    href?: string;
+  }) =>
+    React.createElement(href ? "a" : "div", href ? { href } : null, children),
   ProfileArenaLevelBar: vi.fn(({ score }: { score: number }) =>
     React.createElement("div", {
       "data-slot": "profile-arena-level",
@@ -16,7 +23,10 @@ const mocks = vi.hoisted(() => ({
   ),
 }));
 
-vi.mock("lucide-react", () => ({ Users: () => null }));
+vi.mock("lucide-react", () => ({
+  LayoutDashboard: () => null,
+  Users: () => null,
+}));
 vi.mock("next/image", () => ({ default: () => null }));
 vi.mock("next/navigation", () => ({ notFound: vi.fn() }));
 vi.mock("next-intl/server", () => ({
@@ -60,6 +70,9 @@ vi.mock("@/components/ui/card", () => ({
   CardContent: mocks.container,
   CardHeader: mocks.container,
   CardTitle: mocks.container,
+}));
+vi.mock("@/lib/admin-auth", () => ({
+  isUserIdAdmin: mocks.isUserIdAdmin,
 }));
 vi.mock("@/lib/session", () => ({
   getOptionalSession: mocks.getOptionalSession,
@@ -140,6 +153,7 @@ describe("PublicProfilePage achievement fallback", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.getOptionalSession.mockResolvedValue(null);
+    mocks.isUserIdAdmin.mockResolvedValue(false);
   });
 
   it("keeps usage visible without a level bar when the arena score is unavailable", async () => {
@@ -166,5 +180,55 @@ describe("PublicProfilePage achievement fallback", () => {
       expect.objectContaining({ score: 0 }),
       undefined,
     );
+  });
+
+  it("shows the admin full dashboard button when an admin views another user profile", async () => {
+    mocks.getOptionalSession.mockResolvedValue({
+      user: {
+        id: "admin-1",
+        email: "admin@example.com",
+        name: "Admin",
+        image: null,
+        username: "admin",
+        usernameAutoAdjusted: false,
+      },
+    });
+    mocks.isUserIdAdmin.mockResolvedValue(true);
+    mocks.getPublicProfilePageData.mockResolvedValue({
+      ...profile(10),
+      publicProfileEnabled: false,
+    });
+
+    const markup = await renderProfile();
+
+    expect(mocks.getPublicProfilePageData).toHaveBeenCalledWith(
+      expect.objectContaining({
+        username: "active_user",
+        viewerUserId: "admin-1",
+        viewerIsAdmin: true,
+      }),
+    );
+    expect(markup).toContain('href="/admin/users/user-1/usage"');
+    expect(markup).toContain("adminViewDashboard");
+  });
+
+  it("hides the admin full dashboard button for non-admin viewers", async () => {
+    mocks.getOptionalSession.mockResolvedValue({
+      user: {
+        id: "viewer-1",
+        email: "viewer@example.com",
+        name: "Viewer",
+        image: null,
+        username: "viewer",
+        usernameAutoAdjusted: false,
+      },
+    });
+    mocks.isUserIdAdmin.mockResolvedValue(false);
+    mocks.getPublicProfilePageData.mockResolvedValue(profile(10));
+
+    const markup = await renderProfile();
+
+    expect(markup).not.toContain("/admin/users/user-1/usage");
+    expect(markup).not.toContain("adminViewDashboard");
   });
 });

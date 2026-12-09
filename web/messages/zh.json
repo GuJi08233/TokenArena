@@ -816,6 +816,7 @@
       "privateBannerTitle": "你的主页当前未公开",
       "privateBannerDescription": "你可以在仪表盘的设置中开启公开主页，让其他人发现并关注你。",
       "goToDashboard": "打开仪表盘",
+      "adminViewDashboard": "查看详细仪表盘",
       "noTopTools": "还没有工具使用记录。",
       "noTopModels": "还没有模型使用记录。",
       "less": "少",
@@ -1500,6 +1501,8 @@
       "approveAction": "批准并恢复",
       "archiveAction": "归档",
       "unarchiveAction": "移回活跃队列",
+      "viewDashboardAction": "查看仪表盘",
+      "viewDashboardHint": "打开该用户的完整仪表盘（自动定位到本次异常时段与工具）",
       "archivedBadge": "已归档",
       "archiveResolvedAction": "一键归档已处理",
       "archiving": "归档中...",
@@ -1582,6 +1585,7 @@
       },
       "roleAdmin": "管理员",
       "roleUser": "普通用户",
+      "viewDashboard": "仪表盘",
       "envAdminBadge": "环境变量",
       "leaderboardActive": "正常",
       "leaderboardExcluded": "已排除",
@@ -1625,6 +1629,7 @@
       },
       "excludeAccountAction": "整号拒绝入榜",
       "restoreAccountAction": "恢复整号入榜",
+      "viewDashboardAction": "查看仪表盘",
       "inspectReviewsAction": "查看异常明细 ({count})",
       "excludedSuccess": "已将 @{username} 整号拒绝入榜。",
       "restoredSuccess": "已恢复 @{username} 的排行榜入榜资格。",
@@ -1632,6 +1637,35 @@
       "paginationSummary": "第 {page} / {totalPages} 页 · 共 {total} 个账号",
       "prevPage": "上一页",
       "nextPage": "下一页"
+    },
+    "userUsage": {
+      "title": "用户仪表盘",
+      "bannerAriaLabel": "管理员仪表盘查看横幅",
+      "adminViewBadge": "管理员视角",
+      "viewingSelfBadge": "本人账号",
+      "roleAdmin": "管理员",
+      "privateProfileBadge": "主页未公开",
+      "excludedBadge": "已排除出榜",
+      "partialExclusionsBadge": "{count} 个隔离时段",
+      "timezoneLabel": "时区：{timezone}",
+      "projectModeLabel": "项目模式：{mode}",
+      "projectModes": {
+        "hashed": "哈希脱敏",
+        "raw": "原始路径",
+        "disabled": "已关闭"
+      },
+      "switchUserAction": "切换用户",
+      "inspectOtherAction": "查看他人",
+      "switcherPlaceholder": "搜索昵称、@用户名或邮箱...",
+      "switcherLoading": "正在搜索用户...",
+      "switcherLoadFailed": "加载用户列表失败。",
+      "switcherEmpty": "未找到匹配的用户。",
+      "manageAllUsers": "用户管理",
+      "viewProfileAction": "主页",
+      "myDashboardAction": "我的仪表盘",
+      "backToAdminAction": "返回后台",
+      "emptyTitle": "该时段暂无用量数据",
+      "emptyDescription": "@{username} 在所选时间范围内还没有已同步的用量记录，可以尝试切换到 30 天或自定义时间范围。"
     }
   }
 }

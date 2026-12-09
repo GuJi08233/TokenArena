@@ -3,6 +3,7 @@ import { redirect } from "next/navigation";
 import { getTranslations } from "next-intl/server";
 import { Suspense } from "react";
 
+import { AdminUserSwitcher } from "@/components/admin/admin-user-switcher";
 import { AppShell } from "@/components/app/app-shell";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -10,7 +11,6 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { BreakdownGrid } from "@/components/usage/breakdown-grid";
 import { CliSetupSteps } from "@/components/usage/cli-setup-steps";
 import { EmptyState } from "@/components/usage/empty-state";
-import { buildUsageHref } from "@/components/usage/filter-query";
 import { hasActiveFilters } from "@/components/usage/filter-state";
 import { FiltersBar } from "@/components/usage/filters-bar";
 import { KpiGrid } from "@/components/usage/kpi-grid";
@@ -21,13 +21,17 @@ import { UsageShareMenu } from "@/components/usage/usage-share-menu";
 import { UsageVisualizationCard } from "@/components/usage/usage-visualization-card";
 import { Link } from "@/i18n/navigation";
 import { redirectIfUsernameSetupNeeded } from "@/lib/account-setup";
+import { isUserIdAdmin } from "@/lib/admin-auth";
 import { getRequestOrigin } from "@/lib/request-origin";
 import { getSessionOrRedirect } from "@/lib/session";
 import { getAppOrigin } from "@/lib/site-url";
 import { buildActivitySvgUrl } from "@/lib/social/heatmap-svg";
 import { getActivityHeatmap365 } from "@/lib/social/queries";
-import { dashboardQuerySchema } from "@/lib/usage/contracts";
 import { getUsageDashboardData } from "@/lib/usage/dashboard.server";
+import {
+  buildClearUsageFiltersHref,
+  parseUsageDashboardSearchParams,
+} from "@/lib/usage/dashboard-page-query";
 import { InvalidDateRangeError } from "@/lib/usage/date-range";
 import { formatDateTime } from "@/lib/usage/format";
 import { getFilterOptions } from "@/lib/usage/queries";
@@ -55,45 +59,17 @@ export async function generateMetadata({
   };
 }
 
-function firstValue(value: string | string[] | undefined) {
-  return Array.isArray(value) ? value[0] : value;
-}
-
 function resolveQueryParams(
   params: Record<string, string | string[] | undefined>,
   locale: string,
 ) {
-  const parsed = dashboardQuerySchema.safeParse({
-    preset: firstValue(params.preset),
-    from: firstValue(params.from),
-    to: firstValue(params.to),
-    apiKeyId: params.apiKeyId,
-    deviceId: params.deviceId,
-    source: params.source,
-    model: params.model,
-    projectKey: params.projectKey,
-  });
+  const parsed = parseUsageDashboardSearchParams(params);
 
   if (!parsed.success) {
     redirect(`/${locale}/usage`);
   }
 
   return parsed.data;
-}
-
-function buildClearFiltersHref(
-  query: ReturnType<typeof resolveQueryParams>,
-): string {
-  const baseSearch = new URLSearchParams();
-  if (query.preset && query.preset !== "7d") {
-    baseSearch.set("preset", query.preset);
-  }
-  if (query.preset === "custom" && query.from && query.to) {
-    baseSearch.set("from", query.from);
-    baseSearch.set("to", query.to);
-  }
-
-  return buildUsageHref(baseSearch.toString(), {});
 }
 
 export default async function UsagePage({
@@ -107,11 +83,16 @@ export default async function UsagePage({
   const session = await getSessionOrRedirect(locale);
   redirectIfUsernameSetupNeeded(locale, session.user);
   const query = resolveQueryParams(resolvedSearchParams, locale);
-  const [t, tProfile, dashboardResult] = await Promise.all([
+  const [t, tProfile, isAdmin, dashboardResult] = await Promise.all([
     getTranslations({ locale, namespace: "usage" }),
     getTranslations({
       locale,
       namespace: "social.profile",
+    }),
+    isUserIdAdmin({
+      id: session.user.id,
+      email: session.user.email,
+      username: session.user.username,
     }),
     getUsageDashboardData({
       userId: session.user.id,
@@ -186,7 +167,7 @@ export default async function UsagePage({
   const heatmapMarkdown = compactSvgUrl
     ? `![TokenArena Activity](${compactSvgUrl})`
     : null;
-  const clearFiltersHref = buildClearFiltersHref(query);
+  const clearFiltersHref = buildClearUsageFiltersHref(query);
   const cliActionButton = (
     <Button asChild size="default">
       <Link href={cliKeysHref}>
@@ -232,6 +213,9 @@ export default async function UsagePage({
                   usageReportShareData={usageReportShareData}
                   heatmapMarkdown={heatmapMarkdown}
                 />
+              }
+              adminSlot={
+                isAdmin ? <AdminUserSwitcher mode="inspect" /> : undefined
               }
             />
           </Suspense>

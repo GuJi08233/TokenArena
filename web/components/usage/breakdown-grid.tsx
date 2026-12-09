@@ -39,6 +39,7 @@ type BreakdownGridProps = {
   breakdowns: UsageBreakdowns;
   activeFilters?: UsageFilters;
   dimensions?: readonly BreakdownKey[];
+  basePath?: string;
   defaultOpen?: boolean;
   defaultMetricView?: BreakdownMetricView;
 };
@@ -246,6 +247,7 @@ function BreakdownGridInner({
   breakdowns,
   activeFilters,
   dimensions,
+  basePath = "/usage",
   defaultOpen = true,
   defaultMetricView = "tokens",
 }: BreakdownGridProps) {
@@ -276,7 +278,11 @@ function BreakdownGridInner({
     const filterKey = FILTER_KEY_BY_BREAKDOWN[breakdownKey];
     const nextValue = toggleFilterValue(activeFilters?.[filterKey], rowKey);
     replace(
-      buildUsageHref(searchParams.toString(), { [filterKey]: nextValue }),
+      buildUsageHref(
+        searchParams.toString(),
+        { [filterKey]: nextValue },
+        basePath,
+      ),
     );
   };
 

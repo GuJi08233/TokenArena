@@ -56,6 +56,8 @@ describe("proxy protected routes", () => {
     "/en/admin",
     "/zh/admin",
     "/en/admin/settings",
+    "/en/admin/users/user-1/usage",
+    "/zh/admin/users/user-1/usage",
   ])("redirects an unauthenticated request to %s", (path) => {
     const response = proxy(buildRequest(`http://localhost:3000${path}`));
 
