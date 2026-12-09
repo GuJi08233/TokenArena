@@ -80,6 +80,8 @@ function parseIngest(input: {
 describe("ingestRequestSchema bounds", () => {
   it("rejects token counts above the per-field ceiling", () => {
     expect(INGEST_MAX_TOKEN_COUNT).toBe(200_000_000);
+    expect(INGEST_MAX_SESSION_TOKEN_COUNT).toBe(1_000_000_000_000);
+    expect(Number.isSafeInteger(INGEST_MAX_SESSION_TOKEN_COUNT * 5)).toBe(true);
     expect(
       parseIngest({
         buckets: [
@@ -116,6 +118,29 @@ describe("ingestRequestSchema bounds", () => {
                 totalTokens: 0,
               },
             ],
+          }),
+        ],
+      }).success,
+    ).toBe(false);
+    expect(
+      parseIngest({
+        sessions: [
+          ingestSession({
+            inputTokens: INGEST_MAX_SESSION_TOKEN_COUNT,
+            outputTokens: INGEST_MAX_SESSION_TOKEN_COUNT,
+            reasoningTokens: INGEST_MAX_SESSION_TOKEN_COUNT,
+            cachedTokens: INGEST_MAX_SESSION_TOKEN_COUNT,
+            cacheCreationTokens: INGEST_MAX_SESSION_TOKEN_COUNT,
+            totalTokens: INGEST_MAX_SESSION_TOKEN_COUNT * 5,
+          }),
+        ],
+      }).success,
+    ).toBe(true);
+    expect(
+      parseIngest({
+        sessions: [
+          ingestSession({
+            totalTokens: INGEST_MAX_SESSION_TOKEN_COUNT * 5 + 1,
           }),
         ],
       }).success,
@@ -1034,6 +1059,47 @@ describe("anti-tampering and strict date validation regressions", () => {
     });
 
     expect(result.success).toBe(false);
+  });
+
+  it("accepts >2^31 cached-read sessions while rejecting runaway values", () => {
+    const cachedTokens = 2_675_655_780;
+    const totalTokens = 2_698_204_863;
+    const valid = parseIngest({
+      sessions: [
+        ingestSession({
+          modelUsages: [
+            {
+              model: "gpt-6-luna",
+              inputTokens: 3_426_833,
+              outputTokens: 19_015_347,
+              reasoningTokens: 0,
+              cachedTokens,
+              cacheCreationTokens: 106_903,
+              totalTokens,
+            },
+          ],
+          inputTokens: 3_426_833,
+          outputTokens: 19_015_347,
+          reasoningTokens: 0,
+          cachedTokens,
+          cacheCreationTokens: 106_903,
+          totalTokens,
+        }),
+      ],
+    });
+
+    expect(valid.success).toBe(true);
+
+    const runaway = parseIngest({
+      sessions: [
+        ingestSession({
+          cachedTokens: 1_700_000_000_000_000,
+          totalTokens: 1_700_000_000_000_000,
+        }),
+      ],
+    });
+
+    expect(runaway.success).toBe(false);
   });
 
   it("rejects calendar rollovers, free-form dates, and inverted custom ranges", () => {

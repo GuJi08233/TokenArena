@@ -622,6 +622,69 @@ describe("ingestUsagePayload", () => {
     expect(values).not.toContain(BigInt(999_999));
   });
 
+  it("persists >2^31 cached-read sessions and sums component bigints exactly at the session ceiling", async () => {
+    const tx = buildTransactionClient();
+    mocks.prisma.$transaction.mockImplementation(async (callback) =>
+      callback(tx),
+    );
+    const payload = ingestRequestSchema.parse({
+      ...buildPayload(false),
+      sessions: [
+        {
+          source: "codex",
+          projectKey: "project",
+          projectLabel: "Project",
+          sessionHash: "long-cached-session",
+          firstMessageAt: "2026-12-08T10:00:00.000Z",
+          lastMessageAt: "2026-12-08T18:00:00.000Z",
+          durationSeconds: 28_800,
+          activeSeconds: 7_200,
+          messageCount: 1_200,
+          userMessageCount: 200,
+          modelUsages: [
+            {
+              model: "gpt-6-luna",
+              inputTokens: 3_426_833,
+              outputTokens: 19_015_347,
+              reasoningTokens: 0,
+              cachedTokens: 2_675_655_780,
+              cacheCreationTokens: 106_903,
+              totalTokens: 2_698_204_863,
+            },
+          ],
+        },
+        {
+          source: "codex",
+          projectKey: "project",
+          projectLabel: "Project",
+          sessionHash: "ceiling-session",
+          firstMessageAt: "2026-12-08T10:00:00.000Z",
+          lastMessageAt: "2026-12-08T18:00:00.000Z",
+          durationSeconds: 28_800,
+          activeSeconds: 7_200,
+          messageCount: 1_200,
+          userMessageCount: 200,
+          inputTokens: INGEST_MAX_SESSION_TOKEN_COUNT,
+          outputTokens: INGEST_MAX_SESSION_TOKEN_COUNT,
+          reasoningTokens: INGEST_MAX_SESSION_TOKEN_COUNT,
+          cachedTokens: INGEST_MAX_SESSION_TOKEN_COUNT,
+          cacheCreationTokens: INGEST_MAX_SESSION_TOKEN_COUNT,
+          totalTokens: INGEST_MAX_SESSION_TOKEN_COUNT * 5,
+          primaryModel: "gpt-6-luna",
+        },
+      ],
+    });
+
+    await ingestUsagePayload({ userId: "user-1", payload });
+    const values = boundValues(tx.$executeRaw);
+
+    expect(values).toContain(BigInt(2_675_655_780));
+    expect(values).toContain(BigInt(2_698_204_863));
+    expect(values).toContain(
+      BigInt(INGEST_MAX_SESSION_TOKEN_COUNT) * BigInt(5),
+    );
+  });
+
   it("clamps multi-year session duration and active seconds to server ceilings without failing the batch", async () => {
     const tx = buildTransactionClient();
     mocks.prisma.$transaction.mockImplementation(async (callback) =>

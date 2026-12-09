@@ -99,13 +99,24 @@ function dedupeByConflictKey<T>(items: T[], key: (item: T) => string): T[] {
 }
 
 function buildUsageSessionWriteInput(input: NormalizedSessionUsage) {
+  const inputTokens = tokenCountToBigInt(input.inputTokens);
+  const outputTokens = tokenCountToBigInt(input.outputTokens);
+  const reasoningTokens = tokenCountToBigInt(input.reasoningTokens);
+  const cachedTokens = tokenCountToBigInt(input.cachedTokens);
+  const cacheCreationTokens = tokenCountToBigInt(input.cacheCreationTokens);
+
   return {
-    inputTokens: tokenCountToBigInt(input.inputTokens),
-    outputTokens: tokenCountToBigInt(input.outputTokens),
-    reasoningTokens: tokenCountToBigInt(input.reasoningTokens),
-    cachedTokens: tokenCountToBigInt(input.cachedTokens),
-    cacheCreationTokens: tokenCountToBigInt(input.cacheCreationTokens),
-    totalTokens: tokenCountToBigInt(input.totalTokens),
+    inputTokens,
+    outputTokens,
+    reasoningTokens,
+    cachedTokens,
+    cacheCreationTokens,
+    totalTokens:
+      inputTokens +
+      outputTokens +
+      reasoningTokens +
+      cachedTokens +
+      cacheCreationTokens,
     primaryModel: input.primaryModel,
     estimatedCostUsd: input.estimatedCostUsd,
   };
