@@ -125,13 +125,8 @@ export type AdminSettingValueView =
     };
 
 const SETTINGS_CACHE_TTL_MS = 5_000;
-const DEFAULT_MODERATION_MODELS = [
-  "drex-max-v1.2",
-  "subq-snap-1.3",
-  "jev-1.14.0",
-];
-const DEFAULT_MODERATION_THRESHOLD = 0.8;
-const DEFAULT_MODERATION_MIN_VOTES = 2;
+const DEFAULT_MODERATION_MODELS = ["drex-latest"];
+const DEFAULT_MODERATION_THRESHOLD = 0.85;
 export const DEFAULT_MODERATION_AUTO_ARCHIVE_DAYS = 7;
 const DEFAULT_PRICING_AI_MODELS = [
   "drex-max-v1.2",
@@ -322,7 +317,7 @@ export async function getRuntimeSettings(
       ),
       minVotes: parseClampedInt(
         get("moderation.minVotes"),
-        DEFAULT_MODERATION_MIN_VOTES,
+        resolveDefaultMinVotes(models.length),
         1,
         Math.max(1, models.length),
       ),

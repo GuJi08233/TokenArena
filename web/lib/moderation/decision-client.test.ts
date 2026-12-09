@@ -22,6 +22,7 @@ describe("decision-client", () => {
 
   it("includes key organic, fraud, and parser-bug signals in DOMAIN_BASELINES and 4-question schema", () => {
     expect(DOMAIN_BASELINES).toContain("5–500 tok/s");
+    expect(DOMAIN_BASELINES).toContain("prompt-cache hit rates");
     expect(DOMAIN_BASELINES).toContain("210M");
     expect(DOMAIN_BASELINES).toContain("cached ≈ input");
     expect(DOMAIN_BASELINES).toContain("crossDeviceExactDupCount");
@@ -318,5 +319,130 @@ describe("decision-client", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(authFail.succeededModels).toBe(0);
     expect(authFail.results[0]?.error).toContain("HTTP 401");
+
+    // Timeouts (AbortError) fail fast without multiplying full timeout windows.
+    fetchMock.mockReset();
+    const abortError = new Error("Aborted");
+    abortError.name = "AbortError";
+    fetchMock.mockRejectedValue(abortError);
+    const timedOut = await evaluateWithDecisionModels(
+      {
+        apiBaseUrl: "https://api.systemone.example",
+        apiKey: "k",
+        models: ["subq-snap-preview"],
+        quarantineThreshold: 0.8,
+        timeoutMs: 30_000,
+        maxRetries: 2,
+        retryBaseDelayMs: 0,
+      },
+      { batchTotalTokens: 60_000_000 },
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(timedOut.succeededModels).toBe(0);
+    expect(timedOut.failedModels).toBe(1);
+    expect(timedOut.results[0]?.error).toBe("Timeout after 30000ms");
+  });
+
+  it("returns uncertain instead of suspected_fraud when succeeded model verdicts tie", async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            answers: {
+              verdict: "legitimate",
+              should_quarantine: { noul: 0.04 },
+              is_malicious_spoofing: { noul: 0.05 },
+              risk_severity: { score: 0.7 },
+            },
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockRejectedValueOnce(new Error("Timeout after 12000ms"))
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            answers: {
+              verdict: "suspected_fraud",
+              should_quarantine: { noul: 0.33 },
+              is_malicious_spoofing: { noul: 0.3 },
+              risk_severity: { score: 1.8 },
+            },
+          }),
+          { status: 200 },
+        ),
+      );
+
+    const split = await evaluateWithDecisionModels(
+      {
+        apiBaseUrl: "https://api.systemone.example",
+        apiKey: "k",
+        models: ["drex-latest", "subq-snap-preview", "jev-latest"],
+        quarantineThreshold: 0.8,
+        maxRetries: 0,
+      },
+      { batchTotalTokens: 61_726_764 },
+    );
+
+    expect(split.succeededModels).toBe(2);
+    expect(split.votesQuarantine).toBe(0);
+    expect(split.fraudVerdictCount).toBe(1);
+    expect(split.consensusVerdict).toBe("uncertain");
+
+    fetchMock.mockReset();
+    fetchMock
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            answers: {
+              verdict: "legitimate",
+              should_quarantine: { noul: 0.05 },
+              is_malicious_spoofing: { noul: 0.05 },
+              risk_severity: { score: 0.5 },
+            },
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            answers: {
+              verdict: "parser_bug",
+              should_quarantine: { noul: 0.2 },
+              is_malicious_spoofing: { noul: 0.1 },
+              risk_severity: { score: 1.5 },
+            },
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            answers: {
+              verdict: "suspected_fraud",
+              should_quarantine: { noul: 0.3 },
+              is_malicious_spoofing: { noul: 0.3 },
+              risk_severity: { score: 1.8 },
+            },
+          }),
+          { status: 200 },
+        ),
+      );
+
+    const threeWaySplit = await evaluateWithDecisionModels(
+      {
+        apiBaseUrl: "https://api.systemone.example",
+        apiKey: "k",
+        models: ["m1", "m2", "m3"],
+        quarantineThreshold: 0.8,
+        maxRetries: 0,
+      },
+      { batchTotalTokens: 60_000_000 },
+    );
+
+    expect(threeWaySplit.succeededModels).toBe(3);
+    expect(threeWaySplit.consensusVerdict).toBe("uncertain");
   });
 });

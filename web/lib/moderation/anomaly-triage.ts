@@ -265,8 +265,13 @@ export async function extractUserTelemetryFeatures(
     }
   }
 
+  // Only treat tuples as duplicated when at least two buckets share the exact
+  // same token counts; otherwise distinct 2-bucket batches compute `1 / 2 = 0.5`
+  // and falsely trip copy-paste synthetic bucket detection.
   const identicalBucketValueRatio =
-    buckets.length > 1 ? round4(maxIdenticalTupleCount / buckets.length) : 0;
+    buckets.length > 1 && maxIdenticalTupleCount > 1
+      ? round4(maxIdenticalTupleCount / buckets.length)
+      : 0;
   const exactMillionRoundRatio =
     buckets.length > 0 ? round4(exactMillionRoundCount / buckets.length) : 0;
   const zeroCacheRatio =
@@ -582,12 +587,13 @@ export function resolveReviewStatus(input: {
   }
 
   const activeModelCount = input.succeededModels ?? input.modelCount ?? 1;
-  const majorityCount = Math.ceil(Math.max(1, activeModelCount) / 2);
+  const strictMajorityCount = Math.floor(Math.max(1, activeModelCount) / 2) + 1;
 
   if (
+    activeModelCount >= 2 &&
     input.consensusVerdict === "suspected_fraud" &&
-    ((input.fraudVerdictCount ?? 0) >= majorityCount ||
-      input.votesQuarantine >= 1 ||
+    (input.fraudVerdictCount ?? 0) >= strictMajorityCount &&
+    (input.votesQuarantine >= 1 ||
       (input.maxQuarantineProb ?? 0) >= 0.7 ||
       (input.avgRiskSeverity ?? 0) >= 2.5)
   ) {

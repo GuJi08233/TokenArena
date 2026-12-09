@@ -45,7 +45,9 @@ export type DecisionModelConnectionTestResult = {
   error?: string;
 };
 
-const DEFAULT_TIMEOUT_MS = 12_000;
+// `subq-snap-preview` routinely takes ~20–26s per evaluation; 30s lets slow
+// snapshot models finish in one call instead of failing after 3x 12s retries.
+const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_RETRIES = 2;
 const DEFAULT_RETRY_BASE_DELAY_MS = 400;
 const MAX_RETRY_AFTER_MS = 4_000;
@@ -125,6 +127,7 @@ export const DOMAIN_BASELINES = [
   "",
   "ORGANIC / LEGITIMATE BASELINES (do NOT quarantine):",
   "- Typical impliedOutputTokensPerSec is 5–500 tok/s (heavy multi-agent parallel coding can reach 500–1,500 tok/s briefly).",
+  "- Modern agentic coding tools (Claude Code, Codex, Zcode, DeepSeek, Cursor, etc.) routinely achieve 90%–99.8% prompt-cache hit rates (cachedToInputRatio of 10–1,500+ with 50M–150M+ cachedTokens across 1–4 buckets) while generating normal organic output (impliedOutputTokensPerSec 5–500 tok/s, outputToInputRatio << 1); do NOT confuse normal prompt-cache re-reads with cache inflation.",
   "- Unsplit-cache proxies (e.g., third-party OpenAI/Anthropic relays) legitimately report up to 210M inputTokens in a 30-minute bucket with low organic outputTokens and zeroCacheRatio near 1.0.",
   "- Legacy parsers occasionally double-count cache reads so cachedToInputRatio is approximately 1.0 (cached ≈ input).",
   "- First-time historical backfills have high medianIngestLagHours (days/weeks old) and high bucketCount on a new account with realistic non-round token distributions and normal output/input ratios.",
@@ -134,7 +137,7 @@ export const DOMAIN_BASELINES = [
   "SUSPECTED FRAUD / SPOOFING SIGNALS (quarantine):",
   "- Physically impossible generation speed: impliedOutputTokensPerSec > 3,000 tok/s sustained across a batch.",
   "- Cross-device replay / duplication: crossDeviceExactDupCount > 0 (identical source, model, bucketStart, totalTokens uploaded from multiple deviceIds).",
-  "- Copy-paste synthetic buckets: identicalBucketValueRatio >= 0.5 across multiple buckets.",
+  "- Copy-paste synthetic buckets: identicalBucketValueRatio >= 0.5 across multiple buckets (at least 2 buckets sharing the exact same token tuple).",
   "- Sustained inverted token economics: outputToInputRatio > 1.0 across large batches.",
   "- Repeated zero-input high-output fabrication: zeroInputHighOutputCount >= 5.",
   "- Mass round-number fabrication: high exactMillionRoundRatio (e.g. >= 0.5) combined with elevated volume.",
@@ -524,13 +527,24 @@ function resolveConsensusVerdict(
   }
 
   let bestVerdict: ModerationVerdict = "uncertain";
-  let bestCount = -1;
+  let bestCount = 0;
+  let tiedTopCount = 0;
   for (const verdict of VERDICT_SEVERITY_ORDER) {
     const count = counts.get(verdict) ?? 0;
     if (count > bestCount) {
       bestCount = count;
       bestVerdict = verdict;
+      tiedTopCount = 1;
+    } else if (count === bestCount && count > 0) {
+      tiedTopCount += 1;
     }
+  }
+
+  // A split vote across succeeded models (e.g. 1 legitimate vs 1 suspected_fraud
+  // when a 3rd model times out, or a 3-way 1-1-1 split) has no consensus and
+  // must stay `uncertain` instead of defaulting to the harshest verdict.
+  if (tiedTopCount > 1) {
+    return "uncertain";
   }
 
   return bestVerdict;
@@ -625,14 +639,17 @@ async function callSingleDecisionModel(
         riskSeverity: parseRiskSeverity(answers.get("risk_severity")),
       };
     } catch (error) {
+      const isTimeout = error instanceof Error && error.name === "AbortError";
       lastError =
         error instanceof Error
-          ? error.name === "AbortError"
+          ? isTimeout
             ? `Timeout after ${timeoutMs}ms`
             : error.message
           : String(error);
 
-      if (attempt < maxRetries) {
+      // Do not burn multiple full timeout windows retrying a hung/slow model;
+      // fail fast so the remaining healthy models can decide without stalling.
+      if (!isTimeout && attempt < maxRetries) {
         const delayMs = computeRetryDelayMs(attempt, retryBaseDelayMs);
         clearTimeout(timer);
         await sleep(delayMs);

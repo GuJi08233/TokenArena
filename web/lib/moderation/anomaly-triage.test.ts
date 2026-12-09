@@ -306,6 +306,46 @@ describe("anomaly-triage", () => {
       expect(features.impliedOutputTokensPerSec).toBe(200);
       expect(features.bucketSlotOutputTokensPerSec).toBe(200);
     });
+
+    it("reports identicalBucketValueRatio as 0 when all buckets have distinct token tuples", async () => {
+      mocks.prisma.$queryRaw.mockReset();
+      mocks.prisma.$queryRaw
+        .mockResolvedValueOnce([
+          { accountAgeDays: 173, existingDeviceCount: 3 },
+        ])
+        .mockResolvedValueOnce([{ dailyTotal: BigInt(319_722_108) }])
+        .mockResolvedValueOnce([{ cnt: BigInt(262) }])
+        .mockResolvedValueOnce([{ cnt: BigInt(0) }]);
+
+      const payload = makePayload({
+        buckets: [
+          makeBucket({
+            bucketStart: "2026-12-09T03:30:00.000Z",
+            inputTokens: 1_111_290,
+            outputTokens: 96_660,
+            reasoningTokens: 118_517,
+            cachedTokens: 52_991_744,
+            totalTokens: 54_318_211,
+          }),
+          makeBucket({
+            bucketStart: "2026-12-09T04:00:00.000Z",
+            inputTokens: 295_030,
+            outputTokens: 4_740,
+            reasoningTokens: 6_703,
+            cachedTokens: 7_102_080,
+            totalTokens: 7_408_553,
+          }),
+        ],
+      });
+
+      const features = await extractUserTelemetryFeatures(
+        "user-1",
+        payload,
+        new Date("2026-12-09T04:05:00.000Z"),
+      );
+
+      expect(features.identicalBucketValueRatio).toBe(0);
+    });
   });
 
   describe("evaluateIngestAnomalyInBackground", () => {
@@ -689,6 +729,83 @@ describe("anomaly-triage", () => {
           maxQuarantineProb: 0.2,
         }),
       ).toEqual({ status: "approved", shouldExclude: false });
+
+      // Regression: 1-of-2 split with 0 quarantine votes and low probability
+      // (after 3rd model timed out) must never auto-quarantine.
+      expect(
+        resolveReviewStatus({
+          mode: "enforce",
+          votesQuarantine: 0,
+          minVotes: 2,
+          consensusVerdict: "suspected_fraud",
+          succeededModels: 2,
+          modelCount: 3,
+          fraudVerdictCount: 1,
+          maxQuarantineProb: 0.33,
+          avgRiskSeverity: 1.25,
+        }),
+      ).toEqual({ status: "pending_review", shouldExclude: false });
+
+      // Weak fraud labels without quarantine votes or high risk severity stay in
+      // manual review rather than bypassing quarantineThreshold.
+      expect(
+        resolveReviewStatus({
+          mode: "enforce",
+          votesQuarantine: 0,
+          minVotes: 2,
+          consensusVerdict: "suspected_fraud",
+          succeededModels: 3,
+          modelCount: 3,
+          fraudVerdictCount: 2,
+          maxQuarantineProb: 0.35,
+          avgRiskSeverity: 1.6,
+        }),
+      ).toEqual({ status: "pending_review", shouldExclude: false });
+
+      // Unanimous 2/2 fraud consensus with strong risk still auto-quarantines.
+      expect(
+        resolveReviewStatus({
+          mode: "enforce",
+          votesQuarantine: 0,
+          minVotes: 2,
+          consensusVerdict: "suspected_fraud",
+          succeededModels: 2,
+          modelCount: 3,
+          fraudVerdictCount: 2,
+          maxQuarantineProb: 0.78,
+          avgRiskSeverity: 2.9,
+        }),
+      ).toEqual({ status: "quarantined", shouldExclude: true });
+
+      // Single-model mode honors the configured quarantineThreshold instead of
+      // bypassing it via the multi-model majority fallback.
+      expect(
+        resolveReviewStatus({
+          mode: "enforce",
+          votesQuarantine: 0,
+          minVotes: 1,
+          consensusVerdict: "suspected_fraud",
+          succeededModels: 1,
+          modelCount: 1,
+          fraudVerdictCount: 1,
+          maxQuarantineProb: 0.72,
+          avgRiskSeverity: 2.6,
+        }),
+      ).toEqual({ status: "pending_review", shouldExclude: false });
+
+      expect(
+        resolveReviewStatus({
+          mode: "enforce",
+          votesQuarantine: 1,
+          minVotes: 1,
+          consensusVerdict: "suspected_fraud",
+          succeededModels: 1,
+          modelCount: 1,
+          fraudVerdictCount: 1,
+          maxQuarantineProb: 0.92,
+          avgRiskSeverity: 3.8,
+        }),
+      ).toEqual({ status: "quarantined", shouldExclude: true });
     });
 
     it("short-circuits evaluation when user already has an active whole-account exclusion", async () => {

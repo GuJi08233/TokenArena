@@ -50,6 +50,9 @@ describe("system-settings", () => {
     expect(runtime.oauth.github.clientSecret).toBe("gh-env-secret");
     expect(runtime.moderation.enabled).toBe(false);
     expect(runtime.moderation.mode).toBe("shadow");
+    expect(runtime.moderation.models).toEqual(["drex-latest"]);
+    expect(runtime.moderation.quarantineThreshold).toBe(0.85);
+    expect(runtime.moderation.minVotes).toBe(1);
   });
 
   it("prefers decrypted DB settings over env vars and masks secrets in admin view", async () => {

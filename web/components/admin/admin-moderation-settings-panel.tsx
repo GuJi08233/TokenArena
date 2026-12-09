@@ -54,15 +54,13 @@ export function AdminModerationSettingsPanel({
   const [apiKeyDraft, setApiKeyDraft] = useState("");
   const [clearApiKey, setClearApiKey] = useState(false);
   const [modelsCsv, setModelsCsv] = useState(
-    () =>
-      readPlain(settings, "moderation.models") ||
-      "drex-max-v1.2,subq-snap-1.3,jev-1.14.0",
+    () => readPlain(settings, "moderation.models") || "drex-latest",
   );
   const [threshold, setThreshold] = useState(
-    () => readPlain(settings, "moderation.quarantineThreshold") || "0.8",
+    () => readPlain(settings, "moderation.quarantineThreshold") || "0.85",
   );
   const [minVotes, setMinVotes] = useState(
-    () => readPlain(settings, "moderation.minVotes") || "2",
+    () => readPlain(settings, "moderation.minVotes") || "1",
   );
   const [autoArchiveDays, setAutoArchiveDays] = useState(
     () => readPlain(settings, "moderation.autoArchiveDays") || "7",
