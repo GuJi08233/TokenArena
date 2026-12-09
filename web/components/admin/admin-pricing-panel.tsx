@@ -105,7 +105,7 @@ export function AdminPricingPanel({
   const [apiKeyDraft, setApiKeyDraft] = useState("");
   const [clearApiKey, setClearApiKey] = useState(false);
   const [modelsCsv, setModelsCsv] = useState(
-    () => readPlain(settings, "pricing.ai.models") || "drex-latest",
+    () => readPlain(settings, "pricing.ai.models") || "subq-snap-1.3",
   );
   const [minConfidence, setMinConfidence] = useState(
     () => readPlain(settings, "pricing.ai.minConfidence") || "0.85",
@@ -435,7 +435,7 @@ export function AdminPricingPanel({
                 id="pricing-ai-models"
                 value={modelsCsv}
                 onChange={(e) => setModelsCsv(e.target.value)}
-                placeholder="drex-latest"
+                placeholder="subq-snap-1.3"
               />
             </div>
 

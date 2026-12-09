@@ -15,13 +15,18 @@ import {
 const MODEL_PATH_SEPARATOR = "/";
 const MODEL_VARIANT_SEPARATOR = ":";
 const BRACKET_TAG_PATTERN = /\[[^\]]+\]/g;
+const PAREN_MODIFIER_TAG_PATTERN =
+  /\((?:minimal|low|medium|high|xhigh|max|auto|thinking|reasoning|\d+)\)/gi;
 const CLAUDE_MODEL_PREFIX = "claude-";
 const CLAUDE_THINKING_SUFFIX = "-thinking";
 const CLAUDE_EFFORT_SUFFIX_PATTERN = /-(?:minimal|low|medium|high|xhigh|max)$/;
+const CLAUDE_SWAPPED_ORDER_PATTERN =
+  /^claude-(\d+(?:-\d+)?)-(opus|sonnet|haiku|fable)(?=-|$)(.*)$/;
 const GEMINI_MODEL_PREFIX = "gemini-";
 const GEMINI_MODIFIER_SUFFIX_PATTERN =
   /-(?:tiered|minimal|low|medium|high|xhigh)$/;
 const EFFORT_SUFFIX_PATTERN = /-(?:minimal|low|medium|high|xhigh)$/;
+const DEEPSEEK_MAX_EFFORT_SUFFIX = "-max";
 const EFFORT_SUFFIX_MODEL_PREFIXES = [
   "gemini-",
   "gpt-",
@@ -137,12 +142,22 @@ export function buildModelLookupCandidates(rawModel: string) {
   }
 
   // Strip inline/trailing bracketed metadata tags (e.g. `deepseek-v4-pro[1m]`)
-  // after exact candidates so a literal catalog id still wins first.
+  // and parenthetical effort/routing tags (e.g. `gpt-5.5(high)`,
+  // `gemini-3-pro-preview(auto)`) after exact candidates so a literal catalog
+  // id still wins first.
   for (const candidate of Array.from(seen)) {
     if (candidate.includes("[") && candidate.includes("]")) {
       const withoutBrackets = candidate.replace(BRACKET_TAG_PATTERN, "").trim();
       if (withoutBrackets) {
         seen.add(withoutBrackets);
+      }
+    }
+    if (candidate.includes("(") && candidate.includes(")")) {
+      const withoutParens = candidate
+        .replace(PAREN_MODIFIER_TAG_PATTERN, "")
+        .trim();
+      if (withoutParens && withoutParens !== candidate) {
+        seen.add(withoutParens);
       }
     }
   }
@@ -225,15 +240,23 @@ function buildClaudeAliases(candidate: string) {
   }
 
   const dashed = candidate.replace(VERSION_DOT_PATTERN, "$1-");
-  const withoutEffort = dashed.replace(CLAUDE_EFFORT_SUFFIX_PATTERN, "");
-  const withoutThinking = withoutEffort.endsWith(CLAUDE_THINKING_SUFFIX)
-    ? withoutEffort.slice(0, -CLAUDE_THINKING_SUFFIX.length)
-    : withoutEffort;
-  const base = withoutThinking.replace(CLAUDE_EFFORT_SUFFIX_PATTERN, "");
-
-  return [dashed, withoutEffort, withoutThinking, base].filter(
-    (alias) => alias.length > CLAUDE_MODEL_PREFIX.length,
+  const swapped = dashed.replace(
+    CLAUDE_SWAPPED_ORDER_PATTERN,
+    "claude-$2-$1$3",
   );
+  const stems = swapped !== dashed ? [dashed, swapped] : [dashed];
+  const aliases: string[] = [];
+
+  for (const stem of stems) {
+    const withoutEffort = stem.replace(CLAUDE_EFFORT_SUFFIX_PATTERN, "");
+    const withoutThinking = withoutEffort.endsWith(CLAUDE_THINKING_SUFFIX)
+      ? withoutEffort.slice(0, -CLAUDE_THINKING_SUFFIX.length)
+      : withoutEffort;
+    const base = withoutThinking.replace(CLAUDE_EFFORT_SUFFIX_PATTERN, "");
+    aliases.push(stem, withoutEffort, withoutThinking, base);
+  }
+
+  return aliases.filter((alias) => alias.length > CLAUDE_MODEL_PREFIX.length);
 }
 
 /**
@@ -256,6 +279,22 @@ function buildEffortAliases(candidate: string) {
       current = next;
     }
     return aliases;
+  }
+
+  if (
+    candidate.startsWith(DEEPSEEK_MODEL_PREFIX) &&
+    candidate.endsWith(DEEPSEEK_MAX_EFFORT_SUFFIX)
+  ) {
+    const base = candidate.slice(0, -DEEPSEEK_MAX_EFFORT_SUFFIX.length);
+    // Only strip `-max` after an explicit DeepSeek version/tier segment (e.g.
+    // `deepseek-v4-pro-max` -> `deepseek-v4-pro`, `deepseek-v4-flash-max` ->
+    // `deepseek-v4-flash`), never reducing `deepseek-max` down to `deepseek`.
+    if (
+      base.length > DEEPSEEK_MODEL_PREFIX.length &&
+      base.includes("-", DEEPSEEK_MODEL_PREFIX.length)
+    ) {
+      return [base];
+    }
   }
 
   const prefix = EFFORT_SUFFIX_MODEL_PREFIXES.find((item) =>

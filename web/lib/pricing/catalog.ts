@@ -19,13 +19,15 @@ export const PRIMARY_PRICING_MANIFEST_URL =
 export const FALLBACK_PRICING_CATALOG_URL = "https://models.dev/api.json";
 
 export const PRICING_CATALOG_REVALIDATE_SECONDS = 60 * 60;
-const PRICING_CATALOG_CACHE_KEY = "pricing-catalog-v6";
+const PRICING_CATALOG_CACHE_KEY = "pricing-catalog-v7";
 const PRICING_CATALOG_FETCH_TIMEOUT_MS = 15_000;
 const PRICING_MANIFEST_FETCH_TIMEOUT_MS = 5_000;
 
 const DATE_SNAPSHOT_SUFFIX_PATTERNS = [
+  /-expires-on-(?:20\d{2}-?(?:0[1-9]|1[0-2])-?(?:0[1-9]|[12]\d|3[01])|(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]))$/,
   /-20\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])$/,
   /-20\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$/,
+  /-20\d{2}(?:0[1-9]|1[0-2])$/,
   /-(?:0[1-9]|1[0-2])-20\d{2}$/,
   /-2\d(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$/,
   /-(?:(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])|2[3-9](?:0[1-9]|1[0-2]))$/,
@@ -502,7 +504,9 @@ async function fetchExchangeRates(): Promise<Readonly<Record<string, number>>> {
   return merged;
 }
 
-function isNonZeroTokenCost(cost: PricingCost | null): cost is PricingCost {
+export function isNonZeroTokenCost(
+  cost: PricingCost | null | undefined,
+): cost is PricingCost {
   if (!cost) {
     return false;
   }
@@ -519,20 +523,29 @@ function isPricedUnderOfficialProvider(
   leafKey: string,
   pricedByOfficialProvider: ReadonlyMap<string, ReadonlySet<string>>,
 ): boolean {
-  const keysToCheck = [leafKey];
-  if (leafKey.startsWith("claude-")) {
-    const dashed = leafKey.replace(/(\d)\.(?=\d)/g, "$1-");
-    if (dashed !== leafKey) {
-      keysToCheck.push(dashed);
-    }
-  } else if (leafKey.startsWith("deepseek-")) {
-    const dotted = leafKey.replace(/^(deepseek-v\d+)-(\d+)(?=-|$)/, "$1.$2");
-    if (dotted !== leafKey) {
-      keysToCheck.push(dotted);
+  const baseKeys = [leafKey];
+  const dateStripped = stripDateSnapshotSuffix(leafKey);
+  if (dateStripped) {
+    baseKeys.push(dateStripped);
+  }
+
+  const keysToCheck = new Set<string>(baseKeys);
+  for (const key of baseKeys) {
+    if (key.startsWith("claude-")) {
+      const dashed = key.replace(/(\d)\.(?=\d)/g, "$1-");
+      if (dashed !== key) {
+        keysToCheck.add(dashed);
+      }
+    } else if (key.startsWith("deepseek-")) {
+      const dotted = key.replace(/^(deepseek-v\d+)-(\d+)(?=-|$)/, "$1.$2");
+      if (dotted !== key) {
+        keysToCheck.add(dotted);
+      }
     }
   }
 
-  for (const key of keysToCheck) {
+  const candidateList = Array.from(keysToCheck);
+  for (const key of candidateList) {
     const rule = OFFICIAL_PRICING_PROVIDER_RULES.find((r) => r.matches(key));
     if (!rule) {
       continue;
@@ -540,7 +553,7 @@ function isPricedUnderOfficialProvider(
     const providerIds = [rule.providerId, ...(rule.fallbackProviderIds ?? [])];
     for (const providerId of providerIds) {
       const pricedKeys = pricedByOfficialProvider.get(providerId);
-      if (pricedKeys && keysToCheck.some((k) => pricedKeys.has(k))) {
+      if (pricedKeys && candidateList.some((k) => pricedKeys.has(k))) {
         return true;
       }
     }

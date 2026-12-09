@@ -409,6 +409,15 @@ describe("pricing catalog snapshot", () => {
     expect(stripDateSnapshotSuffix("deep-research-preview-04-2026")).toBe(
       "deep-research-preview",
     );
+    expect(stripDateSnapshotSuffix("deepseek-v4.1-flash-expires-on-0910")).toBe(
+      "deepseek-v4.1-flash",
+    );
+    expect(
+      stripDateSnapshotSuffix("deepseek-v4.1-flash-expires-on-2026-09-10"),
+    ).toBe("deepseek-v4.1-flash");
+    expect(stripDateSnapshotSuffix("deepseek-v4-flash-202605")).toBe(
+      "deepseek-v4-flash",
+    );
 
     expect(stripDateSnapshotSuffix("glm-4-32b-128k")).toBeNull();
     expect(stripDateSnapshotSuffix("gpt-4.1-2025")).toBeNull();
@@ -1036,5 +1045,42 @@ describe("fetchPricingCatalogSnapshot", () => {
     expect(fallbackProvider?.[0]).toBe("__fallback__");
     const keys = (fallbackProvider?.[2] ?? []).map(([k]) => k);
     expect(keys).toEqual(["claude-3.7-sonnet", "claude-3-7-sonnet"]);
+  });
+
+  it("excludes dated reseller duplicates from __fallback__ when the official provider already prices the base model", () => {
+    const officialSnapshot = createPricingCatalogSnapshot(
+      {
+        deepseek: {
+          id: "deepseek",
+          models: {
+            "deepseek-v4-flash": { cost: { input: 0.15, output: 0.6 } },
+          },
+        },
+      },
+      new Set(["deepseek"]),
+    );
+
+    const fallbackProvider = extractFallbackPricingProvider(
+      [
+        {
+          openrouter: {
+            id: "openrouter",
+            models: {
+              "deepseek/deepseek-v4-flash-0731": {
+                cost: { input: 0.0458, output: 0.27 },
+              },
+              "nex-agi/nex-n2.6": {
+                cost: { input: 0.15, output: 0.5 },
+              },
+            },
+          },
+        },
+      ],
+      officialSnapshot,
+    );
+
+    expect(fallbackProvider?.[0]).toBe("__fallback__");
+    const keys = (fallbackProvider?.[2] ?? []).map(([k]) => k);
+    expect(keys).toEqual(["nex-n2.6"]);
   });
 });

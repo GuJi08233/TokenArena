@@ -4,6 +4,7 @@ import { getRuntimeSettings } from "@/lib/system-settings";
 import type { ingestRequestSchema } from "@/lib/usage/contracts";
 import {
   getBasePricingCatalog,
+  isNonZeroTokenCost,
   normalizeModelLookupKey,
   type PricingCatalog,
   type PricingCost,
@@ -95,6 +96,14 @@ const SKIPPED_PLACEHOLDER_MODELS = new Set(["", "unknown", "none", "null"]);
 // `deepseek-`, or `qwen-`).
 const PURE_VENDOR_PREFIX_PATTERN =
   /^(?:openai|anthropic|google|zai-org|z-ai|zai|zhipu|zhipuai|moonshotai|moonshot|alibaba|mistralai|xai|x-ai|xiaomi|meta|volcengine|perplexity|cohere|stepfun|vanchin|nvidia)-/;
+// Third-party derivative/finetune/speed-markup tags in `__fallback__` that
+// fragment softmax probability mass for normal official models unless the raw
+// model explicitly names the same derivative.
+const FALLBACK_DERIVATIVE_NOISE_PATTERN =
+  /(?:uncensored|abliterated|heretic|derestricted|distilled|ultrafast|splituntied|lossless|-rp\b|\brp-|^~)/i;
+const FALLBACK_PACKAGING_SUFFIX_PATTERN =
+  /-(?:(?:non-)?reasoning|instruct|instant|turbo|fp8|it)(?=-|$)/g;
+const INLINE_WRAPPER_TAG_PATTERN = /\[[^\]]*\]|\([^)]*\)/g;
 
 const BRAND_PROVIDER_HINTS: ReadonlyArray<{
   token: string;
@@ -402,6 +411,58 @@ function getProviderAuthorityTier(providerId: string, modelId: string): number {
   return 1;
 }
 
+function isNoisyFallbackCandidate(
+  catalog: PricingCatalog,
+  modelId: string,
+  modelLeaf: string,
+  cleanedRawLeaf: string,
+): boolean {
+  if (
+    modelId.startsWith("~") ||
+    FALLBACK_DERIVATIVE_NOISE_PATTERN.test(modelLeaf)
+  ) {
+    const rawRequestsSameDerivative =
+      (modelLeaf.includes("uncensored") &&
+        cleanedRawLeaf.includes("uncensored")) ||
+      (modelLeaf.includes("abliterated") &&
+        cleanedRawLeaf.includes("abliterated")) ||
+      (modelLeaf.includes("heretic") && cleanedRawLeaf.includes("heretic"));
+    if (!rawRequestsSameDerivative) {
+      return true;
+    }
+  }
+
+  // Skip third-party `-fast` reseller markups (e.g. `deepseek-v4-flash-0731-fast`)
+  // when the raw model does not request `-fast` and the underlying model is
+  // already priced under its official provider.
+  if (modelLeaf.endsWith("-fast") && !cleanedRawLeaf.includes("fast")) {
+    const withoutFast = modelLeaf.slice(0, -"-fast".length);
+    const base = stripDateSnapshotSuffix(withoutFast) ?? withoutFast;
+    const officialMatch = resolveOfficialPricingMatch(catalog, base);
+    if (
+      officialMatch &&
+      officialMatch.providerId !== FALLBACK_CATALOG_PROVIDER_ID &&
+      isNonZeroTokenCost(officialMatch.cost)
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function buildFallbackPackagingStem(modelId: string): string {
+  const leaf = extractCanonicalLeaf(modelId);
+  const beforeColon = leaf.includes(":")
+    ? leaf.slice(0, leaf.indexOf(":"))
+    : leaf;
+  const withoutDate = stripDateSnapshotSuffix(beforeColon) ?? beforeColon;
+  const stripped = withoutDate
+    .replace(FALLBACK_PACKAGING_SUFFIX_PATTERN, "")
+    .replace(/-ga$/, "");
+  return toCompactAlnum(stripped);
+}
+
 /**
  * Retrieve the top-K most lexically plausible, deduplicated priced catalog
  * models for an unrecognized raw model string so decision models can make a
@@ -414,7 +475,7 @@ function getProviderAuthorityTier(providerId: string, modelId: string): number {
 export function rankCatalogCandidatesForRawModel(
   catalog: PricingCatalog | null,
   rawModel: string,
-  limit = 12,
+  limit = 8,
 ): RankedCatalogCandidate[] {
   if (!catalog) {
     return [];
@@ -429,9 +490,14 @@ export function rankCatalogCandidatesForRawModel(
     return [];
   }
 
-  const leaf = normalized.includes("/")
+  const rawLeaf = normalized.includes("/")
     ? (normalized.split("/").at(-1) ?? normalized)
     : normalized;
+  const strippedLeaf = rawLeaf
+    .replace(INLINE_WRAPPER_TAG_PATTERN, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const leaf = strippedLeaf || rawLeaf;
   const compactRaw = toCompactAlnum(leaf);
   if (!compactRaw) {
     return [];
@@ -468,7 +534,7 @@ export function rankCatalogCandidatesForRawModel(
     }
 
     for (const model of provider.modelsByLower.values()) {
-      if (!model.cost) continue;
+      if (!isNonZeroTokenCost(model.cost)) continue;
       const canonicalKey = `${providerId}/${normalizeModelLookupKey(model.id)}`;
       if (seenCanonical.has(canonicalKey)) {
         continue;
@@ -487,12 +553,29 @@ export function rankCatalogCandidatesForRawModel(
       const modelLeaf = modelNorm.includes("/")
         ? (modelNorm.split("/").at(-1) ?? modelNorm)
         : modelNorm;
-      const strippedLeaf = stripDateSnapshotSuffix(modelLeaf) ?? modelLeaf;
+
+      if (
+        providerId === FALLBACK_CATALOG_PROVIDER_ID &&
+        isNoisyFallbackCandidate(catalog, model.id, modelLeaf, leaf)
+      ) {
+        continue;
+      }
+
+      const dateStrippedLeaf = stripDateSnapshotSuffix(modelLeaf) ?? modelLeaf;
+      const previewStrippedLeaf = dateStrippedLeaf.replace(
+        /-(?:preview|instruct)$/,
+        "",
+      );
+      const variantLeaves = new Set([modelLeaf, dateStrippedLeaf]);
+      if (
+        previewStrippedLeaf !== dateStrippedLeaf &&
+        previewStrippedLeaf.includes("-")
+      ) {
+        variantLeaves.add(previewStrippedLeaf);
+      }
 
       let bestLexical = 0;
-      for (const variantLeaf of Array.from(
-        new Set([modelLeaf, strippedLeaf]),
-      )) {
+      for (const variantLeaf of variantLeaves) {
         const compactModel = toCompactAlnum(variantLeaf);
         if (!compactModel) continue;
 
@@ -533,8 +616,14 @@ export function rankCatalogCandidatesForRawModel(
 
       let score = bestLexical;
 
-      // Brand/provider hint bonus.
-      if (hintedProviders.has(providerId)) {
+      // Brand/provider hint bonus (including `__fallback__` entries whose own
+      // canonical model belongs to the hinted official lab, e.g. retired
+      // `gemini-3-pro-preview` or `mimo-v2.5`).
+      const effectiveProviderIds =
+        providerId === FALLBACK_CATALOG_PROVIDER_ID
+          ? resolveOfficialPricingProviderIds(extractCanonicalLeaf(model.id))
+          : [providerId];
+      if (effectiveProviderIds.some((pid) => hintedProviders.has(pid))) {
         score += 0.18;
       }
 
@@ -607,25 +696,45 @@ export function rankCatalogCandidatesForRawModel(
     }
   }
 
-  const deduped = Array.from(dedupedByProviderName.values());
-  deduped.sort((left, right) => {
-    if (right.score !== left.score) {
-      return right.score - left.score;
-    }
-    return left.key.localeCompare(right.key);
-  });
+  // For `__fallback__` candidates, also collapse identical-model packaging
+  // mirrors (`-reasoning` vs `-non-reasoning`, `-instruct` vs `-instant` /
+  // `-turbo` / `-fp8`) so probability mass is not split across clones.
+  const sorted = Array.from(dedupedByProviderName.values()).sort(
+    (left, right) => {
+      if (right.score !== left.score) {
+        return right.score - left.score;
+      }
+      return left.key.localeCompare(right.key);
+    },
+  );
 
-  return deduped
-    .slice(0, limit)
-    .map(
-      ({
-        authority: _authority,
-        dedupeStem: _dedupeStem,
-        nameCompact: _nameCompact,
-        hasColonTag: _hasColonTag,
-        ...candidate
-      }) => candidate,
-    );
+  const seenFallbackPackaging = new Set<string>();
+  const deduped: ScoredCandidate[] = [];
+  for (const item of sorted) {
+    if (item.providerId === FALLBACK_CATALOG_PROVIDER_ID) {
+      const packagingStem = buildFallbackPackagingStem(item.modelId);
+      if (packagingStem && seenFallbackPackaging.has(packagingStem)) {
+        continue;
+      }
+      if (packagingStem) {
+        seenFallbackPackaging.add(packagingStem);
+      }
+    }
+    deduped.push(item);
+    if (deduped.length >= limit) {
+      break;
+    }
+  }
+
+  return deduped.map(
+    ({
+      authority: _authority,
+      dedupeStem: _dedupeStem,
+      nameCompact: _nameCompact,
+      hasColonTag: _hasColonTag,
+      ...candidate
+    }) => candidate,
+  );
 }
 
 function resolveRequiredVotes(
@@ -679,23 +788,28 @@ async function callSinglePricingModel(
           matched_model: {
             type: "choice",
             instructions: [
-              "Match `raw_model` (an AI coding-tool or proxy model identifier) to its canonical official model in `candidate_models` for token cost estimation.",
-              "Match when `raw_model` clearly names the exact same model family, tier, and version, differing only by:",
-              "- proxy/relay/vendor prefixes (e.g. `xop`, `lingxi-`, `x-`, `group/`, `sepia/`, `anti/`),",
-              "- effort/thinking/tiered/free/uncensored/preview/fast/eco/go/eas/quantization/format/context/date tags (e.g. `-high`, `-preview`, `-fast-preview`, `-fp8`, `-eco`, `-go`, `-eas`, `-cc-format`, `-tiered`, `[1m]`, `-free`),",
-              "- punctuation, whitespace, casing, or token order (`glm52` == `glm-5.2`, `deepseek v4.1 flash` == `deepseek-v4.1-flash`, `deepseek-flash-v4.1` == `deepseek-v4.1-flash`).",
-              "Choose NONE if `raw_model` is a different version/generation (e.g. v4.5 vs v4, k2.7 vs k3, 3.8 vs 3.5), a different tier/modality (e.g. obsidian vs flash/pro, image-generation model vs text LLM), missing a required tier/version (`qwen`, `cfglm`, `deepseek-v4.1` without flash/pro), a cryptic abbreviated code without the full model name (e.g. `c-fb5`, `g-3.8f`), a custom/roleplay/stealth/non-official name, or `unknown`.",
+              "Match `raw_model` (an AI coding-tool, gateway, or proxy model identifier) to its canonical official model in `candidate_models` for token cost estimation.",
+              "Match ONLY when `raw_model` clearly identifies the EXACT same model family, version, and tier, ignoring non-pricing wrappers:",
+              "- proxy, gateway, vendor, or client prefixes before the model name,",
+              "- reasoning/effort modifiers (`-minimal`, `-low`, `-medium`, `-high`, `-xhigh`, `-thinking`, or `-max` when appended AFTER an explicit tier like `-pro-max` / `-flash-max`),",
+              "- channel, plan, expiry, deployment, format, quantization, context, or date snapshot tags (e.g. `-preview`, `-latest`, `-free`, `-fp8`, `-cc-format`, `-expires-on-MMDD`, `-codeplan`, bracket/parenthetical tags like `[1m]` or `(high)`),",
+              "- punctuation, casing, whitespace, or word-order swaps (`claude-<ver>-<tier>` == `claude-<tier>-<ver>`).",
+              "Choose NONE if ANY of the following holds:",
+              "- different version or generation (including minor versions like 4.1 vs 4.0, 2.0 vs 2.6, 1.x vs 2.x, or an unversioned/older release vs a newer numbered one),",
+              "- different tier, size, speed SKU, or modality (e.g. mini/lite/nano/spark/heavy/prime/premium/image/video/ocr vs a different tier or text LLM),",
+              "- missing a required tier or version when multiple tiers/versions exist, or a cryptic 1-4 character shorthand code without the full model name,",
+              "- a custom, stealth, roleplay, or third-party model not present in `candidate_models`.",
             ].join("\n"),
             criteria,
           },
           should_map: {
             type: "noul",
             instructions:
-              "Does `raw_model` clearly name one of the listed `candidate_models` (same model family, tier, and version, ignoring proxy prefixes, deployment/quantization/preview/format/effort/free/context/channel tags, whitespace, punctuation, or word order)? Answer false if it is a different version, a different tier or image/non-text modality, missing a version/tier, a cryptic shorthand abbreviation without the model name (e.g. `c-fb5`, `g-3.8f`), ambiguous, or a custom/stealth/unknown model.",
+              "Does `raw_model` unambiguously refer to the exact same model family, version, and tier as one of `candidate_models` (ignoring proxy prefixes, effort tags, channel/expiry/plan/date/quantization wrappers, and punctuation/word-order)? Answer false if version, tier, size, or modality differs, if tier/version is missing or cryptic, or if the model is absent from `candidate_models`.",
             criteria: {
-              true: "Clear match to one of the candidate models of the same version and tier.",
+              true: "Exact same model family, version, and tier exists in candidate_models.",
               false:
-                "No match, different version/tier/modality, missing version/tier, cryptic abbreviation, ambiguous, or custom/unknown model.",
+                "Different version/tier/modality, missing tier/version, cryptic shorthand, or absent from candidate_models.",
             },
           },
         },

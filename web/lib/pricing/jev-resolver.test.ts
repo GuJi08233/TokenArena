@@ -405,6 +405,152 @@ describe("jev-resolver", () => {
     );
   });
 
+  it("filters noisy __fallback__ derivatives, skips $0 entries, deduplicates fallback packaging clones, and recalls brand-matched fallback models", () => {
+    const richCatalog: PricingCatalog = new Map([
+      [
+        "deepseek",
+        {
+          id: "deepseek",
+          name: "DeepSeek",
+          modelsByLower: new Map([
+            [
+              "deepseek-v4-flash",
+              {
+                id: "deepseek-v4-flash",
+                name: "DeepSeek V4 Flash",
+                cost: { input: 0.15, output: 0.6 },
+              },
+            ],
+            [
+              "deepseek-v4.1-flash-1017",
+              {
+                id: "deepseek-v4.1-flash-1017",
+                name: "DeepSeek V4.1 Flash 1017",
+                cost: { input: 0.15, output: 0.6 },
+              },
+            ],
+          ]),
+        },
+      ],
+      [
+        "google",
+        {
+          id: "google",
+          name: "Google",
+          modelsByLower: new Map([
+            [
+              "gemini-3.5-flash",
+              {
+                id: "gemini-3.5-flash",
+                name: "Gemini 3.5 Flash",
+                cost: { input: 1.5, output: 9 },
+              },
+            ],
+            [
+              "gemma-4-31b-it",
+              {
+                id: "gemma-4-31b-it",
+                name: "Gemma 4 31B IT",
+                cost: { input: 0, output: 0 },
+              },
+            ],
+          ]),
+        },
+      ],
+      [
+        "__fallback__",
+        {
+          id: "__fallback__",
+          name: "Reference Catalog",
+          modelsByLower: new Map([
+            [
+              "deepseek-v4.1-flash-0910-uncensored",
+              {
+                id: "deepseek/deepseek-v4.1-flash-0910-uncensored",
+                name: "DeepSeek V4.1 Flash 0910 Uncensored",
+                cost: { input: 0.33, output: 1.32 },
+              },
+            ],
+            [
+              "deepseek-v4-flash-0731-fast",
+              {
+                id: "deepseek-v4-flash-0731-fast",
+                name: "DeepSeek V4 Flash 0731 Fast",
+                cost: { input: 0.35, output: 0.7 },
+              },
+            ],
+            [
+              "gemini-3-pro-preview",
+              {
+                id: "gemini-3-pro-preview",
+                name: "Gemini 3 Pro Preview",
+                cost: { input: 2, output: 12 },
+              },
+            ],
+            [
+              "grok-4-1-fast-reasoning",
+              {
+                id: "grok-4-1-fast-reasoning",
+                name: "Grok 4.1 Fast Reasoning",
+                cost: { input: 0.2, output: 0.5 },
+              },
+            ],
+            [
+              "grok-4-1-fast-non-reasoning",
+              {
+                id: "grok-4-1-fast-non-reasoning",
+                name: "Grok 4.1 Fast Non-Reasoning",
+                cost: { input: 0.2, output: 0.5 },
+              },
+            ],
+            [
+              "gemma4-31b",
+              {
+                id: "TEE/gemma4-31b",
+                name: "Gemma 4 31B",
+                cost: { input: 0.4, output: 1 },
+              },
+            ],
+          ]),
+        },
+      ],
+    ]);
+
+    const dsCands = rankCatalogCandidatesForRawModel(
+      richCatalog,
+      "volcengine-deepseek-v4-flash-0731",
+    );
+    expect(dsCands[0]?.key).toBe("deepseek/deepseek-v4-flash");
+    expect(dsCands.map((c) => c.key)).not.toContain(
+      "__fallback__/deepseek-v4-flash-0731-fast",
+    );
+    expect(dsCands.map((c) => c.key)).not.toContain(
+      "__fallback__/deepseek/deepseek-v4.1-flash-0910-uncensored",
+    );
+
+    const geminiCands = rankCatalogCandidatesForRawModel(
+      richCatalog,
+      "antigravity-gemini-3-pro(high)",
+    );
+    expect(geminiCands[0]?.key).toBe("__fallback__/gemini-3-pro-preview");
+
+    const grokCands = rankCatalogCandidatesForRawModel(
+      richCatalog,
+      "grok-4.1-fast",
+    );
+    expect(
+      grokCands.filter((c) => c.key.includes("grok-4-1-fast")),
+    ).toHaveLength(1);
+
+    const gemmaCands = rankCatalogCandidatesForRawModel(
+      richCatalog,
+      "gemma-4-31b",
+    );
+    expect(gemmaCands.map((c) => c.key)).toEqual([
+      "__fallback__/TEE/gemma4-31b",
+    ]);
+  });
+
   it("supports single-model mode (1/1 match, 1/1 NONE, 1/1 failure)", async () => {
     const candidates = rankCatalogCandidatesForRawModel(
       sampleCatalog,

@@ -129,7 +129,7 @@ describe("system-settings", () => {
       enabled: true,
       apiBaseUrl: "https://api.example.com",
       apiKey: "sk-mod-shared",
-      models: ["drex-latest"],
+      models: ["subq-snap-1.3"],
       minConfidence: 0.85,
       minVotes: 1,
     });

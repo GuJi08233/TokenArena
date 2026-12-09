@@ -631,6 +631,10 @@ describe("Claude name aliases", () => {
     "anthropic/claude-opus-4.6",
     "claude-opus-4-6-thinking",
     "anthropic/claude-opus-4.6-thinking",
+    "claude-4.6-opus",
+    "anthropic/claude-4.6-opus-20260205",
+    "claude-4.6-opus-high-thinking",
+    "claude-opus-4-6(xhigh)",
   ])("prices %s as the official dashed id", (rawModel) => {
     expect(resolveOfficialPricingMatch(catalog, rawModel)?.modelId).toBe(
       "claude-opus-4-6",
@@ -923,6 +927,32 @@ describe("Date snapshot and DeepSeek aliases", () => {
     expect(
       resolveOfficialPricingMatch(catalog, "minimax-m2.5-high")?.modelId,
     ).toBe("MiniMax-M2.5");
+    expect(
+      resolveOfficialPricingMatch(catalog, "deepseek-v4-pro-max")?.modelId,
+    ).toBe("deepseek-v4-pro");
+    expect(
+      resolveOfficialPricingMatch(catalog, "deepseek/deepseek-v4-pro-max")
+        ?.modelId,
+    ).toBe("deepseek-v4-pro");
+    expect(
+      resolveOfficialPricingMatch(
+        catalog,
+        "deepseek-v4.1-flash-expires-on-0910",
+      )?.modelId,
+    ).toBe("deepseek-flash");
+    expect(resolveOfficialPricingMatch(catalog, "gpt-5.4(high)")?.modelId).toBe(
+      "gpt-5.4",
+    );
+    expect(
+      resolveOfficialPricingMatch(catalog, "gpt-5.4(xhigh)")?.modelId,
+    ).toBe("gpt-5.4");
+    // Must not strip `-max` down to bare `deepseek` or touch non-DeepSeek `-max` tiers.
+    expect(buildModelLookupCandidates("deepseek-max")).toEqual([
+      "deepseek-max",
+    ]);
+    expect(buildModelLookupCandidates("minimax-h3-max")).toEqual([
+      "minimax-h3-max",
+    ]);
   });
 
   it("applies strict precedence: manual > official > fallback > local price table", () => {
