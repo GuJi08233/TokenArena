@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.40.0](https://github.com/GuJi08233/TokenArena/compare/v0.39.2...v0.40.0) (2026-12-09)
+
+
+### Features
+
+* **web:** allow admins to inspect any user's full usage dashboard ([81bf816](https://github.com/GuJi08233/TokenArena/commit/81bf816ce4cfb573d7798e8f34f326c81a0b58c0))
+
 ## [0.39.2](https://github.com/GuJi08233/TokenArena/compare/v0.39.1...v0.39.2) (2026-12-09)
 
 
