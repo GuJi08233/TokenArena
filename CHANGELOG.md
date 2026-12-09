@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.39.2](https://github.com/GuJi08233/TokenArena/compare/v0.39.1...v0.39.2) (2026-12-09)
+
+
+### Bug Fixes
+
+* **web:** expand deterministic model aliases, clean fallback candidates, and default AI pricing to subq-snap-1.3 ([a21f081](https://github.com/GuJi08233/TokenArena/commit/a21f081be28e09799aa082f93eb115516e0e938f))
+
 ## [0.39.1](https://github.com/GuJi08233/TokenArena/compare/v0.39.0...v0.39.1) (2026-12-09)
 
 

@@ -1,6 +1,6 @@
 [package]
 name = "tokenarena-desktop"
-version = "0.39.1"
+version = "0.39.2"
 description = "TokenArena lightweight desktop tracker"
 authors = ["GuJi08233"]
 edition = "2021"
