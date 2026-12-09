@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.39.1](https://github.com/GuJi08233/TokenArena/compare/v0.39.0...v0.39.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **cli:** align session token upload filter ceiling with web ingest ([7287b25](https://github.com/GuJi08233/TokenArena/commit/7287b25b369528a5a57eabb6af519e6e8243acf8))
+* **web:** default AI pricing resolver to single-model drex-latest with 30s timeout ([4287241](https://github.com/GuJi08233/TokenArena/commit/4287241b62bb7991483cca7a29bab9102ad3e4dd))
+* **web:** eliminate moderation false positives and default to drex-latest ([8d2abfa](https://github.com/GuJi08233/TokenArena/commit/8d2abfa4f5e1507145681ba95ad0cd3eedab9ce1))
+* **web:** raise session token ingest ceiling to 1e12 with exact BigInt sums ([ec712d0](https://github.com/GuJi08233/TokenArena/commit/ec712d0695c3edbcf2b87d680d772a4de7a1ff92))
+
 ## [0.39.0](https://github.com/GuJi08233/TokenArena/compare/v0.38.0...v0.39.0) (2026-12-08)
 
 
