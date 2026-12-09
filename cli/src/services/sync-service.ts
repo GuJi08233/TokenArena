@@ -50,6 +50,8 @@ export const MAX_INGEST_PAYLOAD_BYTES = 8 * 1024 * 1024;
 const INGEST_MIN_TIMESTAMP_MS = Date.UTC(2020, 0, 1);
 const INGEST_FUTURE_TOLERANCE_MS = 15 * 60 * 60 * 1000;
 const INGEST_MAX_SESSION_MODEL_USAGES = 100;
+const INGEST_MAX_SESSION_TOKEN_COUNT = 1_000_000_000_000;
+const INGEST_MAX_SESSION_TOTAL_TOKEN_COUNT = INGEST_MAX_SESSION_TOKEN_COUNT * 5;
 const INGEST_MAX_TOKEN_COUNT = 200_000_000;
 const INGEST_MAX_BUCKET_INPUT_TOKENS = 200_000_000;
 const INGEST_MAX_BUCKET_OUTPUT_TOKENS = 20_000_000;
@@ -262,6 +264,106 @@ function capSessionModelUsages(
   return existingOther ? head : [...head, target];
 }
 
+function isValidSessionTokenCount(
+  value: number | undefined,
+  max: number,
+  allowUndefined = false,
+): boolean {
+  if (value === undefined) {
+    return allowUndefined;
+  }
+  return Number.isSafeInteger(value) && value >= 0 && value <= max;
+}
+
+function exceedsSessionTokenBounds(session: UploadSessionMetadata): boolean {
+  if (
+    !isValidSessionTokenCount(
+      session.inputTokens,
+      INGEST_MAX_SESSION_TOKEN_COUNT,
+      true,
+    ) ||
+    !isValidSessionTokenCount(
+      session.outputTokens,
+      INGEST_MAX_SESSION_TOKEN_COUNT,
+      true,
+    ) ||
+    !isValidSessionTokenCount(
+      session.reasoningTokens,
+      INGEST_MAX_SESSION_TOKEN_COUNT,
+      true,
+    ) ||
+    !isValidSessionTokenCount(
+      session.cachedTokens,
+      INGEST_MAX_SESSION_TOKEN_COUNT,
+      true,
+    ) ||
+    !isValidSessionTokenCount(
+      session.cacheCreationTokens,
+      INGEST_MAX_SESSION_TOKEN_COUNT,
+      true,
+    ) ||
+    !isValidSessionTokenCount(
+      session.totalTokens,
+      INGEST_MAX_SESSION_TOTAL_TOKEN_COUNT,
+      true,
+    )
+  ) {
+    return true;
+  }
+
+  let inputTotal = 0;
+  let outputTotal = 0;
+  let reasoningTotal = 0;
+  let cachedTotal = 0;
+  let cacheCreationTotal = 0;
+
+  for (const usage of session.modelUsages ?? []) {
+    const usageCacheCreation = usage.cacheCreationTokens ?? 0;
+    if (
+      !isValidSessionTokenCount(
+        usage.inputTokens,
+        INGEST_MAX_SESSION_TOKEN_COUNT,
+      ) ||
+      !isValidSessionTokenCount(
+        usage.outputTokens,
+        INGEST_MAX_SESSION_TOKEN_COUNT,
+      ) ||
+      !isValidSessionTokenCount(
+        usage.reasoningTokens,
+        INGEST_MAX_SESSION_TOKEN_COUNT,
+      ) ||
+      !isValidSessionTokenCount(
+        usage.cachedTokens,
+        INGEST_MAX_SESSION_TOKEN_COUNT,
+      ) ||
+      !isValidSessionTokenCount(
+        usageCacheCreation,
+        INGEST_MAX_SESSION_TOKEN_COUNT,
+      ) ||
+      !isValidSessionTokenCount(
+        usage.totalTokens,
+        INGEST_MAX_SESSION_TOTAL_TOKEN_COUNT,
+      )
+    ) {
+      return true;
+    }
+
+    inputTotal += usage.inputTokens;
+    outputTotal += usage.outputTokens;
+    reasoningTotal += usage.reasoningTokens;
+    cachedTotal += usage.cachedTokens;
+    cacheCreationTotal += usageCacheCreation;
+  }
+
+  return (
+    inputTotal > INGEST_MAX_SESSION_TOKEN_COUNT ||
+    outputTotal > INGEST_MAX_SESSION_TOKEN_COUNT ||
+    reasoningTotal > INGEST_MAX_SESSION_TOKEN_COUNT ||
+    cachedTotal > INGEST_MAX_SESSION_TOKEN_COUNT ||
+    cacheCreationTotal > INGEST_MAX_SESSION_TOKEN_COUNT
+  );
+}
+
 function isIngestTimestampValid(iso: string, maxMs: number): boolean {
   const ms = Date.parse(iso);
   return Number.isFinite(ms) && ms >= INGEST_MIN_TIMESTAMP_MS && ms <= maxMs;
@@ -322,7 +424,8 @@ export function filterValidUploadRecords(
       firstMs > maxMs ||
       lastMs < INGEST_MIN_TIMESTAMP_MS ||
       lastMs > maxMs ||
-      firstMs > lastMs
+      firstMs > lastMs ||
+      exceedsSessionTokenBounds(session)
     ) {
       skippedSessions++;
       continue;

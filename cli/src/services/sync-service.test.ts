@@ -315,6 +315,96 @@ describe("sync-service helpers", () => {
       expect(result.skippedBuckets).toBe(3);
       expect(result.skippedSessions).toBe(0);
     });
+
+    it("keeps >2^31 cached-read sessions while skipping sessions exceeding the session token ceiling", () => {
+      const nowMs = Date.parse("2026-12-09T09:00:00.000Z");
+      const baseSession = {
+        source: "codex",
+        projectKey: "proj",
+        projectLabel: "proj",
+        deviceId: "dev1",
+        hostname: "test",
+        firstMessageAt: "2026-12-09T01:00:00.000Z",
+        lastMessageAt: "2026-12-09T08:00:00.000Z",
+        durationSeconds: 25_200,
+        activeSeconds: 3_600,
+        messageCount: 500,
+        userMessageCount: 100,
+        inputTokens: 3_426_833,
+        outputTokens: 19_015_347,
+        reasoningTokens: 0,
+        cachedTokens: 2_675_655_780,
+        cacheCreationTokens: 106_903,
+        totalTokens: 2_698_204_863,
+        primaryModel: "gpt-6-luna",
+        modelUsages: [
+          {
+            model: "gpt-6-luna",
+            inputTokens: 3_426_833,
+            outputTokens: 19_015_347,
+            reasoningTokens: 0,
+            cachedTokens: 2_675_655_780,
+            cacheCreationTokens: 106_903,
+            totalTokens: 2_698_204_863,
+          },
+        ],
+      };
+
+      const result = filterValidUploadRecords(
+        [],
+        [
+          { ...baseSession, sessionHash: "long-cached-ok" },
+          {
+            ...baseSession,
+            sessionHash: "field-over-ceiling",
+            cachedTokens: 1_000_000_000_001,
+            totalTokens: 1_000_000_000_001,
+            modelUsages: [],
+          },
+          {
+            ...baseSession,
+            sessionHash: "summed-models-over-ceiling",
+            inputTokens: 0,
+            outputTokens: 0,
+            cachedTokens: 0,
+            cacheCreationTokens: 0,
+            totalTokens: 0,
+            modelUsages: [
+              {
+                model: "gpt-6-luna",
+                inputTokens: 0,
+                outputTokens: 0,
+                reasoningTokens: 0,
+                cachedTokens: 1_000_000_000_000,
+                cacheCreationTokens: 0,
+                totalTokens: 1_000_000_000_000,
+              },
+              {
+                model: "claude-opus-4-6",
+                inputTokens: 0,
+                outputTokens: 0,
+                reasoningTokens: 0,
+                cachedTokens: 1,
+                cacheCreationTokens: 0,
+                totalTokens: 1,
+              },
+            ],
+          },
+          {
+            ...baseSession,
+            sessionHash: "total-over-5x-ceiling",
+            totalTokens: 5_000_000_000_001,
+            modelUsages: [],
+          },
+        ],
+        nowMs,
+      );
+
+      expect(result.sessions.map((session) => session.sessionHash)).toEqual([
+        "long-cached-ok",
+      ]);
+      expect(result.skippedSessions).toBe(3);
+    });
   });
 
   describe("toUploadBuckets", () => {
