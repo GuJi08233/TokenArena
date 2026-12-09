@@ -52,9 +52,13 @@ export const INGEST_MIN_PROMPT_FOR_MEGA_GENERATION = 1_000;
 
 /**
  * Ceiling for one reported token count on a session record, which can span
- * multiple hours or days across resumed conversations.
+ * multiple hours or days across resumed conversations. Cache-read tokens are
+ * re-accumulated every turn, so a long cached session can legitimately exceed
+ * the 32-bit range; token columns are Postgres `bigint` and writes saturate
+ * via `tokenCountToBigInt`, so this only has to stay within the safe JS
+ * integer range the schema round-trips.
  */
-export const INGEST_MAX_SESSION_TOKEN_COUNT = 2_000_000_000;
+export const INGEST_MAX_SESSION_TOKEN_COUNT = Number.MAX_SAFE_INTEGER;
 
 /** Maximum number of per-model breakdown rows allowed inside one session. */
 export const INGEST_MAX_SESSION_MODEL_USAGES = 100;

@@ -1036,6 +1036,34 @@ describe("anti-tampering and strict date validation regressions", () => {
     expect(result.success).toBe(false);
   });
 
+  it("accepts session token counts above the 32-bit range from cached-read accumulation", () => {
+    // A long session re-accumulating cache reads every turn can legitimately
+    // exceed 2^31; it must not fail the whole upload batch (issue report from
+    // a 2.7e9 cachedTokens session on gpt-6-luna).
+    const cachedTokens = 2_675_655_780;
+    const totalTokens = 2_698_204_863;
+    const result = parseIngest({
+      sessions: [
+        ingestSession({
+          modelUsages: [
+            {
+              model: "gpt-6-luna",
+              inputTokens: 3_426_833,
+              outputTokens: 19_015_347,
+              reasoningTokens: 0,
+              cachedTokens,
+              totalTokens,
+            },
+          ],
+          cachedTokens,
+          totalTokens,
+        }),
+      ],
+    });
+
+    expect(result.success).toBe(true);
+  });
+
   it("rejects calendar rollovers, free-form dates, and inverted custom ranges", () => {
     for (const invalidDate of [
       "2026-02-30",
