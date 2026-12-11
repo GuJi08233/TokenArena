@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.40.1](https://github.com/GuJi08233/TokenArena/compare/v0.40.0...v0.40.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* **web:** prevent cross-device moderation false positives and deduplicate exact buckets ([8069159](https://github.com/GuJi08233/TokenArena/commit/80691597fc36ed4a7763817f73fe5f5c4bb7dc63))
+
 ## [0.40.0](https://github.com/GuJi08233/TokenArena/compare/v0.39.2...v0.40.0) (2026-12-09)
 
 
