@@ -37,9 +37,11 @@ vi.mock("./aggregates", async (importOriginal) => {
 import {
   applyLeaderboardExclusionAndRecompute,
   buildLeaderboardExclusionBucketNotWhere,
+  extendReviewExclusionWindowAndRecompute,
   getActiveLeaderboardExclusions,
   isBucketExcludedFromLeaderboard,
   isSessionExcludedFromLeaderboard,
+  isSubstantiallyOverlappingWindow,
   isWholeAccountExcludedFromLeaderboard,
   type LeaderboardExclusionRecord,
   revokeLeaderboardExclusionAndRecompute,
@@ -259,6 +261,90 @@ describe("leaderboard exclusions", () => {
         dates: [new Date("2026-03-31T16:00:00.000Z")],
       },
     );
+    expect(mocks.ageAllLeaderboardSnapshots).toHaveBeenCalledOnce();
+  });
+
+  it("identifies substantially overlapping anomaly windows without conflating distinct or tiny windows", () => {
+    const startA = new Date("2026-11-14T17:30:00.000Z");
+    const endA = new Date("2026-12-10T14:30:00.000Z");
+    const startB = new Date("2026-11-14T18:30:00.000Z");
+    const endB = new Date("2026-12-10T15:00:00.000Z");
+
+    // Expanding backfill / sibling split batches overlap heavily -> merge.
+    expect(isSubstantiallyOverlappingWindow(startA, endA, startA, endB)).toBe(
+      true,
+    );
+    expect(isSubstantiallyOverlappingWindow(startA, endA, startB, endA)).toBe(
+      true,
+    );
+
+    // Exact point match -> merge.
+    expect(
+      isSubstantiallyOverlappingWindow(startA, startA, startA, startA),
+    ).toBe(true);
+
+    // Disjoint days -> separate.
+    expect(
+      isSubstantiallyOverlappingWindow(
+        new Date("2026-12-09T10:00:00.000Z"),
+        new Date("2026-12-09T12:00:00.000Z"),
+        new Date("2026-12-10T10:00:00.000Z"),
+        new Date("2026-12-10T12:00:00.000Z"),
+      ),
+    ).toBe(false);
+
+    // Tiny localized spike inside a 26-day window -> separate.
+    expect(
+      isSubstantiallyOverlappingWindow(
+        startA,
+        endA,
+        new Date("2026-12-10T10:00:00.000Z"),
+        new Date("2026-12-10T11:00:00.000Z"),
+      ),
+    ).toBe(false);
+  });
+
+  it("widens an existing review exclusion in place when merged window expands", async () => {
+    const existingStart = new Date("2026-11-14T17:30:00.000Z");
+    const existingEnd = new Date("2026-12-10T14:30:00.000Z");
+    const expandedEnd = new Date("2026-12-10T15:00:00.000Z");
+
+    mocks.prisma.leaderboardExclusion.findMany.mockResolvedValueOnce([
+      {
+        id: "ex-10",
+        userId: "u1",
+        source: "dsh",
+        windowStart: existingStart,
+        windowEnd: existingEnd,
+        reviewId: "rev-1",
+        active: true,
+      },
+    ]);
+    mocks.prisma.leaderboardExclusion.update.mockResolvedValueOnce({
+      id: "ex-10",
+      userId: "u1",
+      source: "dsh",
+      windowStart: existingStart,
+      windowEnd: expandedEnd,
+      reviewId: "rev-1",
+      active: true,
+    });
+
+    const updated = await extendReviewExclusionWindowAndRecompute({
+      reviewId: "rev-1",
+      windowStart: existingStart,
+      windowEnd: expandedEnd,
+    });
+
+    expect(updated).toHaveLength(1);
+    expect(mocks.prisma.leaderboardExclusion.update).toHaveBeenCalledWith({
+      where: { id: "ex-10" },
+      data: {
+        windowStart: existingStart,
+        windowEnd: expandedEnd,
+      },
+    });
+    expect(mocks.recomputeLeaderboardUserDays).toHaveBeenCalledOnce();
     expect(mocks.ageAllLeaderboardSnapshots).toHaveBeenCalledOnce();
   });
 });

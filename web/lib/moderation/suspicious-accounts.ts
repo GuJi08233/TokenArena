@@ -135,7 +135,7 @@ export async function listSuspiciousAccounts(input: {
         r."userId" AS "userId",
         COUNT(*) FILTER (WHERE r."status" = 'quarantined')::bigint AS "quarantinedCount",
         COUNT(*) FILTER (WHERE r."status" = 'quarantined' AND r."consensusVerdict" = 'suspected_fraud')::bigint AS "fraudQuarantinedCount",
-        COUNT(*) FILTER (WHERE r."consensusVerdict" = 'suspected_fraud')::bigint AS "fraudFlaggedCount",
+        COUNT(*) FILTER (WHERE r."consensusVerdict" = 'suspected_fraud' AND r."status" <> 'approved')::bigint AS "fraudFlaggedCount",
         COUNT(*) FILTER (WHERE r."consensusVerdict" = 'parser_bug')::bigint AS "parserBugCount",
         COUNT(*) FILTER (WHERE r."status" = 'pending_review' AND r."archivedAt" IS NULL)::bigint AS "pendingReviewCount",
         COUNT(*)::bigint AS "totalReviewCount",

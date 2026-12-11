@@ -249,6 +249,12 @@ function ModerationReviewCard({
                   · {t("moderationQueue.source")}: {review.source}
                 </span>
               ) : null}
+              {explanation.metrics.deviceHostname ? (
+                <span>
+                  · {t("moderationQueue.device")}:{" "}
+                  {explanation.metrics.deviceHostname}
+                </span>
+              ) : null}
               {windowLabel ? (
                 <span>
                   · {t("moderationQueue.window")}: {windowLabel}

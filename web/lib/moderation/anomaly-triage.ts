@@ -1,4 +1,8 @@
-import { applyLeaderboardExclusionAndRecompute } from "@/lib/leaderboard/exclusions";
+import {
+  applyLeaderboardExclusionAndRecompute,
+  extendReviewExclusionWindowAndRecompute,
+  isSubstantiallyOverlappingWindow,
+} from "@/lib/leaderboard/exclusions";
 import { prisma } from "@/lib/prisma";
 import { getRuntimeSettings } from "@/lib/system-settings";
 import type { ingestRequestSchema } from "@/lib/usage/contracts";
@@ -29,6 +33,8 @@ export type SampleBucketFeature = {
 };
 
 export type UserTelemetryFeatures = {
+  deviceId: string;
+  deviceHostname: string;
   accountAgeDays: number;
   existingDeviceCount: number;
   prev14dDailyMedianTokens: number;
@@ -52,6 +58,11 @@ export type UserTelemetryFeatures = {
   zeroUncachedInputRatio: number;
   zeroInputHighOutputCount: number;
   crossDeviceExactDupCount: number;
+  crossDeviceExactDupRowCount: number;
+  crossDeviceExactDupDeviceCount: number;
+  crossDeviceExactDupSameHostnameCount: number;
+  crossDeviceExactDupSameHostnameDeviceCount: number;
+  crossDeviceExactDupOtherHostnameDeviceCount: number;
   medianIngestLagHours: number;
   impliedOutputTokensPerSec: number;
   bucketSlotOutputTokensPerSec: number;
@@ -188,6 +199,15 @@ type CountRow = {
   cnt: bigint | number | null;
 };
 
+type CrossDeviceDupSummaryRow = {
+  cnt: bigint | number | null;
+  distinctBucketCount?: bigint | number | null;
+  distinctDeviceCount?: bigint | number | null;
+  sameHostnameRowCount?: bigint | number | null;
+  sameHostnameDeviceCount?: bigint | number | null;
+  otherHostnameDeviceCount?: bigint | number | null;
+};
+
 export async function extractUserTelemetryFeatures(
   userId: string,
   payload: IngestAnomalyPayload,
@@ -290,13 +310,49 @@ export async function extractUserTelemetryFeatures(
   const historyStart = new Date(nowMs - 14 * MS_PER_DAY);
   const historyIngestCutoff = new Date(nowMs - MS_PER_DAY);
 
+  const sources = Array.from(sourceSet);
+  const currentHostname = payload.device.hostname.trim();
+
   const dupTuples = buckets
-    .filter((b) => b.totalTokens > 0)
+    .map((b) => {
+      const cacheCreation = b.cacheCreationTokens ?? 0;
+      const derivedTotal =
+        BigInt(b.inputTokens) +
+        BigInt(b.outputTokens) +
+        BigInt(b.reasoningTokens) +
+        BigInt(b.cachedTokens) +
+        BigInt(cacheCreation);
+      return { bucket: b, cacheCreation, derivedTotal };
+    })
+    .filter((item) => item.derivedTotal > BigInt(0))
     .slice(0, 100)
     .map(
-      (b) =>
-        Prisma.sql`(${b.source}::text, ${b.model}::text, ${new Date(b.bucketStart)}::timestamp(3), ${BigInt(b.totalTokens)}::bigint)`,
+      ({ bucket: b, cacheCreation, derivedTotal }) =>
+        Prisma.sql`(
+          ${b.source}::text,
+          ${b.model}::text,
+          ${new Date(b.bucketStart)}::timestamp(3),
+          ${BigInt(b.inputTokens)}::bigint,
+          ${BigInt(b.outputTokens)}::bigint,
+          ${BigInt(b.reasoningTokens)}::bigint,
+          ${BigInt(b.cachedTokens)}::bigint,
+          ${BigInt(cacheCreation)}::bigint,
+          ${derivedTotal}::bigint
+        )`,
     );
+
+  // Only exclude the current device + source(s) within the submitted window so
+  // a wide multi-week backfill on one tool never wipes out the user's prior
+  // 14-day baseline from other tools or devices.
+  const excludeCurrentBatchWindowSql =
+    windowStartDate && windowEndDate && sources.length > 0
+      ? Prisma.sql`AND NOT (
+          b."deviceId" = ${payload.device.deviceId}
+          AND b."source" IN (${Prisma.join(sources)})
+          AND b."bucketStart" >= ${windowStartDate}
+          AND b."bucketStart" <= ${windowEndDate}
+        )`
+      : Prisma.empty;
 
   const [accountRows, dailyRows, normalBucketRows, crossDeviceDupRows] =
     await Promise.all([
@@ -315,11 +371,7 @@ export async function extractUserTelemetryFeatures(
           AND b."bucketStart" >= ${historyStart}
           AND b."bucketStart" < ${historyEnd}
           AND b."createdAt" < ${historyIngestCutoff}
-          ${
-            windowStartDate && windowEndDate
-              ? Prisma.sql`AND NOT (b."bucketStart" >= ${windowStartDate} AND b."bucketStart" <= ${windowEndDate})`
-              : Prisma.empty
-          }
+          ${excludeCurrentBatchWindowSql}
         GROUP BY DATE_TRUNC('day', b."bucketStart")
       `),
       prisma.$queryRaw<CountRow[]>(Prisma.sql`
@@ -332,21 +384,64 @@ export async function extractUserTelemetryFeatures(
           AND b."totalTokens" > 0
           AND b."totalTokens" < 20000000
           AND (b."outputTokens" + b."reasoningTokens") < 2000000
-          ${
-            windowStartDate && windowEndDate
-              ? Prisma.sql`AND NOT (b."bucketStart" >= ${windowStartDate} AND b."bucketStart" <= ${windowEndDate})`
-              : Prisma.empty
-          }
+          ${excludeCurrentBatchWindowSql}
       `),
       dupTuples.length > 0
-        ? prisma.$queryRaw<CountRow[]>(Prisma.sql`
-            SELECT COUNT(*)::bigint AS "cnt"
+        ? prisma.$queryRaw<CrossDeviceDupSummaryRow[]>(Prisma.sql`
+            SELECT
+              COUNT(*)::bigint AS "cnt",
+              COUNT(DISTINCT ROW(
+                b."source",
+                b."model",
+                b."bucketStart",
+                b."inputTokens",
+                b."outputTokens",
+                b."reasoningTokens",
+                b."cachedTokens",
+                b."cacheCreationTokens",
+                b."totalTokens"
+              )::text)::bigint AS "distinctBucketCount",
+              COUNT(DISTINCT b."deviceId")::bigint AS "distinctDeviceCount",
+              COUNT(*) FILTER (
+                WHERE LOWER(BTRIM(COALESCE(d."hostname", ''))) = LOWER(BTRIM(${currentHostname}::text))
+                  AND BTRIM(${currentHostname}::text) <> ''
+              )::bigint AS "sameHostnameRowCount",
+              COUNT(DISTINCT b."deviceId") FILTER (
+                WHERE LOWER(BTRIM(COALESCE(d."hostname", ''))) = LOWER(BTRIM(${currentHostname}::text))
+                  AND BTRIM(${currentHostname}::text) <> ''
+              )::bigint AS "sameHostnameDeviceCount",
+              COUNT(DISTINCT b."deviceId") FILTER (
+                WHERE LOWER(BTRIM(COALESCE(d."hostname", ''))) <> LOWER(BTRIM(${currentHostname}::text))
+                  OR BTRIM(${currentHostname}::text) = ''
+              )::bigint AS "otherHostnameDeviceCount"
             FROM "UsageBucket" b
+            LEFT JOIN "Device" d
+              ON d."userId" = b."userId"
+             AND d."deviceId" = b."deviceId"
             WHERE b."userId" = ${userId}
               AND b."deviceId" <> ${payload.device.deviceId}
-              AND (b."source", b."model", b."bucketStart", b."totalTokens") IN (${Prisma.join(dupTuples)})
+              AND (
+                b."source",
+                b."model",
+                b."bucketStart",
+                b."inputTokens",
+                b."outputTokens",
+                b."reasoningTokens",
+                b."cachedTokens",
+                b."cacheCreationTokens",
+                b."totalTokens"
+              ) IN (${Prisma.join(dupTuples)})
           `)
-        : Promise.resolve([{ cnt: BigInt(0) }] as CountRow[]),
+        : Promise.resolve([
+            {
+              cnt: BigInt(0),
+              distinctBucketCount: BigInt(0),
+              distinctDeviceCount: BigInt(0),
+              sameHostnameRowCount: BigInt(0),
+              sameHostnameDeviceCount: BigInt(0),
+              otherHostnameDeviceCount: BigInt(0),
+            },
+          ] as CrossDeviceDupSummaryRow[]),
     ]);
 
   const accountAgeDays = round2(Number(accountRows[0]?.accountAgeDays ?? 0));
@@ -369,7 +464,35 @@ export async function extractUserTelemetryFeatures(
   );
   const prev14dDailyMedianTokens = Math.round(median(prevDailyTotals));
   const otherRecentNormalBucketCount = Number(normalBucketRows[0]?.cnt ?? 0);
-  const crossDeviceExactDupCount = Number(crossDeviceDupRows[0]?.cnt ?? 0);
+  const dupRow = crossDeviceDupRows[0];
+  const crossDeviceExactDupRowCount = Number(dupRow?.cnt ?? 0);
+  const crossDeviceExactDupCount =
+    dupRow?.distinctBucketCount !== undefined &&
+    dupRow.distinctBucketCount !== null
+      ? Number(dupRow.distinctBucketCount)
+      : crossDeviceExactDupRowCount;
+  const crossDeviceExactDupDeviceCount =
+    dupRow?.distinctDeviceCount !== undefined &&
+    dupRow.distinctDeviceCount !== null
+      ? Number(dupRow.distinctDeviceCount)
+      : crossDeviceExactDupCount > 0
+        ? 1
+        : 0;
+  const crossDeviceExactDupSameHostnameCount = Number(
+    dupRow?.sameHostnameRowCount ?? 0,
+  );
+  const crossDeviceExactDupSameHostnameDeviceCount = Number(
+    dupRow?.sameHostnameDeviceCount ?? 0,
+  );
+  const crossDeviceExactDupOtherHostnameDeviceCount =
+    dupRow?.otherHostnameDeviceCount !== undefined &&
+    dupRow.otherHostnameDeviceCount !== null
+      ? Number(dupRow.otherHostnameDeviceCount)
+      : Math.max(
+          0,
+          crossDeviceExactDupDeviceCount -
+            crossDeviceExactDupSameHostnameDeviceCount,
+        );
 
   const parsedSessions = sessions.map((s) => ({
     firstMessageAt: new Date(s.firstMessageAt),
@@ -451,6 +574,8 @@ export async function extractUserTelemetryFeatures(
     }));
 
   return {
+    deviceId: payload.device.deviceId,
+    deviceHostname: currentHostname,
     accountAgeDays,
     existingDeviceCount,
     prev14dDailyMedianTokens,
@@ -464,7 +589,7 @@ export async function extractUserTelemetryFeatures(
     batchReasoningTokens,
     batchCachedTokens,
     batchCacheCreationTokens,
-    sources: Array.from(sourceSet),
+    sources,
     models: Array.from(modelSet).slice(0, 10),
     windowStart: windowStartDate?.toISOString() ?? null,
     windowEnd: windowEndDate?.toISOString() ?? null,
@@ -474,6 +599,11 @@ export async function extractUserTelemetryFeatures(
     zeroUncachedInputRatio,
     zeroInputHighOutputCount,
     crossDeviceExactDupCount,
+    crossDeviceExactDupRowCount,
+    crossDeviceExactDupDeviceCount,
+    crossDeviceExactDupSameHostnameCount,
+    crossDeviceExactDupSameHostnameDeviceCount,
+    crossDeviceExactDupOtherHostnameDeviceCount,
     medianIngestLagHours: round2(median(ingestLagHours)),
     impliedOutputTokensPerSec,
     bucketSlotOutputTokensPerSec,
@@ -521,7 +651,18 @@ export function detectHardAutoQuarantineReason(
     | "batchReasoningTokens"
     | "crossDeviceExactDupCount"
     | "bucketSlotOutputTokensPerSec"
-  >,
+  > &
+    Partial<
+      Pick<
+        UserTelemetryFeatures,
+        | "crossDeviceExactDupDeviceCount"
+        | "crossDeviceExactDupOtherHostnameDeviceCount"
+        | "exactMillionRoundRatio"
+        | "identicalBucketValueRatio"
+        | "zeroInputHighOutputCount"
+        | "outputToInputRatio"
+      >
+    >,
 ): string | null {
   const generationTokens =
     features.batchOutputTokens + features.batchReasoningTokens;
@@ -535,7 +676,29 @@ export function detectHardAutoQuarantineReason(
   }
 
   if (features.crossDeviceExactDupCount >= 3) {
-    return "cross_device_exact_dup";
+    const otherDevices = features.crossDeviceExactDupDeviceCount ?? 0;
+    const otherHostnameDevices =
+      features.crossDeviceExactDupOtherHostnameDeviceCount ?? 0;
+    const hasSyntheticRedFlag =
+      (features.exactMillionRoundRatio ?? 0) >= 0.5 ||
+      (features.identicalBucketValueRatio ?? 0) >= 0.5 ||
+      (features.zeroInputHighOutputCount ?? 0) >= 3 ||
+      ((features.outputToInputRatio ?? 0) > 1.0 &&
+        generationTokens >= 1_000_000);
+
+    // Exact cross-device bucket copies are deduplicated automatically on
+    // leaderboards, so container rebuilds or one-time machine migrations
+    // (1–2 overlapping devices, especially sharing hostname like `localhost`)
+    // should not blindly wipe out the user's entire source window. Reserve
+    // deterministic hard auto-quarantine for unmistakable multi-device cloning
+    // farms or synthetic replay payloads.
+    const isMultiHostCloningFarm =
+      otherDevices >= 3 && otherHostnameDevices >= 2;
+    const isExtremeCloningFarm = otherDevices >= 5;
+
+    if (isMultiHostCloningFarm || isExtremeCloningFarm || hasSyntheticRedFlag) {
+      return "cross_device_exact_dup";
+    }
   }
 
   if (
@@ -771,13 +934,48 @@ export async function evaluateIngestAnomalyInBackground(
       ? `${trigger.reason},${hardAutoQuarantineReason}`
       : trigger.reason;
 
-    const canDeduplicate =
+    const canUpdateExisting =
       Boolean(scope.windowStart && scope.windowEnd) &&
-      typeof prisma.usageAnomalyReview?.findFirst === "function" &&
       typeof prisma.usageAnomalyReview?.update === "function";
 
-    const existingActiveReview = canDeduplicate
-      ? await prisma.usageAnomalyReview.findFirst({
+    type ExistingActiveReviewRow = {
+      id: string;
+      status: UsageAnomalyReviewStatus;
+      windowStart?: Date | null;
+      windowEnd?: Date | null;
+    };
+
+    let existingActiveReview: ExistingActiveReviewRow | null = null;
+    if (canUpdateExisting && scope.windowStart && scope.windowEnd) {
+      if (typeof prisma.usageAnomalyReview?.findMany === "function") {
+        const overlappingCandidates = await prisma.usageAnomalyReview.findMany({
+          where: {
+            userId,
+            source: scope.source,
+            archivedAt: null,
+            windowStart: { lte: scope.windowEnd },
+            windowEnd: { gte: scope.windowStart },
+          },
+          orderBy: { createdAt: "desc" },
+          take: 20,
+          select: {
+            id: true,
+            status: true,
+            windowStart: true,
+            windowEnd: true,
+          },
+        });
+        existingActiveReview =
+          overlappingCandidates.find((candidate) =>
+            isSubstantiallyOverlappingWindow(
+              candidate.windowStart,
+              candidate.windowEnd,
+              scope.windowStart,
+              scope.windowEnd,
+            ),
+          ) ?? null;
+      } else if (typeof prisma.usageAnomalyReview?.findFirst === "function") {
+        existingActiveReview = await prisma.usageAnomalyReview.findFirst({
           where: {
             userId,
             source: scope.source,
@@ -786,11 +984,14 @@ export async function evaluateIngestAnomalyInBackground(
             archivedAt: null,
           },
           orderBy: { createdAt: "desc" },
-        })
-      : null;
+        });
+      }
+    }
 
     let reviewId: string;
     let shouldApplyExclusion = shouldExclude;
+    let exclusionWindowStart = scope.windowStart;
+    let exclusionWindowEnd = scope.windowEnd;
 
     if (existingActiveReview) {
       const finalStatus: UsageAnomalyReviewStatus =
@@ -801,10 +1002,45 @@ export async function evaluateIngestAnomalyInBackground(
           : autoArchive
             ? new Date()
             : null;
+      const shouldWidenExisting =
+        existingActiveReview.status !== "quarantined" || shouldExclude;
+      const mergedWindowStart =
+        shouldWidenExisting &&
+        existingActiveReview.windowStart &&
+        scope.windowStart
+          ? new Date(
+              Math.min(
+                existingActiveReview.windowStart.getTime(),
+                scope.windowStart.getTime(),
+              ),
+            )
+          : (existingActiveReview.windowStart ?? scope.windowStart ?? null);
+      const mergedWindowEnd =
+        shouldWidenExisting && existingActiveReview.windowEnd && scope.windowEnd
+          ? new Date(
+              Math.max(
+                existingActiveReview.windowEnd.getTime(),
+                scope.windowEnd.getTime(),
+              ),
+            )
+          : (existingActiveReview.windowEnd ?? scope.windowEnd ?? null);
+      const windowExpanded = Boolean(
+        shouldWidenExisting &&
+          mergedWindowStart &&
+          mergedWindowEnd &&
+          existingActiveReview.windowStart &&
+          existingActiveReview.windowEnd &&
+          (mergedWindowStart.getTime() <
+            existingActiveReview.windowStart.getTime() ||
+            mergedWindowEnd.getTime() >
+              existingActiveReview.windowEnd.getTime()),
+      );
 
       const updated = await prisma.usageAnomalyReview.update({
         where: { id: existingActiveReview.id },
         data: {
+          ...(mergedWindowStart ? { windowStart: mergedWindowStart } : {}),
+          ...(mergedWindowEnd ? { windowEnd: mergedWindowEnd } : {}),
           triggeredReason,
           status: finalStatus,
           consensusVerdict: consensus.consensusVerdict,
@@ -818,8 +1054,24 @@ export async function evaluateIngestAnomalyInBackground(
         },
       });
       reviewId = updated.id;
+      exclusionWindowStart = mergedWindowStart;
+      exclusionWindowEnd = mergedWindowEnd;
       shouldApplyExclusion =
         shouldExclude && existingActiveReview.status !== "quarantined";
+
+      if (
+        existingActiveReview.status === "quarantined" &&
+        shouldExclude &&
+        windowExpanded &&
+        mergedWindowStart &&
+        mergedWindowEnd
+      ) {
+        await extendReviewExclusionWindowAndRecompute({
+          reviewId,
+          windowStart: mergedWindowStart,
+          windowEnd: mergedWindowEnd,
+        });
+      }
     } else {
       const review = await prisma.usageAnomalyReview.create({
         data: {
@@ -846,8 +1098,8 @@ export async function evaluateIngestAnomalyInBackground(
       await applyLeaderboardExclusionAndRecompute({
         userId,
         source: scope.source,
-        windowStart: scope.windowStart,
-        windowEnd: scope.windowEnd,
+        windowStart: exclusionWindowStart,
+        windowEnd: exclusionWindowEnd,
         reason: `Auto-quarantined (${consensus.consensusVerdict}): ${triggeredReason}`,
         reviewId,
         createdById: null,

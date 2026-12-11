@@ -392,6 +392,62 @@ describe("recomputeLeaderboardUserDays", () => {
     expect(stmt.values).toEqual(expect.arrayContaining([3600, 2, 32, 13]));
   });
 
+  it("deduplicates exact cross-device bucket copies so container/migration re-uploads count once", async () => {
+    const day = new Date("2026-12-09T05:30:00.000Z");
+    const db = createMockDb({
+      usageBucket: {
+        findMany: vi.fn().mockResolvedValue([
+          {
+            deviceId: "localhost-7e3c72e1",
+            source: "dsh",
+            model: "gpt-6-luna",
+            bucketStart: day,
+            inputTokens: BigInt(396),
+            outputTokens: BigInt(12_932),
+            reasoningTokens: BigInt(0),
+            cachedTokens: BigInt(80_223_194),
+            cacheCreationTokens: BigInt(60_879),
+            totalTokens: BigInt(80_297_401),
+          },
+          {
+            deviceId: "localhost-c82d56c5",
+            source: "dsh",
+            model: "gpt-6-luna",
+            bucketStart: day,
+            inputTokens: BigInt(396),
+            outputTokens: BigInt(12_932),
+            reasoningTokens: BigInt(0),
+            cachedTokens: BigInt(80_223_194),
+            cacheCreationTokens: BigInt(60_879),
+            totalTokens: BigInt(80_297_401),
+          },
+          {
+            deviceId: "aventurine",
+            source: "dsh",
+            model: "rina-codex/gpt-6-luna",
+            bucketStart: day,
+            inputTokens: BigInt(1_000),
+            outputTokens: BigInt(5_000),
+            reasoningTokens: BigInt(0),
+            cachedTokens: BigInt(10_000_000),
+            cacheCreationTokens: BigInt(4_000),
+            totalTokens: BigInt(10_010_000),
+          },
+        ]),
+      },
+    });
+
+    await recomputeLeaderboardUserDays(db, {
+      userId: "user-1",
+      dates: [day],
+    });
+
+    const stmt = rawUpsert(db);
+    // 80,297,401 (counted once, not twice) + 10,010,000 = 90,307,401
+    expect(stmt.values).toContain(BigInt(90_307_401));
+    expect(stmt.values).not.toContain(BigInt(170_604_802));
+  });
+
   it("uses one bulk deleteMany for all zeroed dates and one bulk upsert for active dates", async () => {
     const dateWithData = new Date("2026-03-28T00:00:00.000Z");
     const dateWithoutData1 = new Date("2026-03-29T00:00:00.000Z");

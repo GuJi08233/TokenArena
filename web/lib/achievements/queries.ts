@@ -24,6 +24,7 @@ import { formatDateInput } from "@/lib/usage/format";
 import { getUsagePreference } from "@/lib/usage/preferences";
 import {
   computeMergedActiveSeconds,
+  dedupeCrossDeviceBuckets,
   dedupeCrossDeviceSessions,
   MAX_DAILY_ACTIVE_SECONDS,
 } from "@/lib/usage/session-metrics";
@@ -226,8 +227,10 @@ export function buildAllTimeMetrics(input: {
   let totalTokens = 0;
   let totalActiveSeconds = 0;
   let totalEstimatedCostUsd = 0;
-  const eligibleBuckets = input.buckets.filter((bucket) =>
-    isLeaderboardEligibleSource(bucket.source),
+  const eligibleBuckets = dedupeCrossDeviceBuckets(
+    input.buckets.filter((bucket) =>
+      isLeaderboardEligibleSource(bucket.source),
+    ),
   );
   const eligibleSessions = dedupeCrossDeviceSessions(
     input.sessions.filter(

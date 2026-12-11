@@ -1492,6 +1492,7 @@
       "maxProb": "最高隔离概率 {prob}%",
       "reason": "为什么会触发检查",
       "source": "工具来源",
+      "device": "上报设备",
       "window": "数据时段",
       "modelBreakdown": "各 AI 模型意见",
       "analysisTitle": "系统排查要点（为什么这么判）",
@@ -1536,7 +1537,10 @@
         "batch_total_tokens_ge_50m": "单次上报总量 ≥ 5000 万 Token",
         "bucket_generation_tokens_ge_5m": "单个 30 分钟窗口输出 ≥ 500 万 Token",
         "zero_input_high_output_ge_3": "多次出现 0 输入却有大量输出",
-        "batch_bucket_count_ge_30": "单次同步 ≥ 30 个时段（常见于历史补录）"
+        "batch_bucket_count_ge_30": "单次同步 ≥ 30 个时段（常见于历史补录）",
+        "cross_device_exact_dup": "触发跨设备重复硬拦截（多端克隆刷量）",
+        "massive_zero_output_cache": "触发超大规模纯缓存硬拦截（0 输入且几乎 0 输出）",
+        "extreme_sustained_generation": "触发极端持续生成速率硬拦截（>5,000 tok/s）"
       },
       "metrics": {
         "batchTotal": "本批总量",
@@ -1552,6 +1556,8 @@
       "modelFailed": "调用失败",
       "signals": {
         "cross_device_dup": "检测到 {count} 条与其他设备一模一样的时段记录，疑似跨设备克隆刷量。",
+        "cross_device_dup_same_host": "检测到 {count} 条与同主机名（{hostname}）其他设备 ID 相同的时段记录（涉及 {devices} 个旧设备），常见于容器重建或重装导致的重复同步（排行榜已自动去重）。",
+        "cross_device_dup_migration": "检测到 {count} 条与另 1 台设备完全相同的时段记录，可能是换机迁移历史日志所致（排行榜已自动去重），建议结合设备列表确认。",
         "impossible_speed": "折算输出速度约 {speed} tok/s，已远超正常并发极限（通常 5–1,500 tok/s）。",
         "identical_buckets": "约 {pct}% 的时段 Token 数值完全雷同，疑似复制粘贴批量构造。",
         "zero_input_high_output": "有 {count} 个时段输入为 0 却产生大量输出，不符合真实模型对话特征。",

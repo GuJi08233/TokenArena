@@ -4,6 +4,7 @@ import { toUtcTimestampLiteral } from "@/lib/sql-timestamp";
 import { countToPgInteger, tokenCountToBigInt } from "@/lib/token-counts";
 import {
   computeMergedActiveSeconds,
+  dedupeCrossDeviceBuckets,
   dedupeCrossDeviceSessions,
   MAX_DAILY_ACTIVE_SECONDS,
 } from "@/lib/usage/session-metrics";
@@ -259,7 +260,9 @@ export async function recomputeLeaderboardUserDays(
             }),
       },
       select: {
+        deviceId: true,
         source: true,
+        model: true,
         bucketStart: true,
         inputTokens: true,
         outputTokens: true,
@@ -323,11 +326,12 @@ export async function recomputeLeaderboardUserDays(
         )
       : rawSessions;
 
+  const dedupedBuckets = dedupeCrossDeviceBuckets(buckets);
   const dedupedSessions = dedupeCrossDeviceSessions(sessions);
   const rows = new Map<string, LeaderboardAccumulator>();
   const sessionsByDay = new Map<string, typeof dedupedSessions>();
 
-  for (const bucket of buckets) {
+  for (const bucket of dedupedBuckets) {
     const row = ensureAccumulator(rows, bucket.bucketStart);
     row.inputTokens += tokenCountToBigInt(bucket.inputTokens);
     row.outputTokens += tokenCountToBigInt(bucket.outputTokens);

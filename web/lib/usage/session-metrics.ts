@@ -9,6 +9,19 @@ export type CrossDeviceSessionLike = {
   lastMessageAt?: Date | string | null;
 };
 
+export type CrossDeviceBucketLike = {
+  deviceId?: string | null;
+  source?: string | null;
+  model?: string | null;
+  bucketStart: Date | string;
+  inputTokens: bigint | number;
+  outputTokens: bigint | number;
+  reasoningTokens?: bigint | number | null;
+  cachedTokens: bigint | number;
+  cacheCreationTokens?: bigint | number | null;
+  totalTokens: bigint | number;
+};
+
 export type ActiveSpanSessionLike = {
   firstMessageAt: Date | string;
   lastMessageAt?: Date | string | null;
@@ -88,6 +101,84 @@ export function dedupeCrossDeviceSessions<T extends CrossDeviceSessionLike>(
 
     if (isRicherSession(session, result[existingIndex])) {
       result[existingIndex] = session;
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Collapse exact-duplicate usage buckets uploaded from multiple `deviceId`s for
+ * the same user (for example, ephemeral containers or machine migrations
+ * re-uploading the same local log directory under a new UUID).
+ *
+ * Rows from the same `deviceId` (e.g., two distinct projects with identical
+ * small counts in the same 30-minute slot) are preserved by keeping the single
+ * device with the highest multiplicity for each exact signature. Rows missing
+ * `deviceId`, `source`, `model`, or a valid `bucketStart` are preserved
+ * untouched.
+ */
+export function dedupeCrossDeviceBuckets<T extends CrossDeviceBucketLike>(
+  buckets: readonly T[],
+): T[] {
+  if (buckets.length <= 1) {
+    return [...buckets];
+  }
+
+  const keys = new Array<string | null>(buckets.length).fill(null);
+  const deviceIds = new Array<string | null>(buckets.length).fill(null);
+  const countsBySig = new Map<string, Map<string, number>>();
+  const winnerBySig = new Map<string, { deviceId: string; count: number }>();
+
+  for (let i = 0; i < buckets.length; i += 1) {
+    const bucket = buckets[i];
+    const deviceId = bucket.deviceId?.trim();
+    const source = bucket.source?.trim();
+    const model = bucket.model?.trim();
+    const startMs = toTimestampMs(bucket.bucketStart);
+    if (!deviceId || !source || !model || startMs === null) {
+      continue;
+    }
+
+    const sig = [
+      source,
+      model,
+      String(startMs),
+      toTokenBigInt(bucket.inputTokens).toString(),
+      toTokenBigInt(bucket.outputTokens).toString(),
+      toTokenBigInt(bucket.reasoningTokens).toString(),
+      toTokenBigInt(bucket.cachedTokens).toString(),
+      toTokenBigInt(bucket.cacheCreationTokens).toString(),
+      toTokenBigInt(bucket.totalTokens).toString(),
+    ].join("\0");
+
+    keys[i] = sig;
+    deviceIds[i] = deviceId;
+
+    let perDevice = countsBySig.get(sig);
+    if (!perDevice) {
+      perDevice = new Map<string, number>();
+      countsBySig.set(sig, perDevice);
+    }
+    const nextCount = (perDevice.get(deviceId) ?? 0) + 1;
+    perDevice.set(deviceId, nextCount);
+
+    const winner = winnerBySig.get(sig);
+    if (!winner || nextCount > winner.count) {
+      winnerBySig.set(sig, { deviceId, count: nextCount });
+    }
+  }
+
+  const result: T[] = [];
+  for (let i = 0; i < buckets.length; i += 1) {
+    const sig = keys[i];
+    if (sig === null) {
+      result.push(buckets[i]);
+      continue;
+    }
+    const winner = winnerBySig.get(sig);
+    if (!winner || deviceIds[i] === winner.deviceId) {
+      result.push(buckets[i]);
     }
   }
 

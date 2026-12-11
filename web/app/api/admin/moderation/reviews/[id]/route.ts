@@ -3,6 +3,7 @@ import { z } from "zod";
 import { requireAdminApiSession } from "@/lib/admin-auth";
 import {
   applyLeaderboardExclusionAndRecompute,
+  isSubstantiallyOverlappingWindow,
   revokeLeaderboardExclusionAndRecompute,
 } from "@/lib/leaderboard/exclusions";
 import { prisma } from "@/lib/prisma";
@@ -145,16 +146,85 @@ export async function POST(request: Request, context: RouteContext) {
     include: userInclude,
   });
 
-  const activeReviewExclusions = await prisma.leaderboardExclusion.findMany({
+  const activeUserExclusions = await prisma.leaderboardExclusion.findMany({
     where: {
-      reviewId: existing.id,
+      userId: existing.userId,
       active: true,
     },
-    select: { id: true },
+    select: {
+      id: true,
+      reviewId: true,
+      source: true,
+      windowStart: true,
+      windowEnd: true,
+    },
   });
 
-  for (const exclusion of activeReviewExclusions) {
+  const exclusionsToRevoke = activeUserExclusions.filter(
+    (exclusion) =>
+      exclusion.reviewId === existing.id ||
+      (existing.windowStart !== null &&
+        existing.windowEnd !== null &&
+        exclusion.source === existing.source &&
+        exclusion.windowStart !== null &&
+        exclusion.windowEnd !== null &&
+        isSubstantiallyOverlappingWindow(
+          exclusion.windowStart,
+          exclusion.windowEnd,
+          existing.windowStart,
+          existing.windowEnd,
+        )),
+  );
+
+  for (const exclusion of exclusionsToRevoke) {
     await revokeLeaderboardExclusionAndRecompute(exclusion.id);
+  }
+
+  if (
+    existing.windowStart !== null &&
+    existing.windowEnd !== null &&
+    typeof prisma.usageAnomalyReview.findMany === "function" &&
+    typeof prisma.usageAnomalyReview.updateMany === "function"
+  ) {
+    const siblingCandidates = await prisma.usageAnomalyReview.findMany({
+      where: {
+        id: { not: existing.id },
+        userId: existing.userId,
+        source: existing.source,
+        status: "quarantined",
+        archivedAt: null,
+        windowStart: { lte: existing.windowEnd },
+        windowEnd: { gte: existing.windowStart },
+      },
+      select: {
+        id: true,
+        windowStart: true,
+        windowEnd: true,
+      },
+    });
+    const siblingIds = siblingCandidates
+      .filter((candidate) =>
+        isSubstantiallyOverlappingWindow(
+          candidate.windowStart,
+          candidate.windowEnd,
+          existing.windowStart,
+          existing.windowEnd,
+        ),
+      )
+      .map((candidate) => candidate.id);
+
+    if (siblingIds.length > 0) {
+      await prisma.usageAnomalyReview.updateMany({
+        where: { id: { in: siblingIds } },
+        data: {
+          status: "approved",
+          reviewedById: auth.session.user.id,
+          reviewedAt: now,
+          reviewNote: note ?? `Approved with overlapping review ${existing.id}`,
+          archivedAt: now,
+        },
+      });
+    }
   }
 
   return NextResponse.json({ review: updated }, { headers: NO_STORE_HEADERS });

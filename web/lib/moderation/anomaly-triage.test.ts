@@ -4,6 +4,7 @@ const mocks = vi.hoisted(() => ({
   getRuntimeSettings: vi.fn(),
   evaluateWithDecisionModels: vi.fn(),
   applyLeaderboardExclusionAndRecompute: vi.fn(),
+  extendReviewExclusionWindowAndRecompute: vi.fn(),
   prisma: {
     $queryRaw: vi.fn(),
     leaderboardExclusion: {
@@ -12,6 +13,7 @@ const mocks = vi.hoisted(() => ({
     usageAnomalyReview: {
       create: vi.fn(),
       findFirst: vi.fn(),
+      findMany: vi.fn(),
       update: vi.fn(),
       count: vi.fn(),
     },
@@ -26,10 +28,17 @@ vi.mock("./decision-client", () => ({
   evaluateWithDecisionModels: mocks.evaluateWithDecisionModels,
 }));
 
-vi.mock("@/lib/leaderboard/exclusions", () => ({
-  applyLeaderboardExclusionAndRecompute:
-    mocks.applyLeaderboardExclusionAndRecompute,
-}));
+vi.mock("@/lib/leaderboard/exclusions", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("@/lib/leaderboard/exclusions")>();
+  return {
+    ...actual,
+    applyLeaderboardExclusionAndRecompute:
+      mocks.applyLeaderboardExclusionAndRecompute,
+    extendReviewExclusionWindowAndRecompute:
+      mocks.extendReviewExclusionWindowAndRecompute,
+  };
+});
 
 vi.mock("@/lib/prisma", () => ({
   prisma: mocks.prisma,
@@ -91,6 +100,7 @@ describe("anomaly-triage", () => {
     mocks.prisma.leaderboardExclusion.findFirst.mockResolvedValue(null);
     mocks.prisma.usageAnomalyReview.count.mockResolvedValue(0);
     mocks.prisma.usageAnomalyReview.findFirst.mockResolvedValue(null);
+    mocks.prisma.usageAnomalyReview.findMany.mockResolvedValue([]);
     mocks.prisma.usageAnomalyReview.create.mockResolvedValue({
       id: "review-1",
     });
@@ -346,6 +356,91 @@ describe("anomaly-triage", () => {
 
       expect(features.identicalBucketValueRatio).toBe(0);
     });
+
+    it("scopes prior-history exclusion to current device/source and captures rich cross-device dup metadata", async () => {
+      mocks.prisma.$queryRaw.mockReset();
+      mocks.prisma.$queryRaw
+        .mockResolvedValueOnce([
+          { accountAgeDays: 5.98, existingDeviceCount: 12 },
+        ])
+        .mockResolvedValueOnce([
+          { dailyTotal: BigInt(300_000_000) },
+          { dailyTotal: BigInt(280_000_000) },
+          { dailyTotal: BigInt(310_000_000) },
+          { dailyTotal: BigInt(295_000_000) },
+          { dailyTotal: BigInt(305_000_000) },
+        ])
+        .mockResolvedValueOnce([{ cnt: BigInt(1154) }])
+        .mockResolvedValueOnce([
+          {
+            cnt: BigInt(46),
+            distinctBucketCount: BigInt(46),
+            distinctDeviceCount: BigInt(1),
+            sameHostnameRowCount: BigInt(46),
+            sameHostnameDeviceCount: BigInt(1),
+            otherHostnameDeviceCount: BigInt(0),
+          },
+        ]);
+
+      const payload = makePayload({
+        device: {
+          deviceId: "c82d56c5-88b6-4908-ab92-a4fd6e622e62",
+          hostname: "localhost",
+        },
+        buckets: [
+          makeBucket({
+            source: "dsh",
+            model: "gpt-6-luna",
+            bucketStart: "2026-11-14T17:30:00.000Z",
+            inputTokens: 396,
+            outputTokens: 12_932,
+            cachedTokens: 80_223_194,
+            cacheCreationTokens: 60_879,
+            totalTokens: 80_297_401,
+          }),
+          makeBucket({
+            source: "dsh",
+            model: "gpt-6-luna",
+            bucketStart: "2026-12-10T15:00:00.000Z",
+            inputTokens: 321,
+            outputTokens: 16_409,
+            cachedTokens: 72_874_568,
+            cacheCreationTokens: 101_875,
+            totalTokens: 72_993_173,
+          }),
+        ],
+      });
+
+      const features = await extractUserTelemetryFeatures(
+        "user-rina",
+        payload,
+        new Date("2026-12-11T08:20:16.000Z"),
+      );
+
+      // History queries must scope window exclusion to the current device + source
+      // so wide backfills do not wipe out prior normal activity on other tools/devices.
+      const dailyQuery = mocks.prisma.$queryRaw.mock.calls[1]?.[0] as {
+        sql: string;
+      };
+      const normalQuery = mocks.prisma.$queryRaw.mock.calls[2]?.[0] as {
+        sql: string;
+      };
+      expect(dailyQuery.sql).toContain('b."deviceId" =');
+      expect(dailyQuery.sql).toContain('b."source" IN');
+      expect(normalQuery.sql).toContain('b."deviceId" =');
+      expect(normalQuery.sql).toContain('b."source" IN');
+
+      expect(features.deviceId).toBe("c82d56c5-88b6-4908-ab92-a4fd6e622e62");
+      expect(features.deviceHostname).toBe("localhost");
+      expect(features.prev14dActiveDays).toBe(5);
+      expect(features.otherRecentNormalBucketCount).toBe(1154);
+      expect(features.crossDeviceExactDupCount).toBe(46);
+      expect(features.crossDeviceExactDupRowCount).toBe(46);
+      expect(features.crossDeviceExactDupDeviceCount).toBe(1);
+      expect(features.crossDeviceExactDupSameHostnameCount).toBe(46);
+      expect(features.crossDeviceExactDupSameHostnameDeviceCount).toBe(1);
+      expect(features.crossDeviceExactDupOtherHostnameDeviceCount).toBe(0);
+    });
   });
 
   describe("evaluateIngestAnomalyInBackground", () => {
@@ -600,10 +695,14 @@ describe("anomaly-triage", () => {
           minVotes: 2,
         },
       });
-      mocks.prisma.usageAnomalyReview.findFirst.mockResolvedValueOnce({
-        id: "review-existing",
-        status: "quarantined",
-      });
+      mocks.prisma.usageAnomalyReview.findMany.mockResolvedValueOnce([
+        {
+          id: "review-existing",
+          status: "quarantined",
+          windowStart: new Date("2026-04-01T10:00:00.000Z"),
+          windowEnd: new Date("2026-04-01T10:00:00.000Z"),
+        },
+      ]);
       mocks.evaluateWithDecisionModels.mockResolvedValue({
         consensusVerdict: "suspected_fraud",
         maxQuarantineProb: 0.92,
@@ -642,7 +741,80 @@ describe("anomaly-triage", () => {
       ).not.toHaveBeenCalled();
     });
 
-    it("detects deterministic hard auto-quarantine triggers", () => {
+    it("merges substantially overlapping expanding backfill windows into one review and widens its exclusion", async () => {
+      mocks.getRuntimeSettings.mockResolvedValue({
+        moderation: {
+          enabled: true,
+          mode: "enforce",
+          apiBaseUrl: "https://api.example",
+          apiKey: "secret",
+          models: ["drex-latest"],
+          quarantineThreshold: 0.85,
+          minVotes: 1,
+        },
+      });
+      mocks.prisma.usageAnomalyReview.findMany.mockResolvedValueOnce([
+        {
+          id: "review-backfill-1",
+          status: "quarantined",
+          windowStart: new Date("2026-11-14T17:30:00.000Z"),
+          windowEnd: new Date("2026-12-10T14:30:00.000Z"),
+        },
+      ]);
+      mocks.evaluateWithDecisionModels.mockResolvedValue({
+        consensusVerdict: "suspected_fraud",
+        maxQuarantineProb: 0.98,
+        votesQuarantine: 1,
+        modelCount: 1,
+        succeededModels: 1,
+        failedModels: 0,
+        results: [],
+      });
+
+      await evaluateIngestAnomalyInBackground(
+        "user-1",
+        makePayload({
+          buckets: [
+            makeBucket({
+              source: "dsh",
+              bucketStart: "2026-11-14T17:30:00.000Z",
+              totalTokens: 30_000_000,
+              cachedTokens: 29_900_000,
+            }),
+            makeBucket({
+              source: "dsh",
+              bucketStart: "2026-12-10T15:00:00.000Z",
+              totalTokens: 30_000_000,
+              cachedTokens: 29_900_000,
+            }),
+          ],
+        }),
+      );
+
+      expect(mocks.prisma.usageAnomalyReview.create).not.toHaveBeenCalled();
+      expect(mocks.prisma.usageAnomalyReview.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { id: "review-backfill-1" },
+          data: expect.objectContaining({
+            windowStart: new Date("2026-11-14T17:30:00.000Z"),
+            windowEnd: new Date("2026-12-10T15:00:00.000Z"),
+            status: "quarantined",
+          }),
+        }),
+      );
+      expect(
+        mocks.extendReviewExclusionWindowAndRecompute,
+      ).toHaveBeenCalledWith({
+        reviewId: "review-existing",
+        windowStart: new Date("2026-11-14T17:30:00.000Z"),
+        windowEnd: new Date("2026-12-10T15:00:00.000Z"),
+      });
+      expect(
+        mocks.applyLeaderboardExclusionAndRecompute,
+      ).not.toHaveBeenCalled();
+    });
+
+    it("detects deterministic hard auto-quarantine triggers without false-quarantining container or migration device-ID drift", () => {
       expect(
         detectHardAutoQuarantineReason({
           batchCachedTokens: 3_200_000_000,
@@ -654,6 +826,39 @@ describe("anomaly-triage", () => {
         }),
       ).toBe("massive_zero_output_cache");
 
+      // Benign same-hostname container rebuild (e.g., localhost dsh re-sync)
+      // or one-time laptop migration must NOT hard auto-quarantine.
+      expect(
+        detectHardAutoQuarantineReason({
+          batchCachedTokens: 1_300_891_852,
+          batchInputTokens: 3_855_662,
+          batchOutputTokens: 2_581_195,
+          batchReasoningTokens: 0,
+          crossDeviceExactDupCount: 46,
+          crossDeviceExactDupDeviceCount: 1,
+          crossDeviceExactDupOtherHostnameDeviceCount: 0,
+          exactMillionRoundRatio: 0,
+          identicalBucketValueRatio: 0,
+          zeroInputHighOutputCount: 0,
+          outputToInputRatio: 0.002,
+          bucketSlotOutputTokensPerSec: 23.9,
+        }),
+      ).toBeNull();
+
+      expect(
+        detectHardAutoQuarantineReason({
+          batchCachedTokens: 500_000_000,
+          batchInputTokens: 2_000_000,
+          batchOutputTokens: 1_000_000,
+          batchReasoningTokens: 0,
+          crossDeviceExactDupCount: 30,
+          crossDeviceExactDupDeviceCount: 1,
+          crossDeviceExactDupOtherHostnameDeviceCount: 1,
+          bucketSlotOutputTokensPerSec: 40,
+        }),
+      ).toBeNull();
+
+      // Multi-host cloning farm (4+ total devices across distinct hostnames) DOES hard-quarantine.
       expect(
         detectHardAutoQuarantineReason({
           batchCachedTokens: 0,
@@ -661,6 +866,37 @@ describe("anomaly-triage", () => {
           batchOutputTokens: 100_000,
           batchReasoningTokens: 0,
           crossDeviceExactDupCount: 3,
+          crossDeviceExactDupDeviceCount: 3,
+          crossDeviceExactDupOtherHostnameDeviceCount: 2,
+          bucketSlotOutputTokensPerSec: 50,
+        }),
+      ).toBe("cross_device_exact_dup");
+
+      // Extreme cloning farm (6+ total devices even on the same hostname) DOES hard-quarantine.
+      expect(
+        detectHardAutoQuarantineReason({
+          batchCachedTokens: 0,
+          batchInputTokens: 1_000_000,
+          batchOutputTokens: 100_000,
+          batchReasoningTokens: 0,
+          crossDeviceExactDupCount: 10,
+          crossDeviceExactDupDeviceCount: 5,
+          crossDeviceExactDupOtherHostnameDeviceCount: 0,
+          bucketSlotOutputTokensPerSec: 50,
+        }),
+      ).toBe("cross_device_exact_dup");
+
+      // Cross-device duplication combined with synthetic markers DOES hard-quarantine.
+      expect(
+        detectHardAutoQuarantineReason({
+          batchCachedTokens: 0,
+          batchInputTokens: 1_000_000,
+          batchOutputTokens: 100_000,
+          batchReasoningTokens: 0,
+          crossDeviceExactDupCount: 3,
+          crossDeviceExactDupDeviceCount: 1,
+          crossDeviceExactDupOtherHostnameDeviceCount: 0,
+          exactMillionRoundRatio: 0.75,
           bucketSlotOutputTokensPerSec: 50,
         }),
       ).toBe("cross_device_exact_dup");

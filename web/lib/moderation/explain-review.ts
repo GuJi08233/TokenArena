@@ -7,12 +7,17 @@ export type KnownTriggerReasonCode =
   | "batch_total_tokens_ge_50m"
   | "bucket_generation_tokens_ge_5m"
   | "zero_input_high_output_ge_3"
-  | "batch_bucket_count_ge_30";
+  | "batch_bucket_count_ge_30"
+  | "cross_device_exact_dup"
+  | "massive_zero_output_cache"
+  | "extreme_sustained_generation";
 
 export type ReviewSignalSeverity = "risk" | "warn" | "ok";
 
 export type ReviewSignalCode =
   | "cross_device_dup"
+  | "cross_device_dup_same_host"
+  | "cross_device_dup_migration"
   | "impossible_speed"
   | "identical_buckets"
   | "zero_input_high_output"
@@ -57,6 +62,7 @@ export type ParsedReviewMetrics = {
   impliedOutputTokensPerSec: number | null;
   accountAgeDays: number | null;
   existingDeviceCount: number | null;
+  deviceHostname: string | null;
   models: string[];
   sources: string[];
   windowStart: string | null;
@@ -77,6 +83,9 @@ const KNOWN_TRIGGER_REASON_SET = new Set<string>([
   "bucket_generation_tokens_ge_5m",
   "zero_input_high_output_ge_3",
   "batch_bucket_count_ge_30",
+  "cross_device_exact_dup",
+  "massive_zero_output_cache",
+  "extreme_sustained_generation",
 ]);
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -249,9 +258,22 @@ export function extractReviewExplanation(input: {
   );
   const accountAgeDays = readNumber(features, "accountAgeDays");
   const existingDeviceCount = readNumber(features, "existingDeviceCount");
+  const deviceHostname = readString(features, "deviceHostname");
   const crossDeviceExactDupCount = readNumber(
     features,
     "crossDeviceExactDupCount",
+  );
+  const crossDeviceExactDupDeviceCount = readNumber(
+    features,
+    "crossDeviceExactDupDeviceCount",
+  );
+  const crossDeviceExactDupSameHostnameCount = readNumber(
+    features,
+    "crossDeviceExactDupSameHostnameCount",
+  );
+  const crossDeviceExactDupOtherHostnameDeviceCount = readNumber(
+    features,
+    "crossDeviceExactDupOtherHostnameDeviceCount",
   );
   const identicalBucketValueRatio = readNumber(
     features,
@@ -275,13 +297,63 @@ export function extractReviewExplanation(input: {
 
   const signals: ReviewDiagnosticSignal[] = [];
 
+  const generationTokens =
+    (batchOutputTokens ?? 0) + (batchReasoningTokens ?? 0);
+  const hasSyntheticSpoofingFlag =
+    (impliedOutputTokensPerSec !== null && impliedOutputTokensPerSec > 1_500) ||
+    (identicalBucketValueRatio !== null &&
+      identicalBucketValueRatio >= 0.5 &&
+      (bucketCount ?? 0) >= 3) ||
+    (zeroInputHighOutputCount !== null && zeroInputHighOutputCount >= 3) ||
+    (exactMillionRoundRatio !== null &&
+      exactMillionRoundRatio >= 0.5 &&
+      (batchTotalTokens ?? 0) >= 10_000_000) ||
+    (outputToInputRatio !== null &&
+      outputToInputRatio > 1.0 &&
+      generationTokens >= 1_000_000);
+
   // Risk signals (aligned with decision-client DOMAIN_BASELINES).
   if (crossDeviceExactDupCount !== null && crossDeviceExactDupCount > 0) {
-    signals.push({
-      severity: "risk",
-      code: "cross_device_dup",
-      params: { count: Math.round(crossDeviceExactDupCount) },
-    });
+    const count = Math.round(crossDeviceExactDupCount);
+    const dupDevices =
+      crossDeviceExactDupDeviceCount !== null
+        ? Math.max(1, Math.round(crossDeviceExactDupDeviceCount))
+        : null;
+    const isBenignSameHostOverlap =
+      !hasSyntheticSpoofingFlag &&
+      dupDevices !== null &&
+      dupDevices <= 2 &&
+      (crossDeviceExactDupOtherHostnameDeviceCount === 0 ||
+        (crossDeviceExactDupSameHostnameCount !== null &&
+          crossDeviceExactDupSameHostnameCount > 0));
+    const isLikelySingleMigration =
+      !hasSyntheticSpoofingFlag &&
+      dupDevices === 1 &&
+      crossDeviceExactDupOtherHostnameDeviceCount === 1;
+
+    if (isBenignSameHostOverlap) {
+      signals.push({
+        severity: "warn",
+        code: "cross_device_dup_same_host",
+        params: {
+          count,
+          devices: dupDevices,
+          hostname: deviceHostname ?? "localhost",
+        },
+      });
+    } else if (isLikelySingleMigration) {
+      signals.push({
+        severity: "warn",
+        code: "cross_device_dup_migration",
+        params: { count },
+      });
+    } else {
+      signals.push({
+        severity: "risk",
+        code: "cross_device_dup",
+        params: { count },
+      });
+    }
   }
 
   if (impliedOutputTokensPerSec !== null && impliedOutputTokensPerSec > 3_000) {
@@ -324,8 +396,6 @@ export function extractReviewExplanation(input: {
     });
   }
 
-  const generationTokens =
-    (batchOutputTokens ?? 0) + (batchReasoningTokens ?? 0);
   if (
     outputToInputRatio !== null &&
     outputToInputRatio > 1.0 &&
@@ -494,6 +564,7 @@ export function extractReviewExplanation(input: {
       impliedOutputTokensPerSec,
       accountAgeDays,
       existingDeviceCount,
+      deviceHostname,
       models: readStringArray(features, "models"),
       sources: readStringArray(features, "sources"),
       windowStart: input.windowStart ?? readString(features, "windowStart"),

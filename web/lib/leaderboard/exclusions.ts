@@ -120,6 +120,62 @@ export function isWholeAccountExcludedFromLeaderboard(
 }
 
 /**
+ * Determine whether two bounded moderation windows represent substantially the
+ * same anomaly window (for example, multi-batch slices of one backfill or an
+ * existing backfill window extended by a few new 30-minute buckets).
+ *
+ * Requires both >=80% coverage of the shorter window and >=50% coverage of the
+ * longer window so a tiny localized spike inside an old multi-week window is
+ * still treated as its own distinct review.
+ */
+export function isSubstantiallyOverlappingWindow(
+  aStart: Date | null | undefined,
+  aEnd: Date | null | undefined,
+  bStart: Date | null | undefined,
+  bEnd: Date | null | undefined,
+): boolean {
+  if (!aStart || !aEnd || !bStart || !bEnd) {
+    return false;
+  }
+
+  const a0 = Math.min(aStart.getTime(), aEnd.getTime());
+  const a1 = Math.max(aStart.getTime(), aEnd.getTime());
+  const b0 = Math.min(bStart.getTime(), bEnd.getTime());
+  const b1 = Math.max(bStart.getTime(), bEnd.getTime());
+
+  if (
+    !Number.isFinite(a0) ||
+    !Number.isFinite(a1) ||
+    !Number.isFinite(b0) ||
+    !Number.isFinite(b1)
+  ) {
+    return false;
+  }
+
+  if (a0 === b0 && a1 === b1) {
+    return true;
+  }
+
+  const overlapStart = Math.max(a0, b0);
+  const overlapEnd = Math.min(a1, b1);
+  if (overlapEnd < overlapStart) {
+    return false;
+  }
+
+  const overlapMs = overlapEnd - overlapStart;
+  const aSpan = a1 - a0;
+  const bSpan = b1 - b0;
+  const minSpan = Math.min(aSpan, bSpan);
+  const maxSpan = Math.max(aSpan, bSpan);
+
+  if (minSpan === 0 || maxSpan === 0) {
+    return false;
+  }
+
+  return overlapMs / minSpan >= 0.8 && overlapMs / maxSpan >= 0.5;
+}
+
+/**
  * Build a Prisma `NOT` predicate for `usageBucket.groupBy` / `findMany`
  * that excludes all buckets covered by active `LeaderboardExclusion` rules.
  * Returns `undefined` when there are no active exclusions (zero overhead).
@@ -332,4 +388,80 @@ export async function revokeLeaderboardExclusionAndRecompute(
 
   await ageAllLeaderboardSnapshots(prisma);
   return updated;
+}
+
+/**
+ * Expand an existing active windowed exclusion tied to `reviewId` when a
+ * substantially overlapping ingest batch widens the review's window, avoiding
+ * duplicate overlapping exclusion rows while keeping leaderboard totals synced.
+ */
+export async function extendReviewExclusionWindowAndRecompute(input: {
+  reviewId: string;
+  windowStart: Date;
+  windowEnd: Date;
+}) {
+  if (
+    typeof prisma.leaderboardExclusion?.findMany !== "function" ||
+    typeof prisma.leaderboardExclusion?.update !== "function"
+  ) {
+    return [];
+  }
+
+  const activeExclusions = await prisma.leaderboardExclusion.findMany({
+    where: {
+      reviewId: input.reviewId,
+      active: true,
+    },
+  });
+
+  const updatedRows = [];
+  for (const exclusion of activeExclusions) {
+    if (!exclusion.windowStart || !exclusion.windowEnd) {
+      continue;
+    }
+
+    const nextStart =
+      input.windowStart.getTime() < exclusion.windowStart.getTime()
+        ? input.windowStart
+        : exclusion.windowStart;
+    const nextEnd =
+      input.windowEnd.getTime() > exclusion.windowEnd.getTime()
+        ? input.windowEnd
+        : exclusion.windowEnd;
+
+    if (
+      nextStart.getTime() === exclusion.windowStart.getTime() &&
+      nextEnd.getTime() === exclusion.windowEnd.getTime()
+    ) {
+      continue;
+    }
+
+    const updated = await prisma.leaderboardExclusion.update({
+      where: { id: exclusion.id },
+      data: {
+        windowStart: nextStart,
+        windowEnd: nextEnd,
+      },
+    });
+    updatedRows.push(updated);
+
+    const dates = await resolveDatesForExclusionRecompute({
+      userId: updated.userId,
+      windowStart: nextStart,
+      windowEnd: nextEnd,
+      includeRawUsageTables: false,
+    });
+    if (dates.length > 0) {
+      await recomputeLeaderboardUserDays(prisma, {
+        userId: updated.userId,
+        dates,
+      });
+    }
+  }
+
+  if (updatedRows.length > 0) {
+    await ageAllLeaderboardSnapshots(prisma);
+  }
+
+  return updatedRows;
 }

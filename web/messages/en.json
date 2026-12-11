@@ -1492,6 +1492,7 @@
       "maxProb": "Max quarantine prob {prob}%",
       "reason": "Why it was flagged",
       "source": "Tool",
+      "device": "Device",
       "window": "Data window",
       "modelBreakdown": "AI Model Opinions",
       "analysisTitle": "Plain-Language Findings",
@@ -1536,7 +1537,10 @@
         "batch_total_tokens_ge_50m": "Batch total ≥ 50M tokens",
         "bucket_generation_tokens_ge_5m": "Single 30m bucket output ≥ 5M tokens",
         "zero_input_high_output_ge_3": "≥ 3 buckets with 0 input & high output",
-        "batch_bucket_count_ge_30": "≥ 30 buckets in one upload (often backfill)"
+        "batch_bucket_count_ge_30": "≥ 30 buckets in one upload (often backfill)",
+        "cross_device_exact_dup": "Hard quarantine: multi-device exact bucket cloning",
+        "massive_zero_output_cache": "Hard quarantine: massive zero-output cache inflation",
+        "extreme_sustained_generation": "Hard quarantine: extreme sustained generation (>5,000 tok/s)"
       },
       "metrics": {
         "batchTotal": "Batch total",
@@ -1552,6 +1556,8 @@
       "modelFailed": "Failed",
       "signals": {
         "cross_device_dup": "Detected {count} exact duplicate bucket(s) already uploaded from another device — strong replay/cloning signal.",
+        "cross_device_dup_same_host": "Detected {count} duplicate bucket(s) from {devices} other device ID(s) sharing hostname \"{hostname}\" — commonly caused by container rebuilds or reinstalls (auto-deduplicated on leaderboards).",
+        "cross_device_dup_migration": "Detected {count} exact duplicate bucket(s) matching 1 other device — may be a one-time machine migration (auto-deduplicated on leaderboards).",
         "impossible_speed": "Implied generation speed is ~{speed} tok/s, well above realistic parallel throughput (5–1,500 tok/s).",
         "identical_buckets": "~{pct}% of buckets have identical token tuples, suggesting copy-paste synthetic data.",
         "zero_input_high_output": "{count} bucket(s) report 0 prompt tokens alongside heavy output generation.",

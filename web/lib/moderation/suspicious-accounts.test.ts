@@ -118,5 +118,9 @@ describe("suspicious-accounts", () => {
     expect(paged.total).toBe(3);
     expect(paged.hasMore).toBe(true);
     expect(paged.accounts).toHaveLength(1);
+
+    // Approved reviews must not remain counted as fraud flags.
+    const sqlStmt = mocks.queryRaw.mock.calls[0]?.[0] as { sql: string };
+    expect(sqlStmt.sql).toContain("r.\"status\" <> 'approved'");
   });
 });

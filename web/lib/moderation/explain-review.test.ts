@@ -193,4 +193,78 @@ describe("explain-review", () => {
       "HTTP 429 (HTML rate-limit page)",
     );
   });
+
+  it("recognizes hard auto-quarantine triggers and downgrades organic same-host or single-migration duplicates to warn signals", () => {
+    const sameHost = extractReviewExplanation({
+      triggeredReason:
+        "batch_total_tokens_ge_50m,batch_bucket_count_ge_30,cross_device_exact_dup,massive_zero_output_cache,extreme_sustained_generation",
+      consensusVerdict: "legitimate",
+      featuresJson: {
+        deviceHostname: "localhost",
+        batchTotalTokens: 1_321_280_520,
+        batchInputTokens: 3_855_662,
+        batchOutputTokens: 2_581_195,
+        batchCachedTokens: 1_300_891_852,
+        bucketCount: 62,
+        impliedOutputTokensPerSec: 23.9,
+        outputToInputRatio: 0.002,
+        exactMillionRoundRatio: 0,
+        identicalBucketValueRatio: 0,
+        zeroInputHighOutputCount: 0,
+        crossDeviceExactDupCount: 46,
+        crossDeviceExactDupDeviceCount: 1,
+        crossDeviceExactDupSameHostnameCount: 46,
+        crossDeviceExactDupOtherHostnameDeviceCount: 0,
+      },
+      providerResultsJson: [],
+    });
+
+    expect(sameHost.knownTriggerReasons).toEqual([
+      "batch_total_tokens_ge_50m",
+      "batch_bucket_count_ge_30",
+      "cross_device_exact_dup",
+      "massive_zero_output_cache",
+      "extreme_sustained_generation",
+    ]);
+    expect(sameHost.unknownTriggerReasons).toEqual([]);
+    expect(sameHost.metrics.deviceHostname).toBe("localhost");
+    expect(sameHost.signals).toEqual([
+      {
+        severity: "warn",
+        code: "cross_device_dup_same_host",
+        params: { count: 46, devices: 1, hostname: "localhost" },
+      },
+    ]);
+
+    const migration = extractReviewExplanation({
+      triggeredReason: "batch_bucket_count_ge_30",
+      consensusVerdict: "legitimate",
+      featuresJson: {
+        deviceHostname: "New-MacBook",
+        batchTotalTokens: 120_000_000,
+        batchInputTokens: 5_000_000,
+        batchOutputTokens: 500_000,
+        batchCachedTokens: 114_500_000,
+        bucketCount: 35,
+        impliedOutputTokensPerSec: 18,
+        outputToInputRatio: 0.004,
+        exactMillionRoundRatio: 0,
+        identicalBucketValueRatio: 0,
+        zeroInputHighOutputCount: 0,
+        crossDeviceExactDupCount: 25,
+        crossDeviceExactDupDeviceCount: 1,
+        crossDeviceExactDupSameHostnameCount: 0,
+        crossDeviceExactDupOtherHostnameDeviceCount: 1,
+      },
+      providerResultsJson: [],
+    });
+
+    expect(migration.signals).toEqual([
+      {
+        severity: "warn",
+        code: "cross_device_dup_migration",
+        params: { count: 25 },
+      },
+    ]);
+  });
 });

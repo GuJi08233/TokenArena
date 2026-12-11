@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   computeDailyCappedActiveSeconds,
   computeMergedActiveSeconds,
+  dedupeCrossDeviceBuckets,
   dedupeCrossDeviceSessions,
   MAX_DAILY_ACTIVE_SECONDS,
 } from "./session-metrics";
@@ -50,6 +51,105 @@ describe("dedupeCrossDeviceSessions", () => {
     const result = dedupeCrossDeviceSessions([
       { activeSeconds: 10 },
       { activeSeconds: 20 },
+    ]);
+
+    expect(result).toHaveLength(2);
+  });
+});
+
+describe("dedupeCrossDeviceBuckets", () => {
+  it("collapses exact cross-device bucket duplicates while preserving distinct concurrent work", () => {
+    const start = new Date("2026-12-09T05:30:00.000Z");
+    const result = dedupeCrossDeviceBuckets([
+      {
+        deviceId: "localhost-old",
+        source: "dsh",
+        model: "gpt-6-luna",
+        bucketStart: start,
+        inputTokens: BigInt(396),
+        outputTokens: BigInt(12_932),
+        reasoningTokens: BigInt(0),
+        cachedTokens: BigInt(80_223_194),
+        cacheCreationTokens: BigInt(60_879),
+        totalTokens: BigInt(80_297_401),
+      },
+      // Exact duplicate re-uploaded from a rebuilt localhost container.
+      {
+        deviceId: "localhost-new",
+        source: "dsh",
+        model: "gpt-6-luna",
+        bucketStart: start,
+        inputTokens: BigInt(396),
+        outputTokens: BigInt(12_932),
+        reasoningTokens: BigInt(0),
+        cachedTokens: BigInt(80_223_194),
+        cacheCreationTokens: BigInt(60_879),
+        totalTokens: BigInt(80_297_401),
+      },
+      // Separate real device working concurrently in the same 30m slot.
+      {
+        deviceId: "aventurine",
+        source: "dsh",
+        model: "gpt-6-luna",
+        bucketStart: start,
+        inputTokens: BigInt(12_400),
+        outputTokens: BigInt(9_120),
+        reasoningTokens: BigInt(0),
+        cachedTokens: BigInt(45_000_000),
+        cacheCreationTokens: BigInt(120_000),
+        totalTokens: BigInt(45_141_520),
+      },
+    ]);
+
+    expect(result).toHaveLength(2);
+    expect(result.map((b) => b.deviceId)).toEqual([
+      "localhost-old",
+      "aventurine",
+    ]);
+  });
+
+  it("preserves multiple identical-count rows from the same device (distinct projects) while dropping cross-device clones", () => {
+    const start = new Date("2026-12-09T06:00:00.000Z");
+    const sameDeviceRow = {
+      deviceId: "dev-a",
+      source: "codex",
+      model: "gpt-5",
+      bucketStart: start,
+      inputTokens: BigInt(100),
+      outputTokens: BigInt(50),
+      reasoningTokens: BigInt(0),
+      cachedTokens: BigInt(0),
+      cacheCreationTokens: BigInt(0),
+      totalTokens: BigInt(150),
+    };
+
+    const result = dedupeCrossDeviceBuckets([
+      sameDeviceRow,
+      { ...sameDeviceRow },
+      { ...sameDeviceRow, deviceId: "dev-b" },
+    ]);
+
+    expect(result).toHaveLength(2);
+    expect(result.every((b) => b.deviceId === "dev-a")).toBe(true);
+  });
+
+  it("preserves rows missing deviceId, source, or model untouched", () => {
+    const start = new Date("2026-12-09T06:00:00.000Z");
+    const result = dedupeCrossDeviceBuckets([
+      {
+        bucketStart: start,
+        inputTokens: BigInt(100),
+        outputTokens: BigInt(50),
+        cachedTokens: BigInt(0),
+        totalTokens: BigInt(150),
+      },
+      {
+        bucketStart: start,
+        inputTokens: BigInt(100),
+        outputTokens: BigInt(50),
+        cachedTokens: BigInt(0),
+        totalTokens: BigInt(150),
+      },
     ]);
 
     expect(result).toHaveLength(2);

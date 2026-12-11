@@ -26,6 +26,8 @@ describe("decision-client", () => {
     expect(DOMAIN_BASELINES).toContain("210M");
     expect(DOMAIN_BASELINES).toContain("cached ≈ input");
     expect(DOMAIN_BASELINES).toContain("crossDeviceExactDupCount");
+    expect(DOMAIN_BASELINES).toContain("Accidental device-ID drift");
+    expect(DOMAIN_BASELINES).toContain("crossDeviceExactDupDeviceCount");
     expect(DOMAIN_BASELINES).toContain("identicalBucketValueRatio >= 0.5");
     expect(DOMAIN_BASELINES).toContain("outputToInputRatio > 1.0");
     expect(DOMAIN_BASELINES).toContain("zeroInputHighOutputCount >= 5");
