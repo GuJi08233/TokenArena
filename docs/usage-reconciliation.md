@@ -361,6 +361,22 @@ Windows 桌面端基于本地 SQLite 请求明细展示原始来源，因此会�
   去重；无 ID 时使用完整行语义指纹。唯一 JSONL 账本出现损坏行时返回 `incomplete`。
 - 不把 SQLite 与 JSONL 相加，也不做无共同行 ID 的跨账本合并。
 
+### MothX（SQLite `request_stats` 主账本 + EventStore/SQLite 会话拆分）
+
+- `mothx` 读取 MothX 原生配置目录（Windows 默认 `%APPDATA%\mothx`，其它平台默认
+  `~/.mothx`，支持 `TOKEN_ARENA_MOTHX_DIR` 或 `MOTHX_DIR` 覆盖），遵循
+  `settings.json` 的 `sessionDir`（含 `~` 展开）定位 `sessions.db` 与
+  `event-store/<sessionId>/manifest.json`。
+- 只以 `request_stats` 作为请求级权威 token 账本（保留已删除会话与 `-P` 无消息收尾轮次，且不受
+  fork 复制影响）；同会话内跳过 `seed_length` 继承前缀后，结合 `session_runs.model`、相同
+  `(input, output)` 与最小时间差单对单匹配 transcript（`event-store` 活跃段或旧版 `entries` 表）
+  assistant `usage` 以补齐 `cacheRead`、`cacheWrite`、`reasoning`。数据库或活跃段读取失败时返回
+  `incomplete` 保护远端快照。
+- 按显式协议语义拆分五类计数：Anthropic 的 `input` 已排除缓存，OpenAI Chat/Responses 与 Google
+  的 `input` 含 `cacheRead`；Google 的 `output` 与 `reasoning` 独立（无 transcript 时从
+  `total - input - output` 恢复 `reasoning`），OpenAI Responses 的 `output` 含 `reasoning`。
+  见 [mothx.ts](../cli/src/parsers/mothx.ts)。
+
 ## 仍然存在的产品边界
 
 - **请求数、消息数和会话数**：CC Switch 的请求数实质上是有效日志行数。
