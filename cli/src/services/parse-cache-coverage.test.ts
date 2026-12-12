@@ -638,4 +638,122 @@ describe("listSourceFiles covers everything parse reads", () => {
       new QwenPawParser({ usagePath, workspacePath }),
     );
   });
+
+  it("mothx", async () => {
+    const configDir = join(mocks.home, ".mothx");
+    const sessionDir = join(configDir, "custom-sessions");
+    const eventDir = join(sessionDir, "event-store", "s1");
+    mkdirSync(join(eventDir, "segments"), { recursive: true });
+    writeFileSync(
+      join(configDir, "settings.json"),
+      JSON.stringify({ sessionDir: "custom-sessions" }),
+    );
+    writeFileSync(
+      join(eventDir, "manifest.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        active: ["segments/0001.jsonl"],
+      }),
+    );
+    writeJsonl(join(eventDir, "segments", "0001.jsonl"), [
+      {
+        kind: "batch_begin",
+        batchId: "b1",
+        seqFrom: 1,
+        seqTo: 2,
+        count: 2,
+      },
+      {
+        kind: "event",
+        batchId: "b1",
+        seq: 1,
+        sessionId: "s1",
+        runId: "run_1",
+        eventKind: "message",
+        payload: {
+          type: "message",
+          timestamp: "2026-12-01T12:00:00Z",
+          message: {
+            role: "user",
+            content: "hi",
+            timestamp: "2026-12-01T12:00:00Z",
+          },
+        },
+        createdAt: "2026-12-01T12:00:00Z",
+      },
+      {
+        kind: "event",
+        batchId: "b1",
+        seq: 2,
+        sessionId: "s1",
+        runId: "run_1",
+        eventKind: "message",
+        payload: {
+          type: "message",
+          timestamp: "2026-12-01T12:00:05Z",
+          message: {
+            role: "assistant",
+            timestamp: "2026-12-01T12:00:05Z",
+            usage: {
+              input: 100,
+              output: 20,
+              cacheRead: 40,
+              cacheWrite: 0,
+              totalTokens: 120,
+            },
+          },
+        },
+        createdAt: "2026-12-01T12:00:05Z",
+      },
+      {
+        kind: "batch_footer",
+        batchId: "b1",
+        seqFrom: 1,
+        seqTo: 2,
+        count: 2,
+      },
+    ]);
+    writeFileSync(join(sessionDir, "sessions.db"), "");
+    const { MothxParser } = await import("../parsers/mothx");
+    const parser = new MothxParser(
+      () => configDir,
+      async <TRow>(_dbPath: string, query: string): Promise<TRow[]> => {
+        if (query.includes("sqlite_master")) {
+          return [
+            { name: "sessions" },
+            { name: "session_runs" },
+            { name: "request_stats" },
+          ] as TRow[];
+        }
+        if (query.includes("FROM sessions")) {
+          return [
+            {
+              id: "s1",
+              cwd: "/work/demo",
+              timestamp: "2026-12-01T12:00:00Z",
+              seedLength: 0,
+              contentStore: "event_store",
+            },
+          ] as TRow[];
+        }
+        if (query.includes("FROM request_stats")) {
+          return [
+            {
+              id: 1,
+              timestamp: "2026-12-01T12:00:05.010Z",
+              sessionId: "s1",
+              protocol: "openai-chat",
+              model: "magpie/gpt-6-astra",
+              inputTokens: 100,
+              outputTokens: 20,
+              totalTokens: 120,
+              durationMs: 5000,
+            },
+          ] as TRow[];
+        }
+        return [] as TRow[];
+      },
+    );
+    await expectParseCacheCoverage(parser);
+  });
 });

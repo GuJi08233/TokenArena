@@ -52,4 +52,5 @@ export const SUPPORTED_TOOLS = [
   { id: "agy", name: "Antigravity CLI" },
   { id: "claude-desktop", name: "Claude Desktop" },
   { id: "antigravity", name: "Antigravity" },
+  { id: "mothx", name: "MothX" },
 ] as const;
