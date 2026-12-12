@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { useTempDirs } from "../testing/temp-dir";
@@ -9,6 +9,13 @@ import {
   resolveMothxStore,
   splitMothxUsage,
 } from "./mothx";
+
+let sqlite: typeof import("node:sqlite") | null = null;
+try {
+  sqlite = await import("node:sqlite");
+} catch {
+  // Node 20 uses the external sqlite3 fallback.
+}
 
 const makeTempDir = useTempDirs("tokenarena-mothx-");
 
@@ -102,7 +109,7 @@ describe("MothX path & directory resolution", () => {
     ).toBe("/opt/mothx");
   });
 
-  it("follows settings.json sessionDir and flags corrupt settings.json as incomplete", () => {
+  it("follows settings.json sessionDir and flags corrupt settings.json as incomplete", async () => {
     const root = makeTempDir();
     const customSessions = join(root, "custom-sessions");
     const cfg = join(root, "cfg");
@@ -118,8 +125,16 @@ describe("MothX path & directory resolution", () => {
     expect(resolved.incomplete).toBe(false);
     expect(resolved.store.dbPath).toBe(join(customSessions, "sessions.db"));
 
+    // Pointing directly at a sessionDir containing sessions.db works without settings.json
+    expect(resolveMothxStore(() => customSessions).store.dbPath).toBe(
+      join(customSessions, "sessions.db"),
+    );
+
     writeFileSync(join(cfg, "settings.json"), "{broken-json");
     expect(resolveMothxStore(() => cfg).incomplete).toBe(true);
+    const brokenCfgParser = new MothxParser(() => cfg);
+    expect(brokenCfgParser.listCacheInputs()).toBeNull();
+    expect((await brokenCfgParser.parse()).incomplete).toBe(true);
   });
 });
 
@@ -732,9 +747,17 @@ describe("MothxParser", () => {
           : ([] as TRow[]),
     );
     expect((await missingStatsParser.parse()).incomplete).toBe(true);
+
+    const throwingDbParser = new MothxParser(
+      () => configDir,
+      async () => {
+        throw new Error("SQLITE_CORRUPT");
+      },
+    );
+    expect((await throwingDbParser.parse()).incomplete).toBe(true);
   });
 
-  it("ignores uncommitted EventStore crash-tail batches without batch_footer and rejects escaping manifest paths", async () => {
+  it("ignores uncommitted EventStore crash-tail batches (including torn final JSON lines) while flagging mid-file corruption and escaping paths", async () => {
     const configDir = makeTempDir();
     const sessionDir = join(configDir, "sessions");
     mkdirSync(sessionDir, { recursive: true });
@@ -812,14 +835,50 @@ describe("MothxParser", () => {
       return [] as TRow[];
     };
 
+    const segFile = join(
+      sessionDir,
+      "event-store",
+      "s-tail",
+      "segments",
+      "00000000000000000001-00000000000000000001.jsonl",
+    );
+    // Simulate an abrupt crash mid-write on the final JSONL line
+    appendFileSync(
+      segFile,
+      '\n{"kind":"event","batchId":"b_torn","seq":3,"paylo',
+    );
+
     const parser = new MothxParser(() => configDir, queryRows);
     const tailRes = await parser.parse();
-    // Torn uncommitted batch seq=2 is ignored (messageCount stays 1, cacheRead not taken from torn event)
+    expect(tailRes.incomplete).toBeUndefined();
+    // Torn uncommitted batch seq=2 and half-written seq=3 are ignored
     expect(tailRes.sessions[0]?.messageCount).toBe(1);
     expect(tailRes.buckets[0]).toMatchObject({
       inputTokens: 100,
       cachedTokens: 0,
     });
+
+    // Mid-file corrupt JSON (followed by another line) must still flag incomplete
+    appendFileSync(
+      segFile,
+      '\n{"kind":"batch_footer","batchId":"b_torn","seqFrom":2,"seqTo":3}\n',
+    );
+    expect((await parser.parse()).incomplete).toBe(true);
+
+    // Contained directory name starting with `..` (e.g. `..backup/...`) is allowed
+    const dotDotSubdir = join(
+      sessionDir,
+      "event-store",
+      "s-tail",
+      "..backup",
+      "seg.jsonl",
+    );
+    writeJsonl(dotDotSubdir, []);
+    writeFileSync(
+      join(sessionDir, "event-store", "s-tail", "manifest.json"),
+      JSON.stringify({ schemaVersion: 1, active: ["..backup/seg.jsonl"] }),
+    );
+    expect(parser.listCacheInputs()?.files).toContain(dotDotSubdir);
 
     writeFileSync(
       join(sessionDir, "event-store", "s-tail", "manifest.json"),
@@ -827,5 +886,217 @@ describe("MothxParser", () => {
     );
     expect(parser.listCacheInputs()).toBeNull();
     expect((await parser.parse()).incomplete).toBe(true);
+  });
+
+  it("returns empty when uninstalled and flags unreadable non-directory event-store as incomplete", async () => {
+    const emptyConfig = makeTempDir();
+    const missingParser = new MothxParser(() => emptyConfig);
+    expect(missingParser.isInstalled()).toBe(false);
+    expect(await missingParser.parse()).toEqual({ buckets: [], sessions: [] });
+
+    const brokenStoreConfig = makeTempDir();
+    const sessionDir = join(brokenStoreConfig, "sessions");
+    mkdirSync(sessionDir, { recursive: true });
+    writeFileSync(join(sessionDir, "sessions.db"), "");
+    writeFileSync(join(sessionDir, "event-store"), "not-a-directory");
+
+    const brokenEventStoreParser = new MothxParser(
+      () => brokenStoreConfig,
+      async <TRow>(_dbPath: string, query: string): Promise<TRow[]> =>
+        query.includes("sqlite_master")
+          ? ([{ name: "request_stats" }] as TRow[])
+          : ([] as TRow[]),
+    );
+    expect(brokenEventStoreParser.listCacheInputs()).toBeNull();
+    expect((await brokenEventStoreParser.parse()).incomplete).toBe(true);
+  });
+});
+
+describe.skipIf(!sqlite)("MothxParser real SQLite session reads", () => {
+  it("reads MothX snake_case tables via withSqliteReadonlySession, enforces 1-to-1 usage pairing, falls back to session_runs.work_dir, and blocks unsafe sessionId traversal", async () => {
+    if (!sqlite) return;
+    const configDir = makeTempDir();
+    const sessionDir = join(configDir, "sessions");
+    mkdirSync(sessionDir, { recursive: true });
+    const dbPath = join(sessionDir, "sessions.db");
+
+    // Plant a decoy manifest outside `event-store/` to verify `../outside` sessionId never reads it
+    mkdirSync(join(sessionDir, "outside"), { recursive: true });
+    writeFileSync(join(sessionDir, "outside", "manifest.json"), "{corrupt");
+
+    // Empty event-store session dir before manifest.json is written is tolerated
+    mkdirSync(join(sessionDir, "event-store", "s-uninitialized"), {
+      recursive: true,
+    });
+
+    writeEventStoreSession(sessionDir, "s-contend", [
+      {
+        kind: "event",
+        seq: 1,
+        sessionId: "s-contend",
+        runId: "run_1",
+        eventKind: "message",
+        payload: {
+          type: "message",
+          timestamp: "2026-12-08T09:00:05.000Z",
+          message: {
+            role: "assistant",
+            usage: {
+              input: 500,
+              output: 50,
+              cacheRead: 400,
+              cacheWrite: 0,
+              totalTokens: 550,
+            },
+          },
+        },
+      },
+    ]);
+
+    const writer = new sqlite.DatabaseSync(dbPath);
+    try {
+      writer.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE sessions (
+          id TEXT PRIMARY KEY,
+          cwd TEXT NOT NULL DEFAULT '',
+          timestamp TEXT NOT NULL DEFAULT '',
+          seed_length INTEGER NOT NULL DEFAULT 0,
+          content_store TEXT NOT NULL DEFAULT 'sqlite'
+        );
+        CREATE TABLE session_runs (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          work_dir TEXT NOT NULL DEFAULT '',
+          model TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE entries (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          session_id TEXT NOT NULL,
+          type TEXT NOT NULL,
+          timestamp TEXT NOT NULL DEFAULT '',
+          data TEXT NOT NULL
+        );
+        CREATE TABLE request_stats (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          timestamp TEXT NOT NULL,
+          session_id TEXT NOT NULL DEFAULT '',
+          protocol TEXT NOT NULL DEFAULT '',
+          model TEXT NOT NULL DEFAULT '',
+          input_tokens INTEGER NOT NULL DEFAULT 0,
+          output_tokens INTEGER NOT NULL DEFAULT 0,
+          total_tokens INTEGER NOT NULL DEFAULT 0,
+          duration_ms INTEGER NOT NULL DEFAULT 0
+        );
+
+        INSERT INTO sessions (id, cwd, timestamp, seed_length, content_store) VALUES
+          ('s-contend', '', '2026-12-08T09:00:00Z', 0, 'event_store'),
+          ('../outside', '/work/escaped', '2026-12-08T09:05:00Z', 0, 'event_store');
+
+        INSERT INTO session_runs (id, session_id, work_dir, model) VALUES
+          ('run_1', 's-contend', '/work/arena-repo', 'openai/gpt-5');
+
+        INSERT INTO entries (session_id, type, timestamp, data) VALUES
+          ('s-legacy-headerless', 'session', '2026-12-08T08:00:00Z', '{"type":"session","cwd":"/work/from-entry"}'),
+          ('s-legacy-headerless', 'message', '2026-12-08T08:00:02Z', '{"role":"assistant","usage":{"input":200,"output":30,"cacheWrite":150}}');
+
+        INSERT INTO request_stats (timestamp, session_id, protocol, model, input_tokens, output_tokens, total_tokens, duration_ms) VALUES
+          ('2026-12-08T09:00:05.010Z', 's-contend', 'openai-chat', 'openai/gpt-5', 500, 50, 550, 1200),
+          ('2026-12-08T09:00:25.000Z', 's-contend', 'openai-chat', 'openai/gpt-5', 500, 50, 550, 1400),
+          ('2026-12-08T08:00:02.010Z', 's-legacy-headerless', 'anthropic', 'claude-opus-4-6', 200, 30, 380, 900),
+          ('2026-12-08T09:05:01.000Z', '../outside', 'openai-chat', 'deepseek-chat', 300, 40, 340, 600),
+          ('2026-12-08T09:06:00.000Z', 's-contend', 'openai-chat', 'openai/gpt-5', 0, 0, 0, 0);
+      `);
+    } finally {
+      writer.close();
+    }
+
+    const parser = new MothxParser(() => configDir);
+    expect(parser.listCacheInputs()?.sqliteDbs).toEqual([dbPath]);
+
+    const result = await parser.parse();
+    expect(result.incomplete).toBeUndefined();
+
+    // Two identical (model, 500, 50) turns compete for one usage (cacheRead=400):
+    // turn 1 -> 100 input + 400 cached; turn 2 -> 500 input + 0 cached (never double-enriched)
+    expect(
+      result.buckets.find((b) => b.model === "openai/gpt-5"),
+    ).toMatchObject({
+      project: "arena-repo",
+      inputTokens: 600,
+      cachedTokens: 400,
+      outputTokens: 100,
+      totalTokens: 1100,
+    });
+
+    // Anthropic cacheWrite-only turn enriched from entries table without sessions row
+    expect(
+      result.buckets.find((b) => b.model === "claude-opus-4-6"),
+    ).toMatchObject({
+      project: "from-entry",
+      inputTokens: 200,
+      cachedTokens: 0,
+      cacheCreationTokens: 150,
+      outputTokens: 30,
+      totalTokens: 380,
+    });
+
+    // Unsafe `../outside` sessionId retains its request_stats tokens without escaping event-store
+    expect(
+      result.buckets.find((b) => b.model === "deepseek-chat"),
+    ).toMatchObject({
+      project: "escaped",
+      inputTokens: 300,
+      outputTokens: 40,
+      totalTokens: 340,
+    });
+  });
+
+  it("handles minimal request_stats-only SQLite databases and flags corrupt SQLite files as incomplete", async () => {
+    if (!sqlite) return;
+    const minimalConfig = makeTempDir();
+    const minimalSessions = join(minimalConfig, "sessions");
+    mkdirSync(minimalSessions, { recursive: true });
+    const minimalDb = join(minimalSessions, "sessions.db");
+
+    const writer = new sqlite.DatabaseSync(minimalDb);
+    try {
+      writer.exec(`
+        CREATE TABLE request_stats (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          timestamp TEXT NOT NULL,
+          session_id TEXT NOT NULL DEFAULT '',
+          protocol TEXT NOT NULL DEFAULT '',
+          model TEXT NOT NULL DEFAULT '',
+          input_tokens INTEGER NOT NULL DEFAULT 0,
+          output_tokens INTEGER NOT NULL DEFAULT 0,
+          total_tokens INTEGER NOT NULL DEFAULT 0,
+          duration_ms INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT INTO request_stats (timestamp, protocol, model, input_tokens, output_tokens, total_tokens, duration_ms)
+        VALUES ('2026-12-09T10:00:00Z', 'google', 'gemini-2.5-pro', 400, 100, 650, 800);
+      `);
+    } finally {
+      writer.close();
+    }
+
+    const minimalResult = await new MothxParser(() => minimalConfig).parse();
+    expect(minimalResult.incomplete).toBeUndefined();
+    expect(minimalResult.buckets).toHaveLength(1);
+    expect(minimalResult.buckets[0]).toMatchObject({
+      model: "gemini-2.5-pro",
+      inputTokens: 400,
+      outputTokens: 100,
+      reasoningTokens: 150,
+      totalTokens: 650,
+    });
+
+    const corruptConfig = makeTempDir();
+    const corruptSessions = join(corruptConfig, "sessions");
+    mkdirSync(corruptSessions, { recursive: true });
+    writeFileSync(join(corruptSessions, "sessions.db"), "not a sqlite file");
+    expect(
+      (await new MothxParser(() => corruptConfig).parse()).incomplete,
+    ).toBe(true);
   });
 });

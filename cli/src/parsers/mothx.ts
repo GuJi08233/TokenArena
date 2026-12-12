@@ -1,6 +1,6 @@
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { aggregateToBuckets } from "../domain/aggregator";
 import { extractSessions } from "../domain/session-extractor";
 import type {
@@ -8,7 +8,7 @@ import type {
   SessionEvent,
   TokenUsageEntry,
 } from "../domain/types";
-import { parseJsonl, readFileSafe } from "../infrastructure/fs/utils";
+import { readFileSafe } from "../infrastructure/fs/utils";
 import {
   type SqliteQueryRows,
   withSqliteReadonlySession,
@@ -139,7 +139,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function parseJsonRecord(raw: string): Record<string, unknown> | null {
+function parseJsonRecord(raw: string | null): Record<string, unknown> | null {
+  if (!raw) return null;
   try {
     const parsed: unknown = JSON.parse(stripUtf8Bom(raw));
     return isRecord(parsed) ? parsed : null;
@@ -154,6 +155,15 @@ function readNonEmptyString(value: unknown): string | null {
   return trimmed ? trimmed : null;
 }
 
+function isSafeSessionDirName(value: string): boolean {
+  return (
+    value !== "." &&
+    value !== ".." &&
+    !value.includes("/") &&
+    !value.includes("\\")
+  );
+}
+
 function resolveContainedSegmentPath(
   sessionEventDir: string,
   rel: unknown,
@@ -162,7 +172,12 @@ function resolveContainedSegmentPath(
   if (!cleanRel || isAbsolute(cleanRel)) return null;
   const segPath = resolve(sessionEventDir, cleanRel);
   const relFromDir = relative(sessionEventDir, segPath);
-  if (!relFromDir || relFromDir.startsWith("..") || isAbsolute(relFromDir)) {
+  if (
+    !relFromDir ||
+    relFromDir === ".." ||
+    relFromDir.startsWith(`..${sep}`) ||
+    isAbsolute(relFromDir)
+  ) {
     return null;
   }
   return segPath;
@@ -234,8 +249,7 @@ export function resolveMothxStore(
   const candidateSettings = join(baseDir, SETTINGS_FILENAME);
   if (existsSync(candidateSettings)) {
     settingsPath = candidateSettings;
-    const content = readFileSafe(candidateSettings);
-    const parsed = content !== null ? parseJsonRecord(content) : null;
+    const parsed = parseJsonRecord(readFileSafe(candidateSettings));
     if (!parsed) {
       incomplete = true;
     } else {
@@ -345,42 +359,35 @@ function parseUsageObject(
   timestamp: Date,
 ): TranscriptUsage | null {
   if (!isRecord(rawUsage)) return null;
-  const hasKnownField =
-    "input" in rawUsage ||
-    "output" in rawUsage ||
-    "cacheRead" in rawUsage ||
-    "cacheWrite" in rawUsage ||
-    "reasoning" in rawUsage ||
-    "totalTokens" in rawUsage;
-  if (!hasKnownField) return null;
+  const input = safeTokenCount(rawUsage.input);
+  const output = safeTokenCount(rawUsage.output);
+  const reasoning = safeTokenCount(rawUsage.reasoning);
+  const cacheRead = safeTokenCount(rawUsage.cacheRead);
+  const cacheWrite = safeTokenCount(rawUsage.cacheWrite);
+  if (input + output + reasoning + cacheRead + cacheWrite === 0) return null;
 
   return {
     sessionId,
     runId,
     timestamp,
-    input: safeTokenCount(rawUsage.input),
-    output: safeTokenCount(rawUsage.output),
-    reasoning: safeTokenCount(rawUsage.reasoning),
-    cacheRead: safeTokenCount(rawUsage.cacheRead),
-    cacheWrite: safeTokenCount(rawUsage.cacheWrite),
+    input,
+    output,
+    reasoning,
+    cacheRead,
+    cacheWrite,
   };
 }
 
-function listEventStoreSessionDirs(eventStoreDir: string): string[] {
+function listEventStoreSessionDirs(eventStoreDir: string): string[] | null {
   if (!existsSync(eventStoreDir)) return [];
-  return readdirSync(eventStoreDir, { withFileTypes: true })
-    .filter(
-      (entry) =>
-        entry.isDirectory() ||
-        (entry.isSymbolicLink() &&
-          Boolean(
-            statSync(join(eventStoreDir, entry.name), {
-              throwIfNoEntry: false,
-            })?.isDirectory(),
-          )),
-    )
-    .map((entry) => entry.name)
-    .sort();
+  try {
+    return readdirSync(eventStoreDir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name)
+      .sort();
+  } catch {
+    return null;
+  }
 }
 
 export class MothxParser implements IParser {
@@ -409,21 +416,23 @@ export class MothxParser implements IParser {
     const files: string[] = [];
     const sqliteDbs: string[] = [];
 
-    if (store.settingsPath && existsSync(store.settingsPath)) {
+    if (store.settingsPath) {
       files.push(store.settingsPath);
     }
     if (existsSync(store.dbPath)) {
       sqliteDbs.push(store.dbPath);
     }
 
-    for (const sessionId of listEventStoreSessionDirs(store.eventStoreDir)) {
+    const sessionDirs = listEventStoreSessionDirs(store.eventStoreDir);
+    if (sessionDirs === null) return null;
+
+    for (const sessionId of sessionDirs) {
       const sessionEventDir = join(store.eventStoreDir, sessionId);
       const manifestPath = join(sessionEventDir, MANIFEST_FILENAME);
       if (!existsSync(manifestPath)) continue;
       files.push(manifestPath);
 
-      const content = readFileSafe(manifestPath);
-      const parsed = content !== null ? parseJsonRecord(content) : null;
+      const parsed = parseJsonRecord(readFileSafe(manifestPath));
       if (!parsed || !Array.isArray(parsed.active)) return null;
 
       for (const rel of parsed.active) {
@@ -524,9 +533,11 @@ export class MothxParser implements IParser {
       }
     }
 
-    const eventStoreSessions = existsSync(store.eventStoreDir)
-      ? new Set(listEventStoreSessionDirs(store.eventStoreDir))
-      : new Set<string>();
+    const listedEventDirs = listEventStoreSessionDirs(store.eventStoreDir);
+    if (listedEventDirs === null) {
+      return { buckets: [], sessions: [], incomplete: true };
+    }
+    const eventStoreSessions = new Set(listedEventDirs);
     const allTranscriptSessionIds = new Set<string>([
       ...sessionInfoMap.keys(),
       ...sqliteEntriesBySession.keys(),
@@ -545,24 +556,34 @@ export class MothxParser implements IParser {
           : "sqlite",
       };
 
+      const sqliteRows = sqliteEntriesBySession.get(sessionId);
       const useEventStore =
-        info.contentStore === "event_store" ||
-        (eventStoreSessions.has(sessionId) &&
-          !sqliteEntriesBySession.has(sessionId));
+        isSafeSessionDirName(sessionId) &&
+        (info.contentStore === "event_store" ||
+          (eventStoreSessions.has(sessionId) && !sqliteRows));
 
-      const transcript = useEventStore
-        ? this.readEventStoreSession(
-            join(store.eventStoreDir, sessionId),
-            sessionId,
-            info.project,
-            info.seedLength,
-          )
-        : this.readSqliteSessionEntries(
-            sqliteEntriesBySession.get(sessionId) ?? [],
-            sessionId,
-            info.project,
-            info.seedLength,
-          );
+      let transcript: {
+        events: SessionEvent[];
+        usages: TranscriptUsage[];
+        incomplete: boolean;
+      };
+      if (useEventStore) {
+        transcript = this.readEventStoreSession(
+          join(store.eventStoreDir, sessionId),
+          sessionId,
+          info.project,
+          info.seedLength,
+        );
+      } else if (sqliteRows) {
+        transcript = this.readSqliteSessionEntries(
+          sqliteRows,
+          sessionId,
+          info.project,
+          info.seedLength,
+        );
+      } else {
+        continue;
+      }
 
       if (transcript.incomplete) {
         return { buckets: [], sessions: [], incomplete: true };
@@ -624,7 +645,7 @@ export class MothxParser implements IParser {
     const matchedUsageByStatsIndex = new Map<number, TranscriptUsage>();
     for (const [sessionId, statIndices] of statsIndicesBySession) {
       const candidates = usagesBySession.get(sessionId);
-      if (!candidates || candidates.length === 0) continue;
+      if (!candidates) continue;
 
       const pairs: Array<{
         statIdx: number;
@@ -725,52 +746,38 @@ export class MothxParser implements IParser {
     entries: MothxEntryRow[];
     stats: MothxStatsRow[];
   }> {
-    if (this.queryRows) {
+    const queryStore = async (
+      query: <TRow>(sql: string) => TRow[] | Promise<TRow[]>,
+    ) => {
       const tables = new Set(
-        (await this.queryRows<SqliteTableRow>(dbPath, TABLES_QUERY))
+        (await query<SqliteTableRow>(TABLES_QUERY))
           .map((row) => readNonEmptyString(row.name))
           .filter((name): name is string => name !== null),
       );
       return {
         hasRequestStatsTable: tables.has("request_stats"),
         sessions: tables.has("sessions")
-          ? await this.queryRows<MothxSessionRow>(dbPath, SESSIONS_QUERY)
+          ? await query<MothxSessionRow>(SESSIONS_QUERY)
           : [],
         runs: tables.has("session_runs")
-          ? await this.queryRows<MothxRunRow>(dbPath, RUNS_QUERY)
+          ? await query<MothxRunRow>(RUNS_QUERY)
           : [],
         entries: tables.has("entries")
-          ? await this.queryRows<MothxEntryRow>(dbPath, ENTRIES_QUERY)
+          ? await query<MothxEntryRow>(ENTRIES_QUERY)
           : [],
         stats: tables.has("request_stats")
-          ? await this.queryRows<MothxStatsRow>(dbPath, REQUEST_STATS_QUERY)
+          ? await query<MothxStatsRow>(REQUEST_STATS_QUERY)
           : [],
       };
-    }
+    };
 
-    return withSqliteReadonlySession(dbPath, (session) => {
-      const tables = new Set(
-        session
-          .query<SqliteTableRow>(TABLES_QUERY)
-          .map((row) => readNonEmptyString(row.name))
-          .filter((name): name is string => name !== null),
-      );
-      return {
-        hasRequestStatsTable: tables.has("request_stats"),
-        sessions: tables.has("sessions")
-          ? session.query<MothxSessionRow>(SESSIONS_QUERY)
-          : [],
-        runs: tables.has("session_runs")
-          ? session.query<MothxRunRow>(RUNS_QUERY)
-          : [],
-        entries: tables.has("entries")
-          ? session.query<MothxEntryRow>(ENTRIES_QUERY)
-          : [],
-        stats: tables.has("request_stats")
-          ? session.query<MothxStatsRow>(REQUEST_STATS_QUERY)
-          : [],
-      };
-    });
+    const customQuery = this.queryRows;
+    if (customQuery) {
+      return queryStore((sql) => customQuery(dbPath, sql));
+    }
+    return withSqliteReadonlySession(dbPath, (session) =>
+      queryStore((sql) => session.query(sql)),
+    );
   }
 
   private readEventStoreSession(
@@ -788,8 +795,7 @@ export class MothxParser implements IParser {
       return { events: [], usages: [], incomplete: false };
     }
 
-    const manifestRaw = readFileSafe(manifestPath);
-    const manifest = manifestRaw !== null ? parseJsonRecord(manifestRaw) : null;
+    const manifest = parseJsonRecord(readFileSafe(manifestPath));
     if (!manifest || !Array.isArray(manifest.active)) {
       return { events: [], usages: [], incomplete: true };
     }
@@ -805,21 +811,20 @@ export class MothxParser implements IParser {
         return { events: [], usages: [], incomplete: true };
       }
 
-      const clean = stripUtf8Bom(segContent);
-      const nonEmptyLines = clean
+      const nonEmptyLines = stripUtf8Bom(segContent)
         .split(/\r?\n/)
         .filter((line) => line.trim().length > 0);
-      const rows = parseJsonl<unknown>(clean);
-      if (rows.length < nonEmptyLines.length) {
-        return { events: [], usages: [], incomplete: true };
-      }
 
       // Only accept events committed by a matching `batch_begin` -> `batch_footer` frame;
-      // an unclosed trailing batch at segment EOF is an uncommitted crash tail and is ignored.
+      // an unclosed trailing batch or torn final JSON line at segment EOF is an uncommitted crash tail.
       let openBatchId: string | null = null;
       let pendingBatch: Array<[number, Record<string, unknown>]> = [];
-      for (const row of rows) {
-        if (!isRecord(row)) continue;
+      for (let i = 0; i < nonEmptyLines.length; i++) {
+        const row = parseJsonRecord(nonEmptyLines[i]);
+        if (!row) {
+          if (i === nonEmptyLines.length - 1) break;
+          return { events: [], usages: [], incomplete: true };
+        }
         if (row.kind === "batch_begin") {
           openBatchId = readNonEmptyString(row.batchId);
           pendingBatch = [];
@@ -909,7 +914,7 @@ export class MothxParser implements IParser {
 
     for (let index = seedLength; index < rows.length; index++) {
       const row = rows[index];
-      if (!row || readNonEmptyString(row.type) !== "message") continue;
+      if (readNonEmptyString(row.type) !== "message") continue;
       const rawData = typeof row.data === "string" ? row.data : null;
       if (!rawData) continue;
 
