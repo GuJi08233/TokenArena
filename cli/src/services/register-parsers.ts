@@ -1,5 +1,5 @@
 // Static imports preserve exact registration order while letting tsup bundle
-// all 46 parsers into a single lazy chunk loaded via `import("./services/register-parsers.js")`.
+// all 47 parsers into a single lazy chunk loaded via `import("./services/register-parsers.js")`.
 import "../parsers/claude-code.js";
 import "../parsers/codex.js";
 import "../parsers/crush.js";
@@ -46,6 +46,7 @@ import "../parsers/liveagent.js";
 import "../parsers/agy.js";
 import "../parsers/claude-desktop.js";
 import "../parsers/antigravity.js";
+import "../parsers/mothx.js";
 
 /**
  * Marker called after dynamically importing this module so callers have an

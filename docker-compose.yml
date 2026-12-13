@@ -2,7 +2,7 @@
 # StepCode 支持 STEP_CODING_AGENT_SESSION_DIR / STEP_CODING_AGENT_DIR，
 # Muse 用量导出目录支持 MUSE_USAGE_DIR。
 # Qoder CN CLI、Raft、WorkBuddy、CodeBuddy、Devin CLI、OpenMausBot、LiveAgent、
-# Antigravity CLI、Claude Code、Codex、Cursor、Kiro、Crush 等本地目录覆盖见 .env.example；
+# Antigravity CLI、Claude Code、Codex、Cursor、Kiro、Crush、MothX 等本地目录覆盖见 .env.example；
 # 这些变量都只在宿主机 CLI / 桌面端使用，无需注入 Web 容器；详见 .env.example 和 README。
 # PGHOST / PGPORT / PGUSER / PGDATABASE 同理：只供宿主机 CLI 的
 # `tokenarena muse export --db` 通过 libpq 连接 Muse 运行时数据库，

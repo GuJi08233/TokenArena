@@ -267,6 +267,7 @@ ID 哈希、模型名规范化与原子写入。若宿主机能直达数据库 s
 | `TOKEN_ARENA_OPENCODE_DIR` | OpenCode | 系统数据目录下的 OpenCode 目录 |
 | `TOKEN_ARENA_CRUSH_HOME` | Crush | `~/.local/share/crush`（读取其 `projects.json`） |
 | `TOKEN_ARENA_CRUSH_DATA_DIR` | Crush | 直接指定项目数据目录（读取其 `crush.db`） |
+| `MOTHX_DIR` / `TOKEN_ARENA_MOTHX_DIR` | MothX | Windows 默认 `%APPDATA%/mothx`，其它平台默认 `~/.mothx`（读取 `settings.json` 与 `sessions/sessions.db`） |
 
 WorkBuddy AI 固定读取 `~/.workbuddy-ai/projects`；Alma 与 CatPaw 使用各应用的标准用户数据目录。
 
