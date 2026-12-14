@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.41.0](https://github.com/GuJi08233/TokenArena/compare/v0.40.1...v0.41.0) (2026-12-14)
+
+
+### Features
+
+* **cli:** add MothX usage parser ([76414a4](https://github.com/GuJi08233/TokenArena/commit/76414a4771001fbfefa28746d57457b2cd38a8a7))
+* **cli:** add MothX usage parser ([a6c992a](https://github.com/GuJi08233/TokenArena/commit/a6c992aac8e7b0b82478a2cc171bdf7f311ec02d))
+
+
+### Bug Fixes
+
+* **cli:** handle truncated MothX event-store tails and cover SQLite reads ([1af2f32](https://github.com/GuJi08233/TokenArena/commit/1af2f328bcdc7d8e3e89b72a67e10673dffd0e88))
+* **desktop:** auto-refresh local usage and tray totals in background ([4fa4fbb](https://github.com/GuJi08233/TokenArena/commit/4fa4fbbf4aca91dd16d9c98c8921f32230c32f9a))
+
 ## [0.40.1](https://github.com/GuJi08233/TokenArena/compare/v0.40.0...v0.40.1) (2026-12-11)
 
 
