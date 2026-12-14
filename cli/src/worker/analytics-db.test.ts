@@ -256,4 +256,141 @@ describe.skipIf(!sqliteModule)("worker/analytics-db", () => {
       db.close();
     }
   });
+
+  it("skips rewriting heavy tables when content is unchanged and updates meta across midnight", async () => {
+    if (!sqliteModule) return;
+    const dbPath = join(makeTempDir(), "fast-path.sqlite");
+    const day1 = new Date(2026, 11, 5, 23, 58, 0);
+    const day1Later = new Date(2026, 11, 5, 23, 59, 0);
+    const day2 = new Date(2026, 11, 6, 0, 1, 0);
+    const bucketIso = new Date(2026, 11, 5, 23, 30, 0).toISOString();
+    const entryTs = new Date(2026, 11, 5, 23, 45, 0).getTime();
+
+    const baseInput = {
+      dbPath,
+      tools: [{ id: "codex", name: "Codex CLI", dataDir: "/tmp/codex" }],
+      detectedToolIds: ["codex"],
+      parserResults: [
+        { source: "codex", buckets: 1, sessions: 0, cached: false },
+      ],
+      failedSources: [],
+      buckets: [
+        {
+          source: "codex",
+          model: "gpt-5.4",
+          project: "TokenArena",
+          bucketStart: bucketIso,
+          hostname: "host",
+          inputTokens: 100,
+          outputTokens: 50,
+          cachedTokens: 0,
+          cacheCreationTokens: 0,
+          reasoningTokens: 0,
+          totalTokens: 150,
+        },
+      ],
+      sessions: [],
+      entries: [
+        {
+          ts: entryTs,
+          source: "codex",
+          model: "gpt-5.4",
+          project: "TokenArena",
+          sessionId: "sess-1",
+          inputTokens: 100,
+          outputTokens: 50,
+          cachedTokens: 0,
+          cacheCreationTokens: 0,
+          reasoningTokens: 0,
+          totalTokens: 150,
+        },
+      ],
+    };
+
+    const first = await writeDesktopAnalyticsDb({ ...baseInput, now: day1 });
+    expect(first.todayTokens).toBe(150);
+
+    const second = await writeDesktopAnalyticsDb({
+      ...baseInput,
+      now: day1Later,
+      parserResults: [
+        { source: "codex", buckets: 1, sessions: 0, cached: true },
+      ],
+    });
+    expect(second.todayTokens).toBe(150);
+    expect(second.generatedAt).toBe(day1Later.toISOString());
+
+    const third = await writeDesktopAnalyticsDb({
+      ...baseInput,
+      now: day2,
+      parserResults: [
+        { source: "codex", buckets: 1, sessions: 0, cached: true },
+      ],
+    });
+    expect(third.todayTokens).toBe(0);
+    expect(third.generatedAt).toBe(day2.toISOString());
+
+    const db = new sqliteModule.DatabaseSync(dbPath, { readOnly: true });
+    try {
+      // AUTOINCREMENT ids remain 1 because buckets/requests were not deleted & re-inserted.
+      const bucketRow = db.prepare("SELECT id FROM buckets").get() as {
+        id: number;
+      };
+      const reqRow = db.prepare("SELECT id FROM requests").get() as {
+        id: number;
+      };
+      expect(bucketRow.id).toBe(1);
+      expect(reqRow.id).toBe(1);
+
+      const metaRows = db
+        .prepare("SELECT key, value FROM meta")
+        .all() as Array<{
+        key: string;
+        value: string;
+      }>;
+      const meta = new Map(metaRows.map((r) => [r.key, r.value]));
+      expect(meta.get("generated_at")).toBe(day2.toISOString());
+      expect(meta.get("today_tokens")).toBe("0");
+
+      const toolRow = db
+        .prepare("SELECT cached FROM tools WHERE id = 'codex'")
+        .get() as { cached: number };
+      expect(toolRow.cached).toBe(1);
+    } finally {
+      db.close();
+    }
+
+    // Mutating entries invalidates content_signature and rewrites requests cleanly.
+    const fourth = await writeDesktopAnalyticsDb({
+      ...baseInput,
+      now: day2,
+      entries: [
+        ...baseInput.entries,
+        {
+          ts: day2.getTime() - 10_000,
+          source: "codex",
+          model: "gpt-5.4",
+          project: "TokenArena",
+          sessionId: "sess-2",
+          inputTokens: 20,
+          outputTokens: 10,
+          cachedTokens: 0,
+          cacheCreationTokens: 0,
+          reasoningTokens: 0,
+          totalTokens: 30,
+        },
+      ],
+    });
+    expect(fourth.totalRequests).toBe(2);
+
+    const dbAfter = new sqliteModule.DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const reqCount = dbAfter
+        .prepare("SELECT COUNT(*) AS cnt FROM requests")
+        .get() as { cnt: number };
+      expect(reqCount.cnt).toBe(2);
+    } finally {
+      dbAfter.close();
+    }
+  });
 });

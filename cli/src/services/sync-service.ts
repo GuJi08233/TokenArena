@@ -40,7 +40,7 @@ import {
   saveUploadManifest,
 } from "../infrastructure/runtime/upload-manifest";
 import { logger } from "../utils/logger";
-import { runAllParsers } from "./parser-service";
+import { type AllParsersResult, runAllParsers } from "./parser-service";
 
 const BATCH_SIZE = 100;
 const SESSION_BATCH_SIZE = 500;
@@ -165,6 +165,8 @@ export interface SyncOptions {
   throws?: boolean;
   quiet?: boolean;
   rebuild?: boolean;
+  captureEntries?: boolean;
+  onParsed?: (parsed: AllParsersResult) => void;
   onEvent?: (event: SyncProgressEvent) => void;
 }
 
@@ -683,6 +685,8 @@ export async function runSync(
     source = "manual",
     throws = false,
     rebuild = false,
+    captureEntries = false,
+    onParsed,
     onEvent,
   } = opts;
   const emitEvent = (event: SyncProgressEvent) => {
@@ -740,13 +744,23 @@ export async function runSync(
         );
     }
 
+    const parsed = await runAllParsers(
+      captureEntries ? { captureEntries: true } : undefined,
+    );
+    if (onParsed) {
+      try {
+        onParsed(parsed);
+      } catch {
+        // Never let a listener error abort sync state transitions.
+      }
+    }
     const {
       buckets: allBuckets,
       sessions: allSessions,
       parserResults,
       failedSources = [],
       failedSourceReasons,
-    } = await runAllParsers();
+    } = parsed;
 
     const previousManifestForRebuild = rebuild ? loadUploadManifest() : null;
     const blockingRebuildSources = rebuild

@@ -11,10 +11,20 @@ import {
 import { isMainModule } from "../infrastructure/runtime/main-module";
 import { loadSyncState } from "../infrastructure/runtime/state";
 import { detectInstalledTools, getAllTools } from "../parsers/registry";
-import { runAllParsers } from "../services/parser-service";
+import {
+  type AllParsersResult,
+  runAllParsers,
+} from "../services/parser-service";
 import { ensureParsersRegistered } from "../services/register-parsers";
-import { runSync, type SyncProgressEvent } from "../services/sync-service";
-import { writeDesktopAnalyticsDb } from "./analytics-db";
+import {
+  runSync,
+  type SyncProgressEvent,
+  type SyncResult,
+} from "../services/sync-service";
+import {
+  type DesktopAnalyticsWriteSummary,
+  writeDesktopAnalyticsDb,
+} from "./analytics-db";
 import { flushWorkerStdout, writeNdjsonLine } from "./stdout-guard";
 
 export type WorkerResponse =
@@ -120,13 +130,45 @@ export async function runWorkerCommand(
           return 1;
         }
 
-        const result = await runSync(config, {
-          quiet: true,
-          source: "desktop",
-          throws: true,
-          rebuild,
-          onEvent: (event) => emit({ type: "event", event }),
-        });
+        let parsedForAnalytics: AllParsersResult | null = null;
+        let analytics: DesktopAnalyticsWriteSummary | null = null;
+
+        const persistAnalytics = async () => {
+          if (!parsedForAnalytics || analytics) {
+            return;
+          }
+          try {
+            const detectedIds = detectInstalledTools().map((tool) => tool.id);
+            analytics = await writeDesktopAnalyticsDb({
+              buckets: parsedForAnalytics.buckets,
+              sessions: parsedForAnalytics.sessions,
+              entries: parsedForAnalytics.entries ?? [],
+              tools: getAllTools(),
+              detectedToolIds: detectedIds,
+              parserResults: parsedForAnalytics.parserResults,
+              failedSources: parsedForAnalytics.failedSources ?? [],
+            });
+          } catch {
+            // Never let a local analytics DB write error mask sync outcome.
+          }
+        };
+
+        let result: SyncResult;
+        try {
+          result = await runSync(config, {
+            quiet: true,
+            source: "desktop",
+            throws: true,
+            rebuild,
+            captureEntries: true,
+            onParsed: (parsed) => {
+              parsedForAnalytics = parsed;
+            },
+            onEvent: (event) => emit({ type: "event", event }),
+          });
+        } finally {
+          await persistAnalytics();
+        }
 
         emit({
           type: "result",
@@ -134,6 +176,7 @@ export async function runWorkerCommand(
           data: {
             result,
             syncState: loadSyncState(),
+            ...(analytics ? { analytics } : {}),
           },
         });
         return 0;

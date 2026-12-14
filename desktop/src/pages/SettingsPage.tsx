@@ -668,7 +668,8 @@ export function SettingsPage({
                 本地用量自动刷新间隔
               </div>
               <div className="text-[11px] text-slate-400">
-                仅在打开窗口期间生效，最小化到托盘后自动停止以保持极低资源占用
+                窗口打开时按所选间隔增量刷新；最小化到托盘后在后台持续刷新（最低每
+                1 分钟），设为关闭则停止
               </div>
             </div>
             <select

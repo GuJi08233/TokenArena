@@ -31,6 +31,14 @@ const mocks = vi.hoisted(() => ({
     async (
       _cfg?: unknown,
       _opts?: {
+        captureEntries?: boolean;
+        onParsed?: (parsed: {
+          buckets: unknown[];
+          sessions: unknown[];
+          entries?: unknown[];
+          parserResults: unknown[];
+          failedSources?: string[];
+        }) => void;
         onEvent?: (event: { type: "stage"; stage: "scanning" }) => void;
       },
     ) => ({ buckets: 2, sessions: 1 }),
@@ -170,6 +178,7 @@ describe("worker/index", () => {
         source: "desktop",
         throws: true,
         rebuild: true,
+        captureEntries: true,
       }),
     );
     expect(lines[0]).toEqual({
@@ -182,6 +191,84 @@ describe("worker/index", () => {
       data: {
         result: { buckets: 3, sessions: 1 },
       },
+    });
+  });
+
+  it("writes local analytics DB during sync and includes analytics summary in result", async () => {
+    mocks.loadConfig.mockReturnValue({
+      apiKey: "ta_test_123",
+      apiUrl: "https://token.yishiguji.com",
+    });
+    mocks.writeDesktopAnalyticsDb.mockResolvedValueOnce({
+      generatedAt: "2026-12-05T16:38:00.000Z",
+      todayTokens: 987654,
+      totalTokens: 987654,
+      totalRequests: 12,
+      detectedToolsCount: 1,
+      totalToolsCount: 2,
+      failedSources: [],
+      dbPath: "/tmp/desktop-analytics.sqlite",
+    });
+    mocks.runSync.mockImplementation(async (_cfg, opts) => {
+      opts?.onParsed?.({
+        buckets: [],
+        sessions: [],
+        entries: [],
+        parserResults: [],
+        failedSources: [],
+      });
+      return { buckets: 2, sessions: 1 };
+    });
+
+    const { runWorkerCommand } = await import("./index");
+    const lines: WorkerResponse[] = [];
+    const code = await runWorkerCommand(["sync"], {
+      emit: (line) => lines.push(line),
+    });
+
+    expect(code).toBe(0);
+    expect(mocks.writeDesktopAnalyticsDb).toHaveBeenCalledOnce();
+    expect(lines[0]).toMatchObject({
+      type: "result",
+      ok: true,
+      data: {
+        result: { buckets: 2, sessions: 1 },
+        analytics: {
+          generatedAt: "2026-12-05T16:38:00.000Z",
+          todayTokens: 987654,
+        },
+      },
+    });
+  });
+
+  it("still updates local analytics DB if cloud upload fails after local parsing", async () => {
+    mocks.loadConfig.mockReturnValue({
+      apiKey: "ta_test_123",
+      apiUrl: "https://token.yishiguji.com",
+    });
+    mocks.runSync.mockImplementation(async (_cfg, opts) => {
+      opts?.onParsed?.({
+        buckets: [],
+        sessions: [],
+        entries: [],
+        parserResults: [],
+        failedSources: [],
+      });
+      throw new Error("network timeout");
+    });
+
+    const { runWorkerCommand } = await import("./index");
+    const lines: WorkerResponse[] = [];
+    const code = await runWorkerCommand(["sync"], {
+      emit: (line) => lines.push(line),
+    });
+
+    expect(code).toBe(1);
+    expect(mocks.writeDesktopAnalyticsDb).toHaveBeenCalledOnce();
+    expect(lines[0]).toMatchObject({
+      type: "result",
+      ok: false,
+      error: "network timeout",
     });
   });
 

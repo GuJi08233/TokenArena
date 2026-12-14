@@ -337,6 +337,8 @@ pub struct RuntimeCache {
   pub scan_running: bool,
   pub consecutive_failures: u32,
   pub last_local_attempt_at: Option<DateTime<Local>>,
+  pub scan_consecutive_failures: u32,
+  pub last_local_scan_attempt_at: Option<DateTime<Local>>,
   pub auth_error_notified: bool,
   pub last_self_writes: HashMap<WatchedFileKind, Instant>,
   pub recent_stderr: VecDeque<String>,
@@ -370,6 +372,8 @@ impl AppState {
         scan_running: false,
         consecutive_failures: 0,
         last_local_attempt_at: None,
+        scan_consecutive_failures: 0,
+        last_local_scan_attempt_at: None,
         auth_error_notified: false,
         last_self_writes: HashMap::new(),
         recent_stderr: VecDeque::with_capacity(MAX_STDERR_LINES),
@@ -414,13 +418,18 @@ impl AppState {
 
   pub fn bootstrap_state(&self, app_version: &str) -> BootstrapState {
     let rt = self.lock_runtime();
+    let today_tokens = effective_today_tokens(
+      rt.today_tokens,
+      rt.last_refreshed_at.as_deref(),
+      Local::now(),
+    );
     BootstrapState {
       app_version: app_version.to_string(),
       shared_config: build_shared_config_view(rt.shared_config.as_ref()),
       desktop_settings: rt.desktop_settings.clone(),
       sync_state: rt.sync_state.clone(),
       last_refreshed_at: rt.last_refreshed_at.clone(),
-      today_tokens: rt.today_tokens,
+      today_tokens,
       sync_running: rt.sync_running,
       scan_running: rt.scan_running,
       update_in_progress: self.update_in_progress.load(Ordering::SeqCst),
@@ -465,6 +474,22 @@ pub fn build_shared_config_view(config: Option<&SharedConfig>) -> SharedConfigVi
     api_url,
     sync_interval_ms,
     config_path: get_config_path().to_string_lossy().to_string(),
+  }
+}
+
+pub fn effective_today_tokens(
+  today_tokens: Option<u64>,
+  last_refreshed_at: Option<&str>,
+  now: DateTime<Local>,
+) -> Option<u64> {
+  let tokens = today_tokens?;
+  let Some(raw) = last_refreshed_at else {
+    return Some(tokens);
+  };
+  match DateTime::parse_from_rfc3339(raw) {
+    Ok(dt) if dt.with_timezone(&Local).date_naive() == now.date_naive() => Some(tokens),
+    Ok(_) => None,
+    Err(_) => Some(tokens),
   }
 }
 
@@ -846,5 +871,19 @@ mod tests {
     )
     .unwrap();
     assert_eq!(parsed.dismissed_update_version, None);
+  }
+
+  #[test]
+  fn effective_today_tokens_clears_stale_previous_day() {
+    use chrono::Duration as ChronoDuration;
+
+    let now = Local::now();
+    let same_day = now.to_rfc3339();
+    let yesterday = (now - ChronoDuration::days(1)).to_rfc3339();
+
+    assert_eq!(effective_today_tokens(Some(1234), Some(&same_day), now), Some(1234));
+    assert_eq!(effective_today_tokens(Some(1234), Some(&yesterday), now), None);
+    assert_eq!(effective_today_tokens(None, Some(&same_day), now), None);
+    assert_eq!(effective_today_tokens(Some(1234), None, now), Some(1234));
   }
 }

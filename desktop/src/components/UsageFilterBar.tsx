@@ -24,6 +24,13 @@ const AUTO_REFRESH_OPTIONS = [
   { label: "每 5 分钟", value: 5 * 60_000 },
 ];
 
+function formatRefreshIntervalLabel(ms: number): string {
+  if (ms % 60_000 === 0) {
+    return `${ms / 60_000} 分钟`;
+  }
+  return `${Math.round(ms / 1000)} 秒`;
+}
+
 const PRESETS: Array<{ id: UsageRangePreset; label: string }> = [
   { id: "today", label: "今日" },
   { id: "24h", label: "24h" },
@@ -120,7 +127,9 @@ export function UsageFilterBar({
             <span
               title={
                 autoRefreshIntervalMs > 0
-                  ? `窗口打开时每 ${autoRefreshIntervalMs / 1000} 秒自动增量刷新，关闭到托盘后自动停止`
+                  ? autoRefreshIntervalMs < 60_000
+                    ? `窗口打开时每 ${formatRefreshIntervalLabel(autoRefreshIntervalMs)}自动增量刷新，最小化到托盘后自动降频为每 1 分钟`
+                    : `每 ${formatRefreshIntervalLabel(autoRefreshIntervalMs)}自动增量刷新（最小化到托盘后保持后台刷新）`
                   : "当前仅手动刷新"
               }
               className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] text-slate-500 dark:text-slate-400"

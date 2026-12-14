@@ -1,6 +1,6 @@
 use crate::config::{
-  can_upload, default_api_url, save_desktop_settings_to, validate_api_url, validate_external_url,
-  AppState, WatchedFileKind, DEFAULT_API_URL,
+  can_upload, default_api_url, effective_today_tokens, save_desktop_settings_to, validate_api_url,
+  validate_external_url, AppState, WatchedFileKind, DEFAULT_API_URL,
 };
 use crate::paths::get_desktop_config_path;
 use crate::scheduler::{perform_scan, perform_sync};
@@ -48,7 +48,12 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
   let state = app.state::<AppState>();
   let (summary, upload_ready, paused, auto_start, sync_running, scan_running) = {
     let rt = state.lock_runtime();
-    let summary = format_tray_summary(rt.today_tokens, rt.last_refreshed_at.as_deref());
+    let today_tokens = effective_today_tokens(
+      rt.today_tokens,
+      rt.last_refreshed_at.as_deref(),
+      Local::now(),
+    );
+    let summary = format_tray_summary(today_tokens, rt.last_refreshed_at.as_deref());
     let upload_ready = can_upload(rt.shared_config.as_ref(), &rt.desktop_settings);
     (
       summary,
@@ -126,7 +131,12 @@ pub fn refresh_tray(app: &AppHandle) {
   let state = app.state::<AppState>();
   let tooltip = {
     let rt = state.lock_runtime();
-    let summary = format_tray_summary(rt.today_tokens, rt.last_refreshed_at.as_deref());
+    let today_tokens = effective_today_tokens(
+      rt.today_tokens,
+      rt.last_refreshed_at.as_deref(),
+      Local::now(),
+    );
+    let summary = format_tray_summary(today_tokens, rt.last_refreshed_at.as_deref());
     let mode = if can_upload(rt.shared_config.as_ref(), &rt.desktop_settings) {
       if rt.desktop_settings.paused {
         "自动上报已暂停"

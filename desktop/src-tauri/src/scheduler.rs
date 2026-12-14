@@ -17,7 +17,8 @@ use std::time::{Duration, SystemTime};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
 
-const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+const BACKGROUND_MIN_SCAN_INTERVAL_MS: u64 = 60_000;
 const SLEEP_DETECT_THRESHOLD: Duration = Duration::from_secs(120);
 const WAKE_RECONNECT_DELAY: Duration = Duration::from_secs(20);
 const WATCH_DEBOUNCE_MS: u64 = 400;
@@ -41,6 +42,32 @@ pub fn backoff_interval_ms(consecutive_failures: u32, interval_ms: u64) -> u64 {
   backoff.min(interval_ms)
 }
 
+pub fn scan_backoff_interval_ms(consecutive_failures: u32, interval_ms: u64) -> u64 {
+  if consecutive_failures == 0 {
+    return interval_ms;
+  }
+  let backoff = match consecutive_failures {
+    1 => 60_000,
+    2 => 5 * 60_000,
+    3 => 15 * 60_000,
+    _ => 30 * 60_000,
+  };
+  interval_ms.max(backoff)
+}
+
+fn is_newer_timestamp(candidate: &str, previous: Option<&str>) -> bool {
+  let Some(prev) = previous else {
+    return true;
+  };
+  match (
+    DateTime::parse_from_rfc3339(candidate),
+    DateTime::parse_from_rfc3339(prev),
+  ) {
+    (Ok(cand_dt), Ok(prev_dt)) => cand_dt > prev_dt,
+    _ => candidate != prev,
+  }
+}
+
 pub async fn perform_scan(app: &AppHandle) -> Result<Value, String> {
   let state = app.state::<AppState>();
   {
@@ -49,6 +76,7 @@ pub async fn perform_scan(app: &AppHandle) -> Result<Value, String> {
       return Err("Scan already in progress".to_string());
     }
     rt.scan_running = true;
+    rt.last_local_scan_attempt_at = Some(Local::now());
   }
   refresh_tray(app);
   emit_if_open(app, "state-changed");
@@ -58,15 +86,22 @@ pub async fn perform_scan(app: &AppHandle) -> Result<Value, String> {
   {
     let mut rt = state.lock_runtime();
     rt.scan_running = false;
-    if let Ok(summary) = &result {
-      let today_tokens = summary.get("todayTokens").and_then(|v| v.as_u64());
-      let generated_at = summary
-        .get("generatedAt")
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
-        .unwrap_or_else(|| Local::now().to_rfc3339());
-      rt.today_tokens = today_tokens;
-      rt.last_refreshed_at = Some(generated_at);
+    rt.last_local_scan_attempt_at = Some(Local::now());
+    match &result {
+      Ok(summary) => {
+        rt.scan_consecutive_failures = 0;
+        let today_tokens = summary.get("todayTokens").and_then(|v| v.as_u64());
+        let generated_at = summary
+          .get("generatedAt")
+          .and_then(|v| v.as_str())
+          .map(str::to_string)
+          .unwrap_or_else(|| Local::now().to_rfc3339());
+        rt.today_tokens = today_tokens;
+        rt.last_refreshed_at = Some(generated_at);
+      }
+      Err(_) => {
+        rt.scan_consecutive_failures = rt.scan_consecutive_failures.saturating_add(1);
+      }
     }
   }
 
@@ -94,12 +129,21 @@ pub async fn perform_sync(app: &AppHandle, rebuild: bool) -> Result<Value, Strin
   emit_if_open(app, "state-changed");
 
   let result = run_sync(Some(app), &state, rebuild).await;
-  let sync_state_outcome = tokio::task::spawn_blocking(|| {
-    try_load_sync_state_from(&get_status_path())
+  let read_meta_fallback = result.is_err();
+  let (sync_state_outcome, fallback_meta) = tokio::task::spawn_blocking(move || {
+    let sync_state = try_load_sync_state_from(&get_status_path());
+    let meta = if read_meta_fallback {
+      Some(crate::analytics::read_meta_summary())
+    } else {
+      None
+    };
+    (sync_state, meta)
   })
   .await
-  .unwrap_or(ConfigLoadOutcome::TransientError);
+  .unwrap_or((ConfigLoadOutcome::TransientError, None));
 
+  let mut analytics_updated = false;
+  let mut needs_fallback_scan = false;
   let notify_msg: Option<(&str, String)> = {
     let mut rt = state.lock_runtime();
     rt.sync_running = false;
@@ -110,12 +154,43 @@ pub async fn perform_sync(app: &AppHandle, rebuild: bool) -> Result<Value, Strin
       ConfigLoadOutcome::TransientError => {}
     }
     match &result {
-      Ok(_) => {
+      Ok(payload) => {
         rt.consecutive_failures = 0;
         rt.auth_error_notified = false;
+        if let Some(analytics) = payload.get("analytics") {
+          let today_tokens = analytics.get("todayTokens").and_then(|v| v.as_u64());
+          let generated_at = analytics
+            .get("generatedAt")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| Local::now().to_rfc3339());
+          rt.today_tokens = today_tokens;
+          rt.last_refreshed_at = Some(generated_at);
+          rt.last_local_scan_attempt_at = Some(Local::now());
+          rt.scan_consecutive_failures = 0;
+          analytics_updated = true;
+        } else {
+          let skipped = payload
+            .get("result")
+            .and_then(|r| r.get("skipped"))
+            .and_then(|v| v.as_str())
+            .is_some();
+          if !skipped {
+            needs_fallback_scan = true;
+          }
+        }
         None
       }
       Err(err) => {
+        if let Some((today_tokens, Some(generated_at))) = fallback_meta {
+          if is_newer_timestamp(&generated_at, rt.last_refreshed_at.as_deref()) {
+            rt.today_tokens = today_tokens;
+            rt.last_refreshed_at = Some(generated_at);
+            rt.last_local_scan_attempt_at = Some(Local::now());
+            rt.scan_consecutive_failures = 0;
+            analytics_updated = true;
+          }
+        }
         rt.consecutive_failures = rt.consecutive_failures.saturating_add(1);
         if err.code == "auth_error" {
           if !rt.auth_error_notified {
@@ -142,14 +217,17 @@ pub async fn perform_sync(app: &AppHandle, rebuild: bool) -> Result<Value, Strin
   state.mark_self_write(WatchedFileKind::SyncStatus);
   refresh_tray(app);
   emit_if_open(app, "state-changed");
+  if analytics_updated {
+    emit_if_open(app, "usage-updated");
+  }
 
   if let Some((title, body)) = notify_msg {
     let _ = app.notification().builder().title(title).body(body).show();
   }
 
-  // If the window is open and sync succeeded, also refresh local usage report so
-  // cached totals/tools stay up-to-date.
-  if result.is_ok() && app.get_webview_window("main").is_some() {
+  // Fallback for older worker payloads or failed inline analytics writes: keep local
+  // usage DB and tray totals fresh even when minimized to tray.
+  if needs_fallback_scan {
     let _ = perform_scan(app).await;
   }
 
@@ -161,7 +239,7 @@ fn should_auto_sync(state: &AppState, now: DateTime<Local>) -> bool {
     return false;
   }
   let rt = state.lock_runtime();
-  if rt.sync_running || rt.desktop_settings.paused {
+  if rt.sync_running || rt.scan_running || rt.desktop_settings.paused {
     return false;
   }
   if !can_upload(rt.shared_config.as_ref(), &rt.desktop_settings) {
@@ -210,6 +288,55 @@ fn should_auto_sync(state: &AppState, now: DateTime<Local>) -> bool {
   }
 }
 
+pub fn should_auto_scan(state: &AppState, now: DateTime<Local>) -> bool {
+  if state.is_quitting.load(Ordering::SeqCst) {
+    return false;
+  }
+  let rt = state.lock_runtime();
+  if rt.scan_running || rt.sync_running {
+    return false;
+  }
+  let configured = rt.desktop_settings.auto_refresh_interval_ms;
+  if configured == 0 {
+    return false;
+  }
+
+  let base_interval_ms = configured.max(BACKGROUND_MIN_SCAN_INTERVAL_MS);
+  let required_wait_ms = scan_backoff_interval_ms(rt.scan_consecutive_failures, base_interval_ms);
+
+  let last_refreshed_dt = rt
+    .last_refreshed_at
+    .as_deref()
+    .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+    .map(|dt| dt.with_timezone(&Local));
+
+  if rt.scan_consecutive_failures == 0 {
+    let refreshed_before_today = last_refreshed_dt
+      .map(|dt| dt.date_naive() != now.date_naive())
+      .unwrap_or(true);
+    let attempted_today = rt
+      .last_local_scan_attempt_at
+      .map(|dt| dt.date_naive() == now.date_naive())
+      .unwrap_or(false);
+    if refreshed_before_today && !attempted_today {
+      return true;
+    }
+  }
+
+  let latest_ts = [last_refreshed_dt, rt.last_local_scan_attempt_at]
+    .into_iter()
+    .flatten()
+    .max();
+
+  match latest_ts {
+    Some(ts) => {
+      let elapsed_ms = now.signed_duration_since(ts).num_milliseconds();
+      elapsed_ms < 0 || (elapsed_ms as u64) >= required_wait_ms
+    }
+    None => true,
+  }
+}
+
 pub fn start_background_tasks(app: AppHandle) {
   start_heartbeat_scheduler(app.clone());
   start_file_watcher(app);
@@ -222,6 +349,7 @@ fn start_heartbeat_scheduler(app: AppHandle) {
     ticker.tick().await;
 
     let mut last_wall = SystemTime::now();
+    let mut last_local_date = Local::now().date_naive();
 
     loop {
       ticker.tick().await;
@@ -235,9 +363,20 @@ fn start_heartbeat_scheduler(app: AppHandle) {
         last_wall = SystemTime::now();
       }
 
+      let now = Local::now();
+      if now.date_naive() != last_local_date {
+        last_local_date = now.date_naive();
+        refresh_tray(&app);
+        emit_if_open(&app, "state-changed");
+      }
+
       let state = app.state::<AppState>();
-      if should_auto_sync(&state, Local::now()) {
+      if should_auto_sync(&state, now) {
         let _ = perform_sync(&app, false).await;
+      }
+
+      if should_auto_scan(&state, Local::now()) {
+        let _ = perform_scan(&app).await;
       }
     }
   });
@@ -441,5 +580,124 @@ mod tests {
 
     assert!(!should_auto_sync(&state, now));
     assert!(should_auto_sync(&state, now + ChronoDuration::minutes(4)));
+  }
+
+  #[test]
+  fn scan_backoff_scales_above_base_interval() {
+    assert_eq!(scan_backoff_interval_ms(0, 60_000), 60_000);
+    assert_eq!(scan_backoff_interval_ms(1, 60_000), 60_000);
+    assert_eq!(scan_backoff_interval_ms(2, 60_000), 5 * 60_000);
+    assert_eq!(scan_backoff_interval_ms(3, 60_000), 15 * 60_000);
+    assert_eq!(scan_backoff_interval_ms(4, 60_000), 30 * 60_000);
+    // Respects larger configured interval (5m) on first failure
+    assert_eq!(scan_backoff_interval_ms(1, 5 * 60_000), 5 * 60_000);
+  }
+
+  #[test]
+  fn should_auto_scan_enforces_background_floor_and_disabled_setting() {
+    let state = AppState::new();
+    let now = Local::now();
+    {
+      let mut rt = state.lock_runtime();
+      rt.desktop_settings.auto_refresh_interval_ms = 0;
+      rt.scan_running = false;
+      rt.sync_running = false;
+      rt.last_refreshed_at = None;
+      rt.last_local_scan_attempt_at = None;
+      rt.scan_consecutive_failures = 0;
+    }
+    assert!(!should_auto_scan(&state, now));
+
+    // Sub-minute setting (15s) is clamped to 60s in background scheduler.
+    {
+      let mut rt = state.lock_runtime();
+      rt.desktop_settings.auto_refresh_interval_ms = 15_000;
+      rt.last_refreshed_at = Some((now - ChronoDuration::seconds(30)).to_rfc3339());
+      rt.last_local_scan_attempt_at = Some(now - ChronoDuration::seconds(30));
+    }
+    assert!(!should_auto_scan(&state, now));
+    assert!(should_auto_scan(&state, now + ChronoDuration::seconds(35)));
+
+    // 5m setting is respected without shortening.
+    {
+      let mut rt = state.lock_runtime();
+      rt.desktop_settings.auto_refresh_interval_ms = 5 * 60_000;
+      rt.last_refreshed_at = Some((now - ChronoDuration::minutes(2)).to_rfc3339());
+      rt.last_local_scan_attempt_at = Some(now - ChronoDuration::minutes(2));
+    }
+    assert!(!should_auto_scan(&state, now));
+    assert!(should_auto_scan(&state, now + ChronoDuration::minutes(3)));
+  }
+
+  #[test]
+  fn should_auto_scan_triggers_immediately_on_day_rollover() {
+    use chrono::TimeZone;
+
+    let state = AppState::new();
+    let yesterday_late = Local
+      .with_ymd_and_hms(2026, 12, 14, 23, 59, 0)
+      .single()
+      .unwrap();
+    let today_early = Local
+      .with_ymd_and_hms(2026, 12, 15, 0, 0, 15)
+      .single()
+      .unwrap();
+
+    {
+      let mut rt = state.lock_runtime();
+      rt.desktop_settings.auto_refresh_interval_ms = 5 * 60_000;
+      rt.scan_running = false;
+      rt.sync_running = false;
+      rt.scan_consecutive_failures = 0;
+      rt.last_refreshed_at = Some(yesterday_late.to_rfc3339());
+      rt.last_local_scan_attempt_at = Some(yesterday_late);
+    }
+
+    // Even though only 75s elapsed (well under 5m), crossing midnight triggers promptly.
+    assert!(should_auto_scan(&state, today_early));
+  }
+
+  #[test]
+  fn should_auto_scan_respects_failure_backoff_and_running_guards() {
+    let state = AppState::new();
+    let now = Local::now();
+    {
+      let mut rt = state.lock_runtime();
+      rt.desktop_settings.auto_refresh_interval_ms = 60_000;
+      rt.scan_running = false;
+      rt.sync_running = true;
+      rt.last_refreshed_at = None;
+      rt.last_local_scan_attempt_at = None;
+      rt.scan_consecutive_failures = 0;
+    }
+    assert!(!should_auto_scan(&state, now));
+
+    {
+      let mut rt = state.lock_runtime();
+      rt.sync_running = false;
+      rt.scan_consecutive_failures = 2;
+      rt.last_refreshed_at = Some((now - ChronoDuration::hours(1)).to_rfc3339());
+      rt.last_local_scan_attempt_at = Some(now - ChronoDuration::minutes(2));
+    }
+    // 2 consecutive failures -> 5m backoff; 2m elapsed is not ready yet.
+    assert!(!should_auto_scan(&state, now));
+    assert!(should_auto_scan(&state, now + ChronoDuration::minutes(3)));
+  }
+
+  #[test]
+  fn is_newer_timestamp_compares_rfc3339_instants() {
+    assert!(is_newer_timestamp("2026-12-14T16:38:00Z", None));
+    assert!(is_newer_timestamp(
+      "2026-12-14T16:38:00Z",
+      Some("2026-12-14T16:37:00Z")
+    ));
+    assert!(!is_newer_timestamp(
+      "2026-12-14T16:37:00Z",
+      Some("2026-12-14T16:37:00Z")
+    ));
+    assert!(!is_newer_timestamp(
+      "2026-12-14T16:36:00Z",
+      Some("2026-12-14T16:37:00Z")
+    ));
   }
 }

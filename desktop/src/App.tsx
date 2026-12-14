@@ -40,6 +40,7 @@ import type {
 type NavTab = "analytics" | "settings";
 
 const MIN_FOCUS_REFRESH_GAP_MS = 15_000;
+const BACKGROUND_MIN_SCAN_INTERVAL_MS = 60_000;
 const STARTUP_UPDATE_CHECK_DELAY_MS = 3_000;
 
 function applyThemeClass(pref: ThemePreference): void {
@@ -317,9 +318,13 @@ export function App() {
         const lastMs = state.lastRefreshedAt
           ? Date.parse(state.lastRefreshedAt)
           : Number.NaN;
+        const openStaleThresholdMs = Math.min(
+          state.desktopSettings.autoRefreshIntervalMs,
+          BACKGROUND_MIN_SCAN_INTERVAL_MS,
+        );
         const staleOnOpen =
           state.desktopSettings.autoRefreshIntervalMs > 0 &&
-          (Number.isNaN(lastMs) || Date.now() - lastMs >= 30_000);
+          (Number.isNaN(lastMs) || Date.now() - lastMs >= openStaleThresholdMs);
 
         if (
           (state.todayTokens === null || staleOnOpen) &&
@@ -365,17 +370,25 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [bootstrapLoaded, handleCheckForUpdate]);
 
-  // Foreground-only auto-refresh: stops automatically when window closes to tray
-  // (WebView2 is destroyed), and catches up cleanly on window focus/visibility return.
+  // Background Rust scheduler maintains >= 60s refreshes even when closed to tray.
+  // Keep a foreground interval only for sub-minute cadences (15s/30s) while visible,
+  // and catch up cleanly on window focus/visibility return when stale.
   const autoRefreshMs = bootstrap?.desktopSettings.autoRefreshIntervalMs ?? 0;
   useEffect(() => {
     if (autoRefreshMs <= 0) return;
 
-    const timer = window.setInterval(() => {
-      if (document.visibilityState !== "hidden") {
-        void runSilentRefresh();
-      }
-    }, autoRefreshMs);
+    const timer =
+      autoRefreshMs < BACKGROUND_MIN_SCAN_INTERVAL_MS
+        ? window.setInterval(() => {
+            if (document.visibilityState === "hidden") return;
+            const lastIso = bootstrapRef.current?.lastRefreshedAt;
+            const lastMs = lastIso ? Date.parse(lastIso) : Number.NaN;
+            const freshnessGap = Math.max(5_000, autoRefreshMs - 2_000);
+            if (Number.isNaN(lastMs) || Date.now() - lastMs >= freshnessGap) {
+              void runSilentRefresh();
+            }
+          }, autoRefreshMs)
+        : null;
 
     const handleResume = () => {
       if (document.visibilityState === "hidden") return;
@@ -383,7 +396,7 @@ export function App() {
       const lastMs = lastIso ? Date.parse(lastIso) : Number.NaN;
       const threshold = Math.max(
         MIN_FOCUS_REFRESH_GAP_MS,
-        Math.min(autoRefreshMs, 30_000),
+        Math.min(autoRefreshMs, BACKGROUND_MIN_SCAN_INTERVAL_MS),
       );
       if (Number.isNaN(lastMs) || Date.now() - lastMs >= threshold) {
         void runSilentRefresh();
@@ -393,7 +406,9 @@ export function App() {
     document.addEventListener("visibilitychange", handleResume);
     window.addEventListener("focus", handleResume);
     return () => {
-      window.clearInterval(timer);
+      if (timer !== null) {
+        window.clearInterval(timer);
+      }
       document.removeEventListener("visibilitychange", handleResume);
       window.removeEventListener("focus", handleResume);
     };
