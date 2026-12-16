@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.41.1](https://github.com/GuJi08233/TokenArena/compare/v0.41.0...v0.41.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* remove Cursor usage parser and source ([8ada2f3](https://github.com/GuJi08233/TokenArena/commit/8ada2f345036bded54dd2324066cbc4acf6f2460))
+
 ## [0.41.0](https://github.com/GuJi08233/TokenArena/compare/v0.40.1...v0.41.0) (2026-12-14)
 
 
