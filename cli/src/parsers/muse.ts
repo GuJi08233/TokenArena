@@ -214,8 +214,8 @@ export class MuseParser implements IParser {
 
     // Muse is a hosted agent runtime that spawns high-volume automated runs
     // with no user message roles or active duration. Track token buckets only
-    // (mirroring CursorParser) so Muse usage counts toward tokens and cost
-    // without flooding session totals or the recent sessions list.
+    // so Muse usage counts toward tokens and cost without flooding session
+    // totals or the recent sessions list.
     const result: ParseResult = {
       buckets: aggregateToBuckets(entries),
       sessions: [],

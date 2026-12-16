@@ -249,7 +249,6 @@ ID 哈希、模型名规范化与原子写入。若宿主机能直达数据库 s
 |------|------|----------|
 | `CLAUDE_CONFIG_DIR` | Claude Code | `~/.claude` 与 `~/.config/claude`（多路径用系统路径分隔符分隔） |
 | `CODEX_HOME` | Codex | `~/.codex` |
-| `CURSOR_CONFIG_DIR` / `CURSOR_STATE_DB_PATH` / `CURSOR_WEB_BASE_URL` | Cursor | 系统配置目录下的 `Cursor` 状态库与接口 |
 | `KIRO_BASE_PATH` | Kiro | 系统配置目录下的 Kiro 数据目录 |
 | `QODERCN_CONFIG_DIR` | Qoder CN CLI | `~/.qoder-cn/projects` |
 | `SLOCK_HOME` | Raft | `~/.slock/agents/*/{.pi-sessions,.builtin-sessions}` |

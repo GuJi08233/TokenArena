@@ -1265,11 +1265,11 @@
   },
   "landing": {
     "metaTitle": "Token Arena — AI 编程 token 用量追踪与排行榜",
-    "metaDescription": "自动采集 Claude Code、Codex、Cursor 等本地 AI 编程工具的 token 用量，在网页仪表盘里分析用量，并和其他开发者一起上榜。开源，可自部署。",
+    "metaDescription": "自动采集 Claude Code、Codex、Gemini CLI 等本地 AI 编程工具的 token 用量，在网页仪表盘里分析用量，并和其他开发者一起上榜。开源，可自部署。",
     "hero": {
       "eyebrow": "开源的 AI 编程用量追踪平台",
       "title": "看清你每天在 AI 编程上用了多少 token",
-      "description": "Token Arena 自动采集 Claude Code、Codex、Cursor 等 {count} 种本地 AI 编程工具的用量，按工具、模型和项目拆解 token 与预估费用，还能和其他开发者一起上榜。",
+      "description": "Token Arena 自动采集 Claude Code、Codex、Gemini CLI 等 {count} 种本地 AI 编程工具的用量，按工具、模型和项目拆解 token 与预估费用，还能和其他开发者一起上榜。",
       "primaryCta": "开始使用",
       "secondaryCta": "查看排行榜"
     },

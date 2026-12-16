@@ -127,7 +127,7 @@ export const DOMAIN_BASELINES = [
   "",
   "ORGANIC / LEGITIMATE BASELINES (do NOT quarantine):",
   "- Typical impliedOutputTokensPerSec is 5–500 tok/s (heavy multi-agent parallel coding can reach 500–1,500 tok/s briefly).",
-  "- Modern agentic coding tools (Claude Code, Codex, Zcode, DeepSeek, Cursor, etc.) routinely achieve 90%–99.8% prompt-cache hit rates (cachedToInputRatio of 10–1,500+ with 50M–150M+ cachedTokens across 1–4 buckets) while generating normal organic output (impliedOutputTokensPerSec 5–500 tok/s, outputToInputRatio << 1); do NOT confuse normal prompt-cache re-reads with cache inflation.",
+  "- Modern agentic coding tools (Claude Code, Codex, Zcode, DeepSeek, Grok Build, etc.) routinely achieve 90%–99.8% prompt-cache hit rates (cachedToInputRatio of 10–1,500+ with 50M–150M+ cachedTokens across 1–4 buckets) while generating normal organic output (impliedOutputTokensPerSec 5–500 tok/s, outputToInputRatio << 1); do NOT confuse normal prompt-cache re-reads with cache inflation.",
   "- Unsplit-cache proxies (e.g., third-party OpenAI/Anthropic relays) legitimately report up to 210M inputTokens in a 30-minute bucket with low organic outputTokens and zeroCacheRatio near 1.0.",
   "- Legacy parsers occasionally double-count cache reads so cachedToInputRatio is approximately 1.0 (cached ≈ input).",
   "- First-time historical backfills have high medianIngestLagHours (days/weeks old) and high bucketCount on a new account with realistic non-round token distributions and normal output/input ratios.",

@@ -85,7 +85,7 @@ export const INGEST_MIN_TIMESTAMP_MS = Date.UTC(2020, 0, 1);
 /**
  * How far ahead of the server clock a reported timestamp may be.
  *
- * Date-only parsers (such as QwenPaw and Cursor) emit `YYYY-MM-DDT00:00:00Z`
+ * Date-only parsers (such as QwenPaw) emit `YYYY-MM-DDT00:00:00Z`
  * for the user's local calendar date, which in UTC+14 can be up to 14 hours
  * ahead of UTC; 15 hours allows that plus a 1-hour clock-skew margin.
  */

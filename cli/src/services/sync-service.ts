@@ -176,32 +176,6 @@ export interface SyncResult {
   skipped?: "locked";
 }
 
-const EXPIRED_CURSOR_AUTH_PATTERN =
-  /\b(?:401|403)\b|login expired|auth failed/i;
-
-function manifestHasSource(manifest: UploadManifest, source: string): boolean {
-  for (const key of Object.keys(manifest.buckets)) {
-    if (key.split("|")[1] === source) return true;
-  }
-  for (const key of Object.keys(manifest.sessions)) {
-    if (key.split("|")[1] === source) return true;
-  }
-  return false;
-}
-
-function isExpiredCursorAuthOnly(
-  source: string,
-  reason: string | undefined,
-  manifest: UploadManifest | null,
-): boolean {
-  return (
-    source === "cursor" &&
-    Boolean(reason && EXPIRED_CURSOR_AUTH_PATTERN.test(reason)) &&
-    manifest !== null &&
-    !manifestHasSource(manifest, "cursor")
-  );
-}
-
 function formatFailedSourceDetails(
   failedSources: string[],
   failedSourceReasons?: Record<string, string>,
@@ -762,34 +736,13 @@ export async function runSync(
       failedSourceReasons,
     } = parsed;
 
-    const previousManifestForRebuild = rebuild ? loadUploadManifest() : null;
-    const blockingRebuildSources = rebuild
-      ? failedSources.filter((src) => {
-          if (
-            isExpiredCursorAuthOnly(
-              src,
-              failedSourceReasons?.[src],
-              previousManifestForRebuild,
-            )
-          ) {
-            if (!quiet) {
-              logger.warn(
-                "Skipping expired cursor auth during rebuild (no prior Cursor history in local manifest).",
-              );
-            }
-            return false;
-          }
-          return true;
-        })
-      : failedSources;
-
-    if (rebuild && blockingRebuildSources.length > 0) {
+    if (rebuild && failedSources.length > 0) {
       const details = formatFailedSourceDetails(
-        blockingRebuildSources,
+        failedSources,
         failedSourceReasons,
       );
       throw new SyncFailure(
-        `Cannot rebuild: incomplete or failed parsers (${blockingRebuildSources.join(", ")}).${details} Remote history has not been changed.`,
+        `Cannot rebuild: incomplete or failed parsers (${failedSources.join(", ")}).${details} Remote history has not been changed.`,
         "error",
       );
     }
@@ -947,21 +900,13 @@ export async function runSync(
           previous: previousManifest,
           scopeChangedReasons: uploadDiff.scopeChangedReasons,
         });
-    const blockingResetSources = failedSources.filter(
-      (src) =>
-        !isExpiredCursorAuthOnly(
-          src,
-          failedSourceReasons?.[src],
-          previousManifest,
-        ),
-    );
-    if (snapshotResetDeviceId && blockingResetSources.length > 0) {
+    if (snapshotResetDeviceId && failedSources.length > 0) {
       const details = formatFailedSourceDetails(
-        blockingResetSources,
+        failedSources,
         failedSourceReasons,
       );
       throw new SyncFailure(
-        `Cannot replace the device snapshot: incomplete or failed parsers (${blockingResetSources.join(", ")}).${details} Remote history has not been changed.`,
+        `Cannot replace the device snapshot: incomplete or failed parsers (${failedSources.join(", ")}).${details} Remote history has not been changed.`,
         "error",
       );
     }

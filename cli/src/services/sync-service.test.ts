@@ -855,46 +855,6 @@ describe("runSync rebuild safeguards", () => {
     );
   });
 
-  it("allows rebuild when cursor fails with expired auth and local manifest has no prior cursor history", async () => {
-    rememberSnapshot();
-    snapshot.failedSources = ["cursor"];
-    (
-      snapshot as typeof snapshot & {
-        failedSourceReasons?: Record<string, string>;
-      }
-    ).failedSourceReasons = {
-      cursor: "Cursor usage export auth failed (401 Unauthorized)",
-    };
-
-    expect(await runSync(config, { ...options, rebuild: true })).toEqual({
-      buckets: 1,
-      sessions: 1,
-    });
-    expect(syncApi.deleteDeviceData).toHaveBeenCalledOnce();
-    expect(syncApi.ingest).toHaveBeenCalledOnce();
-  });
-
-  it("still blocks rebuild when cursor fails with expired auth and local manifest has prior cursor history", async () => {
-    rememberSnapshot();
-    if (!manifest) throw new Error("fixture");
-    manifest.buckets[
-      "device-current|cursor|gpt-5|proj|2026-03-26T10:00:00.000Z"
-    ] = "hash";
-    snapshot.failedSources = ["cursor"];
-    (
-      snapshot as typeof snapshot & {
-        failedSourceReasons?: Record<string, string>;
-      }
-    ).failedSourceReasons = {
-      cursor: "Cursor usage export auth failed (401 Unauthorized)",
-    };
-
-    await expect(
-      runSync(config, { ...options, rebuild: true }),
-    ).rejects.toThrow("incomplete or failed parsers (cursor)");
-    expect(syncApi.deleteDeviceData).not.toHaveBeenCalled();
-  });
-
   it("continues syncing healthy parser results during normal sync", async () => {
     snapshot.failedSources = ["unavailable-tool"];
     expect(await runSync(config, options)).toEqual({ buckets: 1, sessions: 1 });
@@ -903,17 +863,17 @@ describe("runSync rebuild safeguards", () => {
   });
 
   it("preserves previous manifest entries for failedSources without flagging pendingRebuildHint", async () => {
-    const cursorBucket: TokenBucket = { ...bucket(1), source: "cursor" };
-    const cursorSession: SessionMetadata = {
+    const opencodeBucket: TokenBucket = { ...bucket(1), source: "opencode" };
+    const opencodeSession: SessionMetadata = {
       ...session(1),
-      source: "cursor",
-      sessionHash: "cursor-session-1",
+      source: "opencode",
+      sessionHash: "opencode-session-1",
     };
-    snapshot.buckets = [bucket(0), cursorBucket];
-    snapshot.sessions = [session(0), cursorSession];
+    snapshot.buckets = [bucket(0), opencodeBucket];
+    snapshot.sessions = [session(0), opencodeSession];
     rememberSnapshot();
 
-    // Now cursor transiently fails, while codex has an updated bucket.
+    // Now opencode transiently fails, while codex has an updated bucket.
     const updatedCodexBucket: TokenBucket = {
       ...bucket(0),
       outputTokens: 99,
@@ -923,7 +883,7 @@ describe("runSync rebuild safeguards", () => {
       buckets: [updatedCodexBucket],
       sessions: [session(0)],
       parserResults: [],
-      failedSources: ["cursor"],
+      failedSources: ["opencode"],
     };
 
     expect(await runSync(config, options)).toEqual({ buckets: 1, sessions: 0 });
@@ -931,15 +891,15 @@ describe("runSync rebuild safeguards", () => {
       buckets: 1,
       sessions: 0,
     });
-    // Manifest still contains both codex AND carried-forward cursor entries.
+    // Manifest still contains both codex AND carried-forward opencode entries.
     expect(Object.keys(manifest?.buckets ?? {})).toHaveLength(2);
     expect(Object.keys(manifest?.sessions ?? {})).toHaveLength(2);
 
-    // When cursor recovers with unchanged data, nothing needs re-uploading.
+    // When opencode recovers with unchanged data, nothing needs re-uploading.
     syncApi.ingest.mockClear();
     snapshot = {
-      buckets: [updatedCodexBucket, cursorBucket],
-      sessions: [session(0), cursorSession],
+      buckets: [updatedCodexBucket, opencodeBucket],
+      sessions: [session(0), opencodeSession],
       parserResults: [],
       failedSources: [],
     };

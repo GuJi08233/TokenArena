@@ -20,7 +20,6 @@ export default defineConfig({
         "src/commands/home.ts",
         "src/services/sync-service.ts",
         "src/parsers/kiro.ts",
-        "src/parsers/cursor.ts",
         "src/parsers/hermes.ts",
         "src/parsers/opencode.ts",
       ],

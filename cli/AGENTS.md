@@ -18,7 +18,7 @@ The following modules are excluded from coverage because they require OS-level o
 - `src/infrastructure/api/client.ts` — raw HTTP client with Node http/https
 - `src/commands/home.ts` — interactive TUI dashboard
 - `src/services/sync-service.ts` — complex sync orchestrator (locks, HTTP, manifest)
-- `src/parsers/kiro.ts`, `src/parsers/cursor.ts`, `src/parsers/hermes.ts`, `src/parsers/opencode.ts` — parsers with complex file system operations
+- `src/parsers/kiro.ts`, `src/parsers/hermes.ts`, `src/parsers/opencode.ts` — parsers with complex file system operations
 
 - Place `*.test.ts` files beside the source they cover.
 - Treat `pnpm check`, `pnpm build`, and `pnpm test:cli` as required gates before merging.

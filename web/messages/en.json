@@ -1265,11 +1265,11 @@
   },
   "landing": {
     "metaTitle": "Token Arena — AI coding token usage tracking and leaderboards",
-    "metaDescription": "Collect token usage from Claude Code, Codex, Cursor and other local AI coding tools, analyze it on a web dashboard, and climb the leaderboard with other developers. Open source and self-hostable.",
+    "metaDescription": "Collect token usage from Claude Code, Codex, Gemini CLI and other local AI coding tools, analyze it on a web dashboard, and climb the leaderboard with other developers. Open source and self-hostable.",
     "hero": {
       "eyebrow": "Open-source AI coding usage tracker",
       "title": "See how many tokens you spend on AI coding every day",
-      "description": "Token Arena collects usage from {count} local AI coding tools such as Claude Code, Codex and Cursor, breaks down tokens and estimated cost by tool, model and project, and ranks you against other developers.",
+      "description": "Token Arena collects usage from {count} local AI coding tools such as Claude Code, Codex and Gemini CLI, breaks down tokens and estimated cost by tool, model and project, and ranks you against other developers.",
       "primaryCta": "Get started",
       "secondaryCta": "View leaderboard"
     },

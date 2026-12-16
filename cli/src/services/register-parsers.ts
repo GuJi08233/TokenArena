@@ -1,5 +1,5 @@
 // Static imports preserve exact registration order while letting tsup bundle
-// all 47 parsers into a single lazy chunk loaded via `import("./services/register-parsers.js")`.
+// all 46 parsers into a single lazy chunk loaded via `import("./services/register-parsers.js")`.
 import "../parsers/claude-code.js";
 import "../parsers/codex.js";
 import "../parsers/crush.js";
@@ -23,7 +23,6 @@ import "../parsers/kiro.js";
 import "../parsers/roo-code.js";
 import "../parsers/snow.js";
 import "../parsers/snow-app.js";
-import "../parsers/cursor.js";
 import "../parsers/zcode.js";
 import "../parsers/qodercli.js";
 import "../parsers/grok-build.js";
