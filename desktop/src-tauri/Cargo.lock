@@ -4342,7 +4342,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tokenarena-desktop"
-version = "0.41.1"
+version = "0.42.1"
 dependencies = [
  "chrono",
  "futures-util",

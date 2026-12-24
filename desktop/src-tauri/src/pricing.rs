@@ -210,93 +210,118 @@ pub fn strip_date_snapshot_suffix(candidate: &str) -> Option<String> {
   }
 }
 
+fn ascii_tail(s: &str, tail_len: usize) -> Option<(&str, &str)> {
+  if s.len() <= tail_len {
+    return None;
+  }
+  let split = s.len() - tail_len;
+  let head = s.get(..split)?;
+  let tail = s.get(split..)?;
+  if tail.is_ascii() {
+    Some((head, tail))
+  } else {
+    None
+  }
+}
+
 fn strip_date_suffix_inner(s: &str) -> Option<&str> {
   if let Some(idx) = s.rfind("-expires-on-") {
-    let tail = &s[idx + "-expires-on-".len()..];
-    let clean = tail.replace('-', "");
-    if (clean.len() == 8 || clean.len() == 4) && clean.chars().all(|c| c.is_ascii_digit()) {
-      return Some(&s[..idx]);
+    if let (Some(head), Some(tail)) = (s.get(..idx), s.get(idx + "-expires-on-".len()..)) {
+      let clean = tail.replace('-', "");
+      if (clean.len() == 8 || clean.len() == 4) && clean.chars().all(|c| c.is_ascii_digit()) {
+        return Some(head);
+      }
     }
   }
 
-  // `-YYYY-MM-DD` (11 chars)
-  if s.len() > 11 {
-    let tail = &s[s.len() - 11..];
+  // `-YYYY-MM-DD` (11 ASCII chars)
+  if let Some((head, tail)) = ascii_tail(s, 11) {
     let bytes = tail.as_bytes();
     if bytes[0] == b'-' && bytes[5] == b'-' && bytes[8] == b'-' {
-      if let (Ok(y), Ok(m), Ok(d)) = (
-        tail[1..5].parse::<u32>(),
-        tail[6..8].parse::<u32>(),
-        tail[9..11].parse::<u32>(),
-      ) {
-        if is_year_month_day(y, m, d) {
-          return Some(&s[..s.len() - 11]);
+      if let (Some(ys), Some(ms), Some(ds)) = (tail.get(1..5), tail.get(6..8), tail.get(9..11)) {
+        if let (Ok(y), Ok(m), Ok(d)) = (ys.parse::<u32>(), ms.parse::<u32>(), ds.parse::<u32>()) {
+          if is_year_month_day(y, m, d) {
+            return Some(head);
+          }
         }
       }
     }
   }
 
-  // `-YYYYMMDD` (9 chars)
-  if s.len() > 9 {
-    let tail = &s[s.len() - 9..];
-    if tail.starts_with("-20") && tail[1..].chars().all(|c| c.is_ascii_digit()) {
-      if let (Ok(y), Ok(m), Ok(d)) = (
-        tail[1..5].parse::<u32>(),
-        tail[5..7].parse::<u32>(),
-        tail[7..9].parse::<u32>(),
-      ) {
-        if is_year_month_day(y, m, d) {
-          return Some(&s[..s.len() - 9]);
+  // `-YYYYMMDD` (9 ASCII chars)
+  if let Some((head, tail)) = ascii_tail(s, 9) {
+    if tail.starts_with("-20")
+      && tail
+        .get(1..)
+        .is_some_and(|digits| digits.chars().all(|c| c.is_ascii_digit()))
+    {
+      if let (Some(ys), Some(ms), Some(ds)) = (tail.get(1..5), tail.get(5..7), tail.get(7..9)) {
+        if let (Ok(y), Ok(m), Ok(d)) = (ys.parse::<u32>(), ms.parse::<u32>(), ds.parse::<u32>()) {
+          if is_year_month_day(y, m, d) {
+            return Some(head);
+          }
         }
       }
     }
   }
 
-  // `-MM-YYYY` (8 chars)
-  if s.len() > 8 {
-    let tail = &s[s.len() - 8..];
+  // `-MM-YYYY` (8 ASCII chars)
+  if let Some((head, tail)) = ascii_tail(s, 8) {
     let bytes = tail.as_bytes();
     if bytes[0] == b'-' && bytes[3] == b'-' {
-      if let (Ok(m), Ok(y)) = (tail[1..3].parse::<u32>(), tail[4..8].parse::<u32>()) {
-        if (2000..=2099).contains(&y) && (1..=12).contains(&m) {
-          return Some(&s[..s.len() - 8]);
+      if let (Some(ms), Some(ys)) = (tail.get(1..3), tail.get(4..8)) {
+        if let (Ok(m), Ok(y)) = (ms.parse::<u32>(), ys.parse::<u32>()) {
+          if (2000..=2099).contains(&y) && (1..=12).contains(&m) {
+            return Some(head);
+          }
         }
       }
     }
   }
 
-  // `-YYYYMM` or `-YYMMDD` (7 chars)
-  if s.len() > 7 {
-    let tail = &s[s.len() - 7..];
-    if tail.starts_with('-') && tail[1..].chars().all(|c| c.is_ascii_digit()) {
+  // `-YYYYMM` or `-YYMMDD` (7 ASCII chars)
+  if let Some((head, tail)) = ascii_tail(s, 7) {
+    if tail.starts_with('-')
+      && tail
+        .get(1..)
+        .is_some_and(|digits| digits.chars().all(|c| c.is_ascii_digit()))
+    {
       if tail.starts_with("-20") {
-        if let (Ok(y), Ok(m)) = (tail[1..5].parse::<u32>(), tail[5..7].parse::<u32>()) {
-          if (2000..=2099).contains(&y) && (1..=12).contains(&m) {
-            return Some(&s[..s.len() - 7]);
+        if let (Some(ys), Some(ms)) = (tail.get(1..5), tail.get(5..7)) {
+          if let (Ok(y), Ok(m)) = (ys.parse::<u32>(), ms.parse::<u32>()) {
+            if (2000..=2099).contains(&y) && (1..=12).contains(&m) {
+              return Some(head);
+            }
           }
         }
       }
       if tail.starts_with("-2") {
-        if let (Ok(yy), Ok(m), Ok(d)) = (
-          tail[1..3].parse::<u32>(),
-          tail[3..5].parse::<u32>(),
-          tail[5..7].parse::<u32>(),
-        ) {
-          if is_year_month_day(2000 + yy, m, d) {
-            return Some(&s[..s.len() - 7]);
+        if let (Some(yys), Some(ms), Some(ds)) = (tail.get(1..3), tail.get(3..5), tail.get(5..7))
+        {
+          if let (Ok(yy), Ok(m), Ok(d)) =
+            (yys.parse::<u32>(), ms.parse::<u32>(), ds.parse::<u32>())
+          {
+            if is_year_month_day(2000 + yy, m, d) {
+              return Some(head);
+            }
           }
         }
       }
     }
   }
 
-  // `-MMDD` or `-YYMM` (5 chars)
-  if s.len() > 5 {
-    let tail = &s[s.len() - 5..];
-    if tail.starts_with('-') && tail[1..].chars().all(|c| c.is_ascii_digit()) {
-      if let (Ok(a), Ok(b)) = (tail[1..3].parse::<u32>(), tail[3..5].parse::<u32>()) {
-        if is_month_day(a, b) || ((23..=29).contains(&a) && (1..=12).contains(&b)) {
-          return Some(&s[..s.len() - 5]);
+  // `-MMDD` or `-YYMM` (5 ASCII chars)
+  if let Some((head, tail)) = ascii_tail(s, 5) {
+    if tail.starts_with('-')
+      && tail
+        .get(1..)
+        .is_some_and(|digits| digits.chars().all(|c| c.is_ascii_digit()))
+    {
+      if let (Some(as_), Some(bs)) = (tail.get(1..3), tail.get(3..5)) {
+        if let (Ok(a), Ok(b)) = (as_.parse::<u32>(), bs.parse::<u32>()) {
+          if is_month_day(a, b) || ((23..=29).contains(&a) && (1..=12).contains(&b)) {
+            return Some(head);
+          }
         }
       }
     }
@@ -333,21 +358,32 @@ fn strip_paren_modifier_tags(s: &str) -> String {
     "reasoning",
   ];
   let mut result = s.to_string();
+  let mut search_from = 0usize;
   loop {
-    let Some(open) = result.find('(') else {
+    let Some(search_slice) = result.get(search_from..) else {
       break;
     };
-    let Some(rel_close) = result[open + 1..].find(')') else {
+    let Some(rel_open) = search_slice.find('(') else {
+      break;
+    };
+    let open = search_from + rel_open;
+    let Some(after_open) = result.get(open + 1..) else {
+      break;
+    };
+    let Some(rel_close) = after_open.find(')') else {
       break;
     };
     let close = open + 1 + rel_close;
-    let inner = result[open + 1..close].trim();
+    let Some(inner) = result.get(open + 1..close).map(str::trim) else {
+      break;
+    };
     let is_mod = TAGS.iter().any(|t| inner.eq_ignore_ascii_case(t))
       || (!inner.is_empty() && inner.chars().all(|c| c.is_ascii_digit()));
     if is_mod {
       result.replace_range(open..=close, "");
+      search_from = open;
     } else {
-      break;
+      search_from = close + 1;
     }
   }
   result.trim().to_string()
@@ -377,8 +413,9 @@ fn swap_claude_version_tier(dashed: &str) -> Option<String> {
   for tier in ["opus", "sonnet", "haiku", "fable"] {
     let needle = format!("-{tier}");
     if let Some(pos) = rest.find(&needle) {
-      let ver = &rest[..pos];
-      let after = &rest[pos + needle.len()..];
+      let (Some(ver), Some(after)) = (rest.get(..pos), rest.get(pos + needle.len()..)) else {
+        continue;
+      };
       if !ver.is_empty()
         && ver
           .chars()
@@ -438,17 +475,20 @@ fn build_deepseek_aliases(candidate: &str) -> Vec<String> {
   let Some(dash_pos) = rest.find('-') else {
     return Vec::new();
   };
-  let major = &rest[..dash_pos];
+  let (Some(major), Some(after_major)) = (rest.get(..dash_pos), rest.get(dash_pos + 1..)) else {
+    return Vec::new();
+  };
   if major.is_empty() || !major.chars().all(|c| c.is_ascii_digit()) {
     return Vec::new();
   }
-  let after_major = &rest[dash_pos + 1..];
   let minor_end = after_major.find('-').unwrap_or(after_major.len());
-  let minor = &after_major[..minor_end];
+  let (Some(minor), Some(tail)) = (after_major.get(..minor_end), after_major.get(minor_end..))
+  else {
+    return Vec::new();
+  };
   if minor.is_empty() || !minor.chars().all(|c| c.is_ascii_digit()) {
     return Vec::new();
   }
-  let tail = &after_major[minor_end..];
   vec![format!("deepseek-v{major}.{minor}{tail}")]
 }
 
@@ -469,8 +509,10 @@ fn build_effort_aliases(candidate: &str) -> Vec<String> {
 
   if candidate.starts_with("deepseek-") {
     if let Some(base) = candidate.strip_suffix("-max") {
-      if base.len() > "deepseek-".len() && base["deepseek-".len()..].contains('-') {
-        return vec![base.to_string()];
+      if let Some(rest) = base.strip_prefix("deepseek-") {
+        if !rest.is_empty() && rest.contains('-') {
+          return vec![base.to_string()];
+        }
       }
     }
   }
@@ -482,7 +524,8 @@ fn build_effort_aliases(candidate: &str) -> Vec<String> {
   if base == candidate {
     return Vec::new();
   }
-  let allows_bare = matches!(*prefix, "o1-" | "o3-" | "o4-") && base == &prefix[..prefix.len() - 1];
+  let allows_bare =
+    matches!(*prefix, "o1-" | "o3-" | "o4-") && base == prefix.trim_end_matches('-');
   if base.len() <= prefix.len() && !allows_bare {
     return Vec::new();
   }
@@ -1658,5 +1701,49 @@ mod tests {
     let acme = catalog.resolve_model("acme-coder-pro").unwrap();
     assert!((acme.cost.input.unwrap() - 0.8).abs() < 1e-5);
     assert!((acme.cost.output.unwrap() - 3.2).abs() < 1e-5);
+  }
+
+  #[test]
+  fn handles_non_ascii_cjk_and_emoji_model_names_across_all_byte_offsets_without_panicking() {
+    let tricky_models = [
+      "claude-4.6-聊天",
+      "claude-纯文本聊天",
+      "claude-4.5-sonnet-聊天-20250929",
+      "claude (聊天) (high)",
+      "deepseek-v3-2-推理(聊天)(xhigh)[1m]",
+      "gpt-5.4-🚀-2026-12-24",
+      "豆包-1.5-pro-32k-250115",
+      "通义千问-max-latest",
+      "聊天",
+      "🚀🔥✨",
+    ];
+    for model in tricky_models {
+      let cands = build_model_lookup_candidates(model);
+      assert!(!cands.is_empty());
+      let _ = estimate_model_cost(model, 1000, 500, 200, 100, 50);
+    }
+
+    assert_eq!(
+      strip_date_snapshot_suffix("claude-4.5-sonnet-聊天-20250929").as_deref(),
+      Some("claude-4.5-sonnet-聊天")
+    );
+    assert_eq!(
+      strip_date_snapshot_suffix("豆包-1.5-pro-250115").as_deref(),
+      Some("豆包-1.5-pro")
+    );
+    assert!(
+      build_model_lookup_candidates("claude-sonnet-4-5 (聊天) (high)")
+        .contains(&"claude-sonnet-4-5-(聊天)".to_string())
+    );
+
+    // Exhaustively test prefix lengths 0..=30 followed by 2-byte, 3-byte, and 4-byte UTF-8 chars.
+    for prefix_len in 0..=30 {
+      let prefix = "a".repeat(prefix_len);
+      for suffix in ["é", "聊", "聊天", "纯文本聊天", "🚀", "-聊天", "-2025-聊"] {
+        let sample = format!("{prefix}{suffix}");
+        let _ = strip_date_snapshot_suffix(&sample);
+        let _ = build_model_lookup_candidates(&sample);
+      }
+    }
   }
 }

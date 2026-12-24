@@ -2744,4 +2744,54 @@ mod tests {
 
     let _ = fs::remove_dir_all(db_path.parent().unwrap());
   }
+
+  #[tokio::test]
+  async fn smoke_real_analytics_db_when_env_set() {
+    let Ok(raw_path) = std::env::var("TA_SMOKE_DB_PATH") else {
+      return;
+    };
+    let db_path = std::path::PathBuf::from(raw_path);
+    if !db_path.is_file() {
+      return;
+    }
+    if std::env::var("TA_SMOKE_LIVE_PRICING").as_deref() == Ok("1") {
+      let status = crate::pricing::refresh_pricing_catalog()
+        .await
+        .expect("live pricing catalog refresh should succeed");
+      assert!(status.model_count > 100);
+    }
+
+    let now = Local::now();
+    let _ = read_meta_summary_from(&db_path);
+    let _ = read_today_cost_usd_from(&db_path, now);
+
+    for preset in ["today", "24h", "7d", "30d", "all"] {
+      let filter = UsageFilter {
+        preset: preset.to_string(),
+        ..Default::default()
+      };
+      let overview = query_overview_from(&db_path, &filter, now).unwrap();
+      assert!(overview.summary.estimated_cost_usd.is_finite());
+      for dim in ["model", "tool", "project"] {
+        let rows = query_dimension_stats_from(&db_path, &filter, dim, now).unwrap();
+        for row in rows {
+          assert!(row.estimated_cost_usd.is_finite());
+        }
+      }
+    }
+
+    let all_filter = UsageFilter {
+      preset: "all".to_string(),
+      ..Default::default()
+    };
+    let heatmap = query_heatmap_from(&db_path, &all_filter, now).unwrap();
+    assert!(!heatmap.days.is_empty());
+
+    let reqs = query_requests_from(&db_path, &all_filter, "cost", "desc", 1, 20, now).unwrap();
+    if let Some(first) = reqs.items.first() {
+      let _ = query_request_detail_from(&db_path, first.id).unwrap();
+    }
+    let _ = query_sessions_from(&db_path, &all_filter, "cost", "desc", 1, 20, now).unwrap();
+    let _ = query_tools_status_from(&db_path).unwrap();
+  }
 }
