@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.42.0](https://github.com/GuJi08233/TokenArena/compare/v0.41.1...v0.42.0) (2026-12-24)
+
+
+### Features
+
+* **desktop:** add multi-source model pricing and cost analytics ([10762f7](https://github.com/GuJi08233/TokenArena/commit/10762f75fd858660f82fdd42d06fa114676f3caf))
+
+
+### Bug Fixes
+
+* **web,cli:** raise 30m bucket cache token ceiling to 500M ([5b3896e](https://github.com/GuJi08233/TokenArena/commit/5b3896e044f3eb5cd4bba4642477c6802d2b3d87))
+* **web,cli:** relax swarm upload ceilings and pace sliced batches with backpressure ([5d03f1b](https://github.com/GuJi08233/TokenArena/commit/5d03f1b02c80d39ffaeb485fd60555c51578d840))
+
 ## [0.41.1](https://github.com/GuJi08233/TokenArena/compare/v0.41.0...v0.41.1) (2026-12-16)
 
 
