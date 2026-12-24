@@ -71,7 +71,7 @@ function buildTransactionClient() {
       upsert: vi.fn().mockResolvedValue({}),
     },
     usageApiKey: { updateMany: vi.fn().mockResolvedValue({ count: 1 }) },
-    usageBucket: { upsert: vi.fn().mockResolvedValue({}) },
+    usageBucket: { findMany: vi.fn().mockResolvedValue([]) },
     usageSession: { upsert: vi.fn().mockResolvedValue({}) },
   };
 }
@@ -158,7 +158,7 @@ describe("ingestUsagePayload", () => {
         userId: "user-1",
         deviceId: "dev-1",
       },
-      select: { source: true, firstMessageAt: true },
+      select: { source: true, firstMessageAt: true, lastMessageAt: true },
     });
     expect(tx.usageBucket.deleteMany).toHaveBeenCalledWith({
       where: { userId: "user-1", deviceId: "dev-1" },
@@ -1133,7 +1133,7 @@ describe("ingestUsagePayload", () => {
     expect(txFull.device.upsert).not.toHaveBeenCalled();
 
     const txExisting = buildTransactionClient();
-    txExisting.device.findUnique.mockResolvedValue({ id: "existing-id" });
+    txExisting.device.findUnique.mockResolvedValue({ hostname: "macbook-pro" });
     txExisting.device.count.mockResolvedValue(MAX_DEVICES_PER_USER);
     mocks.prisma.$transaction.mockImplementation(async (callback) =>
       callback(txExisting),

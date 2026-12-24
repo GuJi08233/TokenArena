@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   prisma: {
     $transaction: vi.fn(),
     $executeRaw: vi.fn(),
+    moderationJob: { findFirst: vi.fn().mockResolvedValue(null) },
     usageAnomalyReview: {
       findUnique: vi.fn(),
       findMany: vi.fn(),
@@ -62,106 +63,91 @@ describe("admin moderation review action route", () => {
     mocks.prisma.usageAnomalyReview.updateMany.mockResolvedValue({ count: 0 });
   });
 
-  it("approving a review revokes both linked and substantially overlapping windowed exclusions without touching whole-account exclusions", async () => {
-    const windowStart = new Date("2026-11-14T17:30:00.000Z");
-    const windowEnd = new Date("2026-12-10T15:00:00.000Z");
-
-    mocks.prisma.usageAnomalyReview.findUnique.mockResolvedValue({
-      id: "rev-1",
-      userId: "user-rina",
-      source: "dsh",
-      windowStart,
-      windowEnd,
-      status: "quarantined",
-      triggeredReason: "batch_total_tokens_ge_50m,cross_device_exact_dup",
-    });
-    mocks.prisma.usageAnomalyReview.update.mockResolvedValueOnce({
-      id: "rev-1",
-      status: "approved",
-      user: { id: "user-rina", name: "Rina", username: "rina", image: null },
-    });
-    mocks.prisma.leaderboardExclusion.findMany.mockResolvedValueOnce([
-      // Directly linked exclusion
-      {
-        id: "ex-1",
-        reviewId: "rev-1",
-        source: "dsh",
-        windowStart,
-        windowEnd,
-      },
-      // Overlapping sibling exclusion from 30 minutes earlier
-      {
-        id: "ex-2",
-        reviewId: "rev-2",
-        source: "dsh",
-        windowStart,
-        windowEnd: new Date("2026-12-10T14:30:00.000Z"),
-      },
-      // Different source -> must stay intact
-      {
-        id: "ex-other-source",
-        reviewId: "rev-other",
-        source: "codex",
-        windowStart,
-        windowEnd,
-      },
-      // Whole-account exclusion -> must NEVER be revoked by a windowed review approval
-      {
-        id: "ex-whole",
-        reviewId: null,
-        source: null,
-        windowStart: null,
-        windowEnd: null,
-      },
-    ]);
-    mocks.prisma.usageAnomalyReview.findMany.mockResolvedValueOnce([
-      {
-        id: "rev-2",
-        windowStart,
-        windowEnd: new Date("2026-12-10T14:30:00.000Z"),
-      },
-      {
-        id: "rev-tiny",
-        windowStart: new Date("2026-12-10T10:00:00.000Z"),
-        windowEnd: new Date("2026-12-10T10:30:00.000Z"),
-      },
-    ]);
-
-    const response = await POST(
+  const updatedAt = new Date("2026-12-10T15:10:00Z");
+  const review = {
+    id: "rev-1",
+    userId: "user-rina",
+    source: "dsh",
+    inputHash: null,
+    updatedAt,
+    windowStart: new Date("2026-12-09T17:30:00Z"),
+    windowEnd: new Date("2026-12-10T15:00:00Z"),
+    status: "quarantined",
+    triggeredReason: "batch_total_tokens_ge_50m",
+  };
+  function post(body: unknown) {
+    return POST(
       new Request("https://arena.example/api/admin/moderation/reviews/rev-1", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "approve" }),
+        body: JSON.stringify(body),
       }),
-      { params: Promise.resolve({ id: "rev-1" }) },
+      { params: Promise.resolve({ id: review.id }) },
     );
+  }
 
+  it("revokes only exclusions linked to the approved review, including legacy records", async () => {
+    mocks.prisma.usageAnomalyReview.findUnique.mockResolvedValue(review);
+    mocks.prisma.usageAnomalyReview.update.mockResolvedValueOnce({
+      ...review,
+      status: "approved",
+    });
+    mocks.prisma.leaderboardExclusion.findMany.mockResolvedValueOnce([
+      { id: "ex-1" },
+    ]);
+    const response = await post({
+      action: "approve",
+      inputHash: null,
+      updatedAt,
+    });
     expect(response.status).toBe(200);
-    expect(mocks.revokeLeaderboardExclusionAndRecompute).toHaveBeenCalledTimes(
-      2,
-    );
+    expect(mocks.prisma.leaderboardExclusion.findMany).toHaveBeenCalledWith({
+      where: {
+        userId: review.userId,
+        source: "dsh",
+        reviewId: review.id,
+        active: true,
+      },
+      select: { id: true },
+    });
+    expect(mocks.revokeLeaderboardExclusionAndRecompute).toHaveBeenCalledOnce();
     expect(mocks.revokeLeaderboardExclusionAndRecompute).toHaveBeenCalledWith(
       "ex-1",
       mocks.prisma,
     );
-    expect(mocks.revokeLeaderboardExclusionAndRecompute).toHaveBeenCalledWith(
-      "ex-2",
-      mocks.prisma,
-    );
-    expect(
-      mocks.revokeLeaderboardExclusionAndRecompute,
-    ).not.toHaveBeenCalledWith("ex-other-source", mocks.prisma);
-    expect(
-      mocks.revokeLeaderboardExclusionAndRecompute,
-    ).not.toHaveBeenCalledWith("ex-whole", mocks.prisma);
+    expect(mocks.prisma.usageAnomalyReview.updateMany).not.toHaveBeenCalled();
+  });
 
-    // Sibling overlapping quarantined review is also approved & archived; tiny spike untouched.
-    expect(mocks.prisma.usageAnomalyReview.updateMany).toHaveBeenCalledWith({
-      where: { id: { in: ["rev-2"] } },
-      data: expect.objectContaining({
-        status: "approved",
-        reviewedById: "admin-1",
-      }),
+  it.each([
+    "approve",
+    "dismiss",
+    "quarantine",
+    "archive",
+    "unarchive",
+  ])("rejects %s without the original version or after a new verdict", async (action) => {
+    mocks.prisma.usageAnomalyReview.findUnique.mockResolvedValue(review);
+    for (const body of [
+      { action },
+      { action, updatedAt, inputHash: "a".repeat(64) },
+      { action, inputHash: null, updatedAt: new Date(0) },
+    ]) {
+      const response = await post(body);
+      expect(response.status).toBe(409);
+      expect(await response.json()).toEqual({ error: "REVIEW_CONFLICT" });
+    }
+    expect(mocks.prisma.usageAnomalyReview.update).not.toHaveBeenCalled();
+    expect(mocks.revokeLeaderboardExclusionAndRecompute).not.toHaveBeenCalled();
+  });
+
+  it("checks the locked record if evidence changed while waiting for the user lock", async () => {
+    mocks.prisma.usageAnomalyReview.findUnique
+      .mockResolvedValueOnce(review)
+      .mockResolvedValueOnce({ ...review, inputHash: "b".repeat(64) });
+    const response = await post({
+      action: "approve",
+      inputHash: null,
+      updatedAt,
     });
+    expect(response.status).toBe(409);
+    expect(mocks.prisma.usageAnomalyReview.update).not.toHaveBeenCalled();
   });
 });

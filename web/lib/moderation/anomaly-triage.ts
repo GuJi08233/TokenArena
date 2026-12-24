@@ -81,6 +81,8 @@ export type UserTelemetryFeatures = {
   dailyJumpVs14dMedian: number | null;
   maxConsecutive30mBuckets: number;
   rawVsMergedActiveSecondsRatio: number;
+  hasConcurrentSessions: boolean;
+  hasUncoveredGeneration: boolean;
   sampleBuckets: SampleBucketFeature[];
 };
 
@@ -166,7 +168,7 @@ export function shouldTriggerAnomalyTriage(payload: {
     "crossDeviceExactDupCount" | "crossDeviceExactDupDeviceCount"
   >;
 }): AnomalyTriageTriggerResult {
-  const buckets = payload.buckets;
+  const buckets = payload.buckets.filter((b) => b.totalTokens > 0);
   if (buckets.length === 0) {
     return { triggered: false, reason: null };
   }
@@ -262,12 +264,92 @@ type CountRow = {
   cnt: bigint | number | null;
 };
 
+// 有生成量时，其他仅输入时段的会话不能为生成速率提供证据。
+export function reviewActivitySlots(buckets: SampleBucketFeature[]) {
+  const generating = buckets.filter(
+    (b) => b.outputTokens + b.reasoningTokens > 0,
+  );
+  const timestamps = (generating.length ? generating : buckets).map((b) =>
+    Date.parse(b.bucketStart),
+  );
+  return [...new Set(timestamps)]
+    .sort((a, b) => a - b)
+    .map((start) => ({
+      start,
+      end: Math.min(
+        start + BUCKET_SLOT_MS,
+        startOfShanghaiDay(new Date(start)).getTime() + MS_PER_DAY,
+      ),
+      generating: generating.length > 0,
+    }));
+}
+
+// 把空档从时间轴扣除，跨多个桶的会话只用一次活跃秒数。
+function sessionActivity(
+  buckets: SampleBucketFeature[],
+  sessions: ReviewWindow["sessions"],
+) {
+  const activity = reviewActivitySlots(buckets);
+  const slots: { start: number; end: number }[] = [];
+  for (const { start, end } of activity) {
+    const last = slots.at(-1);
+    if (last && last.end >= start) last.end = Math.max(last.end, end);
+    else slots.push({ start, end });
+  }
+  function coveredUntil(ms: number) {
+    let covered = 0;
+    for (const slot of slots) {
+      if (ms <= slot.start) break;
+      covered += Math.min(ms, slot.end) - slot.start;
+    }
+    return covered;
+  }
+  const spans: {
+    firstMessageAt: Date;
+    lastMessageAt: Date;
+    activeSeconds: number;
+  }[] = [];
+  for (const session of sessions) {
+    const start = coveredUntil(Date.parse(session.firstMessageAt));
+    const end = coveredUntil(Date.parse(session.lastMessageAt));
+    const activeSeconds = Math.min(
+      session.activeSeconds,
+      Math.ceil((end - start) / 1000),
+    );
+    if (activeSeconds > 0)
+      spans.push({
+        firstMessageAt: new Date(start),
+        lastMessageAt: new Date(end),
+        activeSeconds,
+      });
+  }
+  spans.sort((a, b) => a.firstMessageAt.getTime() - b.firstMessageAt.getTime());
+  return {
+    sessionCount: spans.length,
+    // 合计速率含所有生成桶。不能用其他时段的少量生成佐证缺少会话的峰值。
+    hasUncoveredGeneration: activity.some(({ start, end, generating }) => {
+      if (!generating) return false;
+      const from = coveredUntil(start);
+      const to = coveredUntil(end);
+      return !spans.some(
+        (s) =>
+          s.firstMessageAt.getTime() < to && s.lastMessageAt.getTime() > from,
+      );
+    }),
+    hasConcurrentSessions: spans.some(
+      (span, i) => i > 0 && span.firstMessageAt < spans[i - 1].lastMessageAt,
+    ),
+    rawActiveSeconds: spans.reduce((sum, s) => sum + s.activeSeconds, 0),
+    mergedActiveSeconds: computeMergedActiveSeconds(spans),
+  };
+}
+
 export async function extractUserTelemetryFeatures(
   userId: string,
   payload: ReviewWindow,
   now = new Date(),
 ): Promise<UserTelemetryFeatures> {
-  const buckets = payload.buckets;
+  const buckets = payload.buckets.filter((b) => b.totalTokens > 0);
   const sessions = payload.sessions;
   const nowMs = now.getTime();
 
@@ -362,7 +444,9 @@ export async function extractUserTelemetryFeatures(
   const windowStartDate = minTsMs !== null ? new Date(minTsMs) : null;
   const windowEndDate = maxTsMs !== null ? new Date(maxTsMs) : null;
 
-  const historyEnd = startOfShanghaiDay(windowStartDate ?? now);
+  const historyEnd = payload.emptyWindow
+    ? new Date(payload.emptyWindow.statDate)
+    : startOfShanghaiDay(windowStartDate ?? now);
   const cutoff = (days: number) =>
     new Date(historyEnd.getTime() - days * MS_PER_DAY);
   const historyEndLiteral = toUtcTimestampLiteral(historyEnd);
@@ -414,32 +498,13 @@ export async function extractUserTelemetryFeatures(
   );
   const prev14dDailyMedianTokens = Math.round(median(prevDailyTotals));
   const otherRecentNormalBucketCount = Number(normalBucketRows[0]?.cnt ?? 0);
-  const parsedSessions = sessions.map((s) => ({
-    firstMessageAt: new Date(s.firstMessageAt),
-    lastMessageAt: new Date(s.lastMessageAt),
-    activeSeconds: s.activeSeconds,
-  }));
-  const overlappingSessions =
-    minTsMs !== null && maxTsMs !== null
-      ? parsedSessions.filter((s) => {
-          const start = s.firstMessageAt.getTime();
-          const end = s.lastMessageAt.getTime();
-          return (
-            Number.isFinite(start) &&
-            Number.isFinite(end) &&
-            end >= minTsMs - BUCKET_SLOT_MS &&
-            start <= maxTsMs + BUCKET_SLOT_MS
-          );
-        })
-      : parsedSessions;
-  const rawActiveSeconds = overlappingSessions.reduce(
-    (sum, s) => sum + s.activeSeconds,
-    0,
-  );
-  const mergedActiveSeconds =
-    overlappingSessions.length > 0
-      ? computeMergedActiveSeconds(overlappingSessions)
-      : 0;
+  const {
+    rawActiveSeconds,
+    mergedActiveSeconds,
+    sessionCount,
+    hasConcurrentSessions,
+    hasUncoveredGeneration,
+  } = sessionActivity(buckets, sessions);
   const rawVsMergedActiveSecondsRatio =
     mergedActiveSeconds > 0
       ? round4(rawActiveSeconds / mergedActiveSeconds)
@@ -504,7 +569,9 @@ export async function extractUserTelemetryFeatures(
     prev14dActiveDays,
     otherRecentNormalBucketCount,
     bucketCount: buckets.length,
-    sessionCount: sessions.length,
+    sessionCount,
+    hasConcurrentSessions,
+    hasUncoveredGeneration,
     batchTotalTokens,
     batchInputTokens,
     batchOutputTokens,
@@ -561,6 +628,8 @@ export function detectHardAutoQuarantineReason(
         | "zeroInputHighOutputCount"
         | "outputToInputRatio"
         | "sessionCount"
+        | "hasConcurrentSessions"
+        | "hasUncoveredGeneration"
         | "rawVsMergedActiveSecondsRatio"
       >
     >,
@@ -605,6 +674,8 @@ export function detectHardAutoQuarantineReason(
   if (
     // 会话可能在后续批次送达。缺少会话或存在并行时，不以合计速率直接隔离。
     (features.sessionCount ?? 0) > 0 &&
+    !features.hasUncoveredGeneration &&
+    !features.hasConcurrentSessions &&
     (features.rawVsMergedActiveSecondsRatio ?? 1) <= 1 &&
     features.bucketSlotOutputTokensPerSec > 5_000 &&
     generationTokens >= 5_000_000
@@ -784,22 +855,46 @@ export async function isReviewPolicyCurrent(
   );
 }
 
+// 隔离关联是审核结果，不属于用量证据。应用隔离本身不能改变指纹。
+export function reviewInputHash({
+  buckets,
+  sessions,
+  duplicates,
+  localEvidenceHash,
+  emptyWindow,
+}: ReviewWindow) {
+  return createHash("sha256")
+    .update(
+      JSON.stringify({
+        buckets,
+        sessions,
+        duplicates,
+        localEvidenceHash,
+        emptyWindow,
+      }),
+    )
+    .digest("hex");
+}
+
 // 模型调用始终在数据库事务外执行。重传相同的有效用量时，保留已有结论和人工决定。
 export async function prepareAnomalyReview(
   userId: string,
   payload: ReviewWindow,
+  inputHash = reviewInputHash(payload),
 ) {
   const trigger = shouldTriggerAnomalyTriage(payload);
-  if (!trigger.reason) return null;
+  const heldReviewIds = payload.holds?.map((h) => h.reviewId) ?? [];
+  if (!trigger.reason && !heldReviewIds.length) return null;
   const moderation = await readModerationSettings(prisma);
   const { enforce, useModels, policyHash } = reviewPolicy(moderation);
   // 先检查是否重传，再读取历史基线。更换审核策略只使模型缓存失效。
-  const inputHash = createHash("sha256")
-    .update(JSON.stringify(payload))
-    .digest("hex");
   const prior = await prisma.usageAnomalyReview.findFirst({
-    where: { userId, inputHash },
-    orderBy: { createdAt: "desc" },
+    where: {
+      userId,
+      inputHash,
+      ...(heldReviewIds.length ? { id: { in: heldReviewIds } } : {}),
+    },
+    orderBy: { updatedAt: "desc" },
     select: { reviewedAt: true, featuresJson: true },
   });
   const cached = prior?.featuresJson as {
@@ -830,16 +925,15 @@ export async function prepareAnomalyReview(
   )
     return null;
   const features = await extractUserTelemetryFeatures(userId, payload);
-  if (
-    !features.windowStart ||
-    !features.windowEnd ||
-    features.sources.length !== 1
-  )
-    return null;
-  const windowStart = new Date(features.windowStart);
-  const windowEnd = new Date(features.windowEnd);
-  const source = features.sources[0];
-  const hardAutoQuarantineReason = detectHardAutoQuarantineReason(features);
+  const start = features.windowStart ?? payload.emptyWindow?.statDate;
+  const end = features.windowEnd ?? payload.emptyWindow?.statDate;
+  const source = payload.emptyWindow?.source ?? features.sources[0];
+  if (!start || !end || !source || features.sources.length > 1) return null;
+  const windowStart = new Date(start);
+  const windowEnd = new Date(end);
+  const hardAutoQuarantineReason = trigger.triggered
+    ? detectHardAutoQuarantineReason(features)
+    : null;
   // 仅用量大或桶多不构成异常。管理员关闭审核时仍记录结构性风险，不调用模型也不自动隔离。
   const structuralRisk =
     hardAutoQuarantineReason ||
@@ -850,10 +944,13 @@ export async function prepareAnomalyReview(
     (features.prev14dActiveDays >= 5 &&
       (features.dailyJumpVs14dMedian ?? 0) >= 10 &&
       features.identicalBucketValueRatio >= 0.5);
-  if (!moderation.enabled && !structuralRisk) return null;
+  if (!moderation.enabled && !structuralRisk && !heldReviewIds.length)
+    return null;
 
   let consensus = NO_MODEL_DECISION;
-  if (useModels && !(enforce && hardAutoQuarantineReason)) {
+  const evaluate =
+    useModels && !!trigger.reason && !(enforce && hardAutoQuarantineReason);
+  if (evaluate) {
     try {
       consensus = await evaluateWithDecisionModels(
         {
@@ -894,7 +991,7 @@ export async function prepareAnomalyReview(
     priorFraudQuarantineCount,
   });
   const incomplete =
-    useModels &&
+    evaluate &&
     !shouldExclude &&
     succeededModels < Math.min(moderation.minVotes, moderation.models.length);
   // 只对相同输入、相同策略的模型失败计数。数据库故障不应耗尽模型重试次数。
@@ -904,14 +1001,16 @@ export async function prepareAnomalyReview(
     shouldAutoArchiveNewReview({ ...consensus, status, succeededModels });
   const triggeredReason = hardAutoQuarantineReason
     ? `${trigger.reason},${hardAutoQuarantineReason}`
-    : trigger.reason;
+    : (trigger.reason ?? "retained_quarantine");
   return {
     userId,
     source,
     windowStart,
     windowEnd,
     policyHash,
+    holds: payload.holds ?? [],
     incomplete,
+    providerAttempts,
     retryProvider: incomplete && providerAttempts < MAX_PROVIDER_ATTEMPTS,
     shouldExclude,
     data: {
@@ -944,94 +1043,150 @@ export async function persistAnomalyReview(
 ) {
   const { userId, source, windowStart, windowEnd, shouldExclude, data } =
     review;
+  const heldReviewIds = review.holds.map((h) => h.reviewId);
   const candidates = await tx.usageAnomalyReview.findMany({
     where: {
       userId,
       source,
-      windowStart: { lte: windowEnd },
-      windowEnd: { gte: windowStart },
-      OR: [{ archivedAt: null }, { inputHash: data.inputHash }],
+      OR: [
+        { id: { in: heldReviewIds } },
+        { inputHash: data.inputHash },
+        {
+          archivedAt: null,
+          reviewedAt: null,
+          status: { in: ["pending_review", "shadow"] },
+          windowStart: { lte: windowEnd },
+          windowEnd: { gte: windowStart },
+        },
+      ],
     },
-    orderBy: { createdAt: "desc" },
-    take: 20,
-    select: {
-      id: true,
-      status: true,
-      windowStart: true,
-      windowEnd: true,
-      reviewedAt: true,
-      inputHash: true,
-    },
+    orderBy: { updatedAt: "desc" },
   });
   // 运行期间管理员可能已通过同一批数据。审核与隔离共用用户锁，不能覆盖人工决定。
   if (
-    candidates.some((row) => row.reviewedAt && row.inputHash === data.inputHash)
+    candidates.some(
+      (row) =>
+        row.reviewedAt &&
+        row.inputHash === data.inputHash &&
+        (!heldReviewIds.length || heldReviewIds.includes(row.id)),
+    )
   )
     return;
+  const reason = `Auto-quarantined (${data.consensusVerdict}): ${data.triggeredReason}`;
+  const holds = candidates.filter(
+    (row) => row.status === "quarantined" && heldReviewIds.includes(row.id),
+  );
+  // 既有隔离只能由管理员解除。新证据本身不足以隔离时，单独保留原始依据，
+  // 不把新模型的正常结论当作隔离理由，也不递归嵌套每一轮重试。
+  let covered = false;
+  for (const held of holds) {
+    const exclusion = review.holds.find((h) => h.reviewId === held.id);
+    const previous = (held.featuresJson as Prisma.JsonObject)
+      ?.retainedQuarantine as Prisma.JsonObject | undefined;
+    const retain =
+      !!exclusion?.createdById || !!held.reviewedAt || !shouldExclude;
+    const start =
+      held.windowStart && (retain || held.windowStart < windowStart)
+        ? held.windowStart
+        : windowStart;
+    const end =
+      held.windowEnd && (retain || held.windowEnd > windowEnd)
+        ? held.windowEnd
+        : windowEnd;
+    if (start <= windowStart && end >= windowEnd) covered = true;
+    const original = previous ?? {
+      inputHash: held.inputHash,
+      reason: exclusion?.reason ?? held.triggeredReason,
+      createdById: exclusion?.createdById ?? null,
+      source: held.source,
+      windowStart: held.windowStart?.toISOString() ?? null,
+      windowEnd: held.windowEnd?.toISOString() ?? null,
+      triggeredReason: held.triggeredReason,
+      consensusVerdict: held.consensusVerdict,
+      votesQuarantine: held.votesQuarantine,
+      maxQuarantineProb: held.maxQuarantineProb,
+      modelCount: held.modelCount,
+      featuresJson: held.featuresJson,
+      providerResultsJson: held.providerResultsJson,
+      reviewedById: held.reviewedById,
+      reviewedAt: held.reviewedAt?.toISOString() ?? null,
+      reviewNote: held.reviewNote,
+    };
+    await tx.usageAnomalyReview.update({
+      where: { id: held.id },
+      data: {
+        ...data,
+        windowStart: start,
+        windowEnd: end,
+        status: "quarantined",
+        archivedAt: null,
+        // 人工决定只属于原版本，不能让新证据继承签名或跳过模型重试。
+        reviewedAt: null,
+        reviewedById: null,
+        reviewNote: null,
+        ...(retain
+          ? {
+              featuresJson: {
+                ...(data.featuresJson as Prisma.InputJsonObject),
+                retainedQuarantine: original,
+              },
+            }
+          : {}),
+      },
+    });
+    if (!retain) {
+      await extendReviewExclusionWindowAndRecompute(
+        {
+          userId,
+          source,
+          reviewId: held.id,
+          windowStart: start,
+          windowEnd: end,
+          reason,
+        },
+        tx,
+      );
+    }
+  }
+  // 人工隔离绝不扩展。新判定还覆盖其他用量时单独建立自动隔离与审批关系。
+  if (holds.length && (!shouldExclude || covered)) return;
   const existing = candidates.find(
     (row) =>
       !row.reviewedAt &&
+      row.status !== "quarantined" &&
       (isSubstantiallyOverlappingWindow(
         row.windowStart,
         row.windowEnd,
         windowStart,
         windowEnd,
       ) ||
-        (row.status !== "quarantined" &&
-          row.windowStart &&
+        (row.windowStart &&
           row.windowEnd &&
           startOfShanghaiDay(row.windowStart).getTime() ===
             startOfShanghaiDay(windowStart).getTime() &&
           startOfShanghaiDay(row.windowEnd).getTime() ===
             startOfShanghaiDay(windowStart).getTime())),
   );
-  const quarantined = existing?.status === "quarantined";
-  const start =
-    quarantined &&
-    existing.windowStart &&
-    (!shouldExclude || existing.windowStart < windowStart)
-      ? existing.windowStart
-      : windowStart;
-  const end =
-    quarantined &&
-    existing.windowEnd &&
-    (!shouldExclude || existing.windowEnd > windowEnd)
-      ? existing.windowEnd
-      : windowEnd;
-  const values = { ...data, windowStart: start, windowEnd: end };
+  const values = { ...data, windowStart, windowEnd };
   const saved = existing
     ? await tx.usageAnomalyReview.update({
         where: { id: existing.id },
-        data: quarantined
-          ? { ...values, status: "quarantined", archivedAt: null }
-          : values,
+        data: values,
       })
     : await tx.usageAnomalyReview.create({
         data: { ...values, userId, source },
       });
 
   if (!shouldExclude) return;
-  if (quarantined) {
-    if (
-      start.getTime() !== existing.windowStart?.getTime() ||
-      end.getTime() !== existing.windowEnd?.getTime()
-    ) {
-      await extendReviewExclusionWindowAndRecompute(
-        { reviewId: saved.id, windowStart: start, windowEnd: end },
-        tx,
-      );
-    }
-    return;
-  }
   await applyLeaderboardExclusionAndRecompute(
     {
       userId,
       source,
-      windowStart: start,
-      windowEnd: end,
+      windowStart,
+      windowEnd,
       reviewId: saved.id,
       createdById: null,
-      reason: `Auto-quarantined (${data.consensusVerdict}): ${data.triggeredReason}`,
+      reason,
     },
     tx,
   );

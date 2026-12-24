@@ -1,22 +1,35 @@
 import { randomUUID } from "node:crypto";
+import { getShanghaiDateKey } from "@/lib/leaderboard/date";
 import { prisma } from "@/lib/prisma";
+import { toUtcTimestampLiteral } from "@/lib/sql-timestamp";
 import { withUsageWrite } from "@/lib/usage/write-transaction";
 import { type ModerationJob, Prisma } from "../../generated/prisma/client";
 import {
   isReviewPolicyCurrent,
   persistAnomalyReview,
   prepareAnomalyReview,
+  reviewInputHash,
 } from "./anomaly-triage";
-import { loadReviewWindow } from "./window";
+import { loadReviewWindow, type ReviewWindow } from "./window";
 
 const POLL_MS = 10_000;
 
 export async function claimModerationJob() {
   const [job] = await prisma.$queryRaw<ModerationJob[]>(Prisma.sql`
     WITH ready AS (
-      SELECT "userId","source","statDate" FROM "moderation_job"
+      SELECT "userId","source","statDate" FROM "moderation_job" AS job
       WHERE "availableAt" <= timezone('UTC',now())
         AND ("leaseUntil" IS NULL OR "leaseUntil" <= timezone('UTC',now()))
+        -- 整账号排除时看不到被隔离的替换用量。保留对应任务，账号恢复后再重审。
+        AND NOT EXISTS (
+          SELECT 1 FROM "leaderboard_exclusion" AS account
+          JOIN "leaderboard_exclusion" AS held ON held."userId" = account."userId"
+          WHERE account."userId" = job."userId" AND account.active
+            AND account.source IS NULL AND account."windowStart" IS NULL AND account."windowEnd" IS NULL
+            AND held.active AND held."reviewId" IS NOT NULL
+            AND (held.source IS NULL OR held.source = job.source)
+            AND held."windowStart" < job."statDate" + interval '1 day' AND held."windowEnd" >= job."statDate"
+        )
       ORDER BY "availableAt","statDate"
       LIMIT 1 FOR UPDATE SKIP LOCKED
     )
@@ -37,25 +50,80 @@ const release = { leaseId: null, leaseUntil: null };
 async function retryJob(
   db: Prisma.TransactionClient,
   job: ModerationJob,
-  reason: "provider" | "worker",
+  providerAttempts?: number,
 ) {
-  const delayMs = Math.min(3_600_000, 30_000 * 2 ** job.attempts);
+  // 模型次数绑定输入和策略，数据库只累计连续的内部错误。
+  const reason = providerAttempts === undefined ? "worker" : "provider";
+  const attempt =
+    providerAttempts ?? (job.lastError === "worker" ? job.attempts + 1 : 1);
+  const delayMs = Math.min(3_600_000, 30_000 * 2 ** (attempt - 1));
   const { count } = await db.moderationJob.updateMany({
     where: { ...jobKey(job), revision: job.revision },
     data: {
       ...release,
       availableAt: new Date(Date.now() + delayMs),
-      attempts: { increment: 1 },
+      attempts: attempt,
       lastError: reason,
     },
   });
   if (count)
     console.warn("[moderation] retry scheduled", {
       reason,
-      attempt: job.attempts + 1,
+      attempt,
       delayMs,
     });
   return count;
+}
+
+// 旧版隔离可能跨多个任务。按来源和日期保留各自的最新证据，不让最后完成的
+// 任务覆盖其他日期或原人工决定。新风险仍由本日审核独立隔离。
+async function recordLegacyReassessment(
+  tx: Prisma.TransactionClient,
+  job: ModerationJob,
+  window: ReviewWindow,
+  inputHash: string,
+) {
+  const reviews = await tx.usageAnomalyReview.findMany({
+    where: {
+      userId: job.userId,
+      id: { in: window.legacyReviewIds ?? [] },
+      status: "quarantined",
+      inputHash: null,
+    },
+    select: { id: true, featuresJson: true },
+  });
+  const key = `${job.source}:${getShanghaiDateKey(job.statDate)}`;
+  for (const review of reviews) {
+    const features = review.featuresJson as Prisma.JsonObject;
+    const previous = features?.reassessedWindows as
+      | Prisma.JsonObject
+      | undefined;
+    if (
+      (previous?.[key] as Prisma.JsonObject | undefined)?.inputHash ===
+      inputHash
+    )
+      continue;
+    await tx.usageAnomalyReview.update({
+      where: { id: review.id },
+      data: {
+        archivedAt: null,
+        featuresJson: {
+          ...features,
+          reassessedWindows: {
+            ...previous,
+            [key]: {
+              inputHash,
+              bucketCount: window.buckets.length,
+              batchTotalTokens: window.buckets.reduce(
+                (total, b) => total + b.totalTokens,
+                0,
+              ),
+            },
+          },
+        },
+      },
+    });
+  }
 }
 
 // 校验租约和版本后再落库。旧任务不得消费模型调用期间新上传的数据。
@@ -63,14 +131,15 @@ export async function processModerationJob(job: ModerationJob) {
   const where = jobKey(job);
   try {
     const window = await loadReviewWindow(job);
+    const inputHash = window ? reviewInputHash(window) : undefined;
     const review = window
-      ? await prepareAnomalyReview(job.userId, window)
+      ? await prepareAnomalyReview(job.userId, window, inputHash)
       : null;
     const applied = await withUsageWrite(job.userId, async (tx) => {
       if (review && !(await isReviewPolicyCurrent(tx, review.policyHash)))
         return false;
       const claimed = review?.retryProvider
-        ? await retryJob(tx, job, "provider")
+        ? await retryJob(tx, job, review.providerAttempts)
         : (
             await tx.moderationJob.deleteMany({
               where: { ...where, revision: job.revision },
@@ -78,23 +147,24 @@ export async function processModerationJob(job: ModerationJob) {
           ).count;
       if (!claimed) return false;
       if (review) await persistAnomalyReview(tx, review);
-      if (!window) {
-        // 更正或删除后归档旧风险并清除复用键。再次出现时重新审核，
-        // 避免已退出待审列表的记录永久遮住新风险。人工结论和手动归档不受影响。
-        await tx.usageAnomalyReview.updateMany({
-          where: {
-            userId: job.userId,
-            source: job.source,
-            windowStart: { gte: job.statDate },
-            windowEnd: { lt: new Date(job.statDate.getTime() + 86_400_000) },
-            inputHash: { not: null },
-            reviewedAt: null,
-            archivedAt: null,
-            status: { in: ["shadow", "pending_review"] },
-          },
-          data: { archivedAt: new Date(), inputHash: null },
-        });
-      }
+      if (window?.legacyReviewIds?.length && inputHash)
+        await recordLegacyReassessment(tx, job, window, inputHash);
+      // 复用旧结论时也要清除其他版本的待审提醒。再次出现时重新审核，
+      // 人工结论和手动归档不受影响。
+      await tx.usageAnomalyReview.updateMany({
+        where: {
+          userId: job.userId,
+          source: job.source,
+          windowStart: { gte: job.statDate },
+          windowEnd: { lt: new Date(job.statDate.getTime() + 86_400_000) },
+          inputHash: { not: null },
+          ...(inputHash ? { NOT: { inputHash } } : {}),
+          reviewedAt: null,
+          archivedAt: null,
+          status: { in: ["shadow", "pending_review"] },
+        },
+        data: { archivedAt: new Date(), inputHash: null },
+      });
       if (review?.incomplete && !review.retryProvider)
         console.warn(
           "[moderation] provider retries exhausted; retained for review",
@@ -107,9 +177,15 @@ export async function processModerationJob(job: ModerationJob) {
       "[moderation] job failed",
       error instanceof Error ? error.name : "unknown",
     );
-    if (await retryJob(prisma, job, "worker")) return;
+    if (await retryJob(prisma, job)) return;
   }
-  await prisma.moderationJob.updateMany({ where, data: release });
+  // 已过合并上限的热点窗口也须排在当前就绪任务之后。不得释放其他 worker 的租约。
+  await prisma.$executeRaw`
+    UPDATE "moderation_job" SET "leaseId"=NULL,"leaseUntil"=NULL,
+      "availableAt"=GREATEST("availableAt", timezone('UTC',clock_timestamp()))
+    WHERE "userId"=${job.userId} AND source=${job.source} AND "statDate"=${toUtcTimestampLiteral(job.statDate)}::timestamp(3)
+      AND "leaseId"=${job.leaseId}
+  `;
 }
 
 // 每个 Node 进程串行处理，空闲时只探测一次索引。模型客户端另有请求并发上限。

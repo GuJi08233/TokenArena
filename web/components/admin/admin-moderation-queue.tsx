@@ -56,6 +56,7 @@ type ReviewCounts = {
 
 type ReviewItem = {
   id: string;
+  inputHash: string | null;
   userId: string;
   source: string | null;
   windowStart: string | null;
@@ -70,7 +71,7 @@ type ReviewItem = {
   providerResultsJson: unknown;
   reviewNote: string | null;
   archivedAt: string | null;
-  createdAt: string;
+  updatedAt: string;
   user: {
     id: string;
     name: string;
@@ -196,7 +197,7 @@ function VerdictIcon({ verdict }: { verdict: ModerationVerdict }) {
 type ModerationReviewCardProps = {
   review: ReviewItem;
   isBusy: boolean;
-  onAction: (id: string, action: ReviewAction) => void;
+  onAction: (review: ReviewItem, action: ReviewAction) => void;
   onFilterUser: (username: string) => void;
 };
 
@@ -215,6 +216,12 @@ function ModerationReviewCard({
   );
   const maxProbPct = Math.round(review.maxQuarantineProb * 100);
   const isArchived = Boolean(review.archivedAt);
+  const heldFeatures =
+    review.status === "quarantined" &&
+    review.featuresJson !== null &&
+    typeof review.featuresJson === "object"
+      ? review.featuresJson
+      : null;
   const totalGenTokens =
     (explanation.metrics.batchOutputTokens ?? 0) +
     (explanation.metrics.batchReasoningTokens ?? 0);
@@ -243,7 +250,7 @@ function ModerationReviewCard({
               </span>
             </CardTitle>
             <CardDescription className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
-              <span>{new Date(review.createdAt).toLocaleString()}</span>
+              <span>{new Date(review.updatedAt).toLocaleString()}</span>
               {review.source ? (
                 <span>
                   · {t("moderationQueue.source")}: {review.source}
@@ -283,6 +290,16 @@ function ModerationReviewCard({
       </CardHeader>
 
       <CardContent className="space-y-4">
+        {heldFeatures && "retainedQuarantine" in heldFeatures && (
+          <p className="text-sm font-medium">
+            {t("moderationQueue.retainedQuarantine")}
+          </p>
+        )}
+        {heldFeatures && "reassessedWindows" in heldFeatures && (
+          <p className="text-sm font-medium">
+            {t("moderationQueue.reassessedWindows")}
+          </p>
+        )}
         <div
           className={`flex items-start gap-2.5 rounded-lg border p-3 text-xs leading-relaxed ${getVerdictBannerClass(explanation.verdict)}`}
         >
@@ -490,7 +507,7 @@ function ModerationReviewCard({
               size="sm"
               variant="destructive"
               disabled={isBusy || review.status === "quarantined"}
-              onClick={() => onAction(review.id, "quarantine")}
+              onClick={() => onAction(review, "quarantine")}
               className="gap-1.5"
             >
               <ShieldBan className="size-3.5" />
@@ -501,7 +518,7 @@ function ModerationReviewCard({
               size="sm"
               variant="outline"
               disabled={isBusy || review.status === "approved"}
-              onClick={() => onAction(review.id, "approve")}
+              onClick={() => onAction(review, "approve")}
               className="gap-1.5"
             >
               <CheckCircle2 className="size-3.5" />
@@ -530,7 +547,7 @@ function ModerationReviewCard({
               variant="ghost"
               disabled={isBusy}
               onClick={() =>
-                onAction(review.id, isArchived ? "unarchive" : "archive")
+                onAction(review, isArchived ? "unarchive" : "archive")
               }
               className="gap-1.5 text-muted-foreground hover:text-foreground"
             >
@@ -670,14 +687,17 @@ export function AdminModerationQueue({
     setOffset(0);
   }
 
-  async function handleAction(id: string, action: ReviewAction) {
+  async function handleAction(
+    { id, inputHash, updatedAt }: ReviewItem,
+    action: ReviewAction,
+  ) {
     setBusyId(id);
     setFeedback(null);
     try {
       const response = await fetch(`/api/admin/moderation/reviews/${id}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action }),
+        body: JSON.stringify({ action, inputHash, updatedAt }),
       });
 
       const body = (await response.json()) as {
@@ -685,6 +705,14 @@ export function AdminModerationQueue({
         error?: string;
       };
 
+      if (response.status === 409) {
+        await loadReviews(statusFilter, activeQuery, offset);
+        setFeedback({
+          type: "error",
+          message: t("moderationQueue.reviewConflict"),
+        });
+        return;
+      }
       if (!response.ok || !body.review) {
         setFeedback({
           type: "error",
@@ -918,7 +946,7 @@ export function AdminModerationQueue({
               key={review.id}
               review={review}
               isBusy={busyId === review.id}
-              onAction={(id, action) => void handleAction(id, action)}
+              onAction={handleAction}
               onFilterUser={handleFilterByUser}
             />
           ))}

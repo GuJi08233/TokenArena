@@ -158,7 +158,7 @@ export async function GET(request: Request) {
   const [reviews, counts, matchedTotal, [jobs]] = await Promise.all([
     prisma.usageAnomalyReview.findMany({
       where,
-      orderBy: { createdAt: "desc" },
+      orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
       ...(offset > 0 ? { skip: offset } : {}),
       take: limit,
       include: {

@@ -1,11 +1,13 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { requireAdminApiSession } from "@/lib/admin-auth";
+import { startOfShanghaiDay } from "@/lib/leaderboard/date";
 import {
   applyLeaderboardExclusionAndRecompute,
-  isSubstantiallyOverlappingWindow,
   revokeLeaderboardExclusionAndRecompute,
 } from "@/lib/leaderboard/exclusions";
+import { reviewInputHash } from "@/lib/moderation/anomaly-triage";
+import { loadReviewWindow } from "@/lib/moderation/window";
 import { prisma } from "@/lib/prisma";
 import { withUsageWrite } from "@/lib/usage/write-transaction";
 
@@ -15,8 +17,21 @@ const NO_STORE_HEADERS = {
 
 const reviewActionSchema = z.object({
   action: z.enum(["quarantine", "approve", "dismiss", "archive", "unarchive"]),
+  inputHash: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .nullable()
+    .optional(),
+  updatedAt: z.iso.datetime().optional(),
   note: z.string().trim().max(1000).optional(),
 });
+
+function conflict() {
+  return NextResponse.json(
+    { error: "REVIEW_CONFLICT" },
+    { status: 409, headers: NO_STORE_HEADERS },
+  );
+}
 
 type RouteContext = {
   params: Promise<{ id: string }>;
@@ -75,6 +90,49 @@ export async function POST(request: Request, context: RouteContext) {
       );
     }
 
+    // 页面上的版本与锁内记录匹配后，还要核对已提交但 worker 尚未消费的新用量。
+    if (
+      parsed.data.inputHash !== existing.inputHash ||
+      parsed.data.updatedAt !== existing.updatedAt.toISOString()
+    )
+      return conflict();
+    if (existing.inputHash) {
+      if (!existing.source || !existing.windowStart) return conflict();
+      const current = await loadReviewWindow(
+        {
+          userId: existing.userId,
+          source: existing.source,
+          statDate: startOfShanghaiDay(existing.windowStart),
+        },
+        tx,
+      );
+      if (!current || reviewInputHash(current) !== existing.inputHash)
+        return conflict();
+    } else if (
+      existing.featuresJson &&
+      typeof existing.featuresJson === "object" &&
+      "policyHash" in existing.featuresJson
+    ) {
+      // 新队列已撤回的风险没有复用键，不能从归档页再次执行。旧版审核没有策略哈希。
+      return conflict();
+    } else if (
+      existing.windowStart &&
+      existing.windowEnd &&
+      (await tx.moderationJob.findFirst({
+        where: {
+          userId: existing.userId,
+          source: existing.source ?? undefined,
+          statDate: {
+            gte: startOfShanghaiDay(existing.windowStart),
+            lte: startOfShanghaiDay(existing.windowEnd),
+          },
+        },
+        select: { revision: true },
+      }))
+    ) {
+      // 迁移前的记录尚无用量指纹。窗口已有新任务时，先让 worker 绑定当前证据。
+      return conflict();
+    }
     const now = new Date();
     const note = parsed.data.note || null;
     const userInclude = {
@@ -123,8 +181,7 @@ export async function POST(request: Request, context: RouteContext) {
         where: {
           userId: existing.userId,
           source: existing.source,
-          windowStart: existing.windowStart,
-          windowEnd: existing.windowEnd,
+          reviewId: existing.id,
           active: true,
         },
         select: { id: true },
@@ -163,86 +220,17 @@ export async function POST(request: Request, context: RouteContext) {
       include: userInclude,
     });
 
-    const activeUserExclusions = await tx.leaderboardExclusion.findMany({
+    const linked = await tx.leaderboardExclusion.findMany({
       where: {
         userId: existing.userId,
+        source: existing.source,
+        reviewId: existing.id,
         active: true,
       },
-      select: {
-        id: true,
-        reviewId: true,
-        source: true,
-        windowStart: true,
-        windowEnd: true,
-      },
+      select: { id: true },
     });
-
-    const exclusionsToRevoke = activeUserExclusions.filter(
-      (exclusion) =>
-        exclusion.reviewId === existing.id ||
-        (existing.windowStart !== null &&
-          existing.windowEnd !== null &&
-          exclusion.source === existing.source &&
-          exclusion.windowStart !== null &&
-          exclusion.windowEnd !== null &&
-          isSubstantiallyOverlappingWindow(
-            exclusion.windowStart,
-            exclusion.windowEnd,
-            existing.windowStart,
-            existing.windowEnd,
-          )),
-    );
-
-    for (const exclusion of exclusionsToRevoke) {
+    for (const exclusion of linked) {
       await revokeLeaderboardExclusionAndRecompute(exclusion.id, tx);
-    }
-
-    if (
-      existing.windowStart !== null &&
-      existing.windowEnd !== null &&
-      typeof tx.usageAnomalyReview.findMany === "function" &&
-      typeof tx.usageAnomalyReview.updateMany === "function"
-    ) {
-      const siblingCandidates = await tx.usageAnomalyReview.findMany({
-        where: {
-          id: { not: existing.id },
-          userId: existing.userId,
-          source: existing.source,
-          status: "quarantined",
-          archivedAt: null,
-          windowStart: { lte: existing.windowEnd },
-          windowEnd: { gte: existing.windowStart },
-        },
-        select: {
-          id: true,
-          windowStart: true,
-          windowEnd: true,
-        },
-      });
-      const siblingIds = siblingCandidates
-        .filter((candidate) =>
-          isSubstantiallyOverlappingWindow(
-            candidate.windowStart,
-            candidate.windowEnd,
-            existing.windowStart,
-            existing.windowEnd,
-          ),
-        )
-        .map((candidate) => candidate.id);
-
-      if (siblingIds.length > 0) {
-        await tx.usageAnomalyReview.updateMany({
-          where: { id: { in: siblingIds } },
-          data: {
-            status: "approved",
-            reviewedById: auth.session.user.id,
-            reviewedAt: now,
-            reviewNote:
-              note ?? `Approved with overlapping review ${existing.id}`,
-            archivedAt: now,
-          },
-        });
-      }
     }
 
     return NextResponse.json(

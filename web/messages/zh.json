@@ -1521,6 +1521,9 @@
       "nextPage": "下一页",
       "actionSuccess": "审核状态已更新。",
       "actionFailed": "更新审核状态失败。",
+      "reviewConflict": "审核记录或用量已变化，本次操作未生效。请核对最新证据，若仍在重审，请稍后刷新。",
+      "retainedQuarantine": "以下为最新证据。原隔离仍生效，原始依据见特征中的 retainedQuarantine。批准将解除本条审核关联的隔离。",
+      "reassessedWindows": "以下为原隔离依据。请先核对特征中 reassessedWindows 按来源和上海日期列出的最新用量。批准本条不会解除其他审核的隔离。",
       "verdicts": {
         "suspected_fraud": "疑似刷量 / 伪造数据",
         "parser_bug": "疑似本地解析异常 / 溢出",
@@ -1543,7 +1546,8 @@
         "batch_bucket_count_ge_30": "审核窗口内 ≥ 30 条用量记录（常见于历史补录）",
         "cross_device_exact_dup": "触发跨设备重复硬拦截（多端克隆刷量）",
         "massive_zero_output_cache": "触发超大规模纯缓存硬拦截（0 输入且几乎 0 输出）",
-        "extreme_sustained_generation": "触发极端持续生成速率硬拦截（>5,000 tok/s）"
+        "extreme_sustained_generation": "触发极端持续生成速率硬拦截（>5,000 tok/s）",
+        "retained_quarantine": "用量已变化，当前未触发新规则"
       },
       "metrics": {
         "batchTotal": "窗口总量",

@@ -335,6 +335,8 @@ describe("leaderboard exclusions", () => {
 
     const updated = await extendReviewExclusionWindowAndRecompute(
       {
+        userId: "u1",
+        source: "dsh",
         reviewId: "rev-1",
         windowStart: existingStart,
         windowEnd: expandedEnd,

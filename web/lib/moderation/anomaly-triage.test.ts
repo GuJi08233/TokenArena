@@ -59,8 +59,15 @@ import {
 
 type IngestAnomalyPayload = ReturnType<typeof ingestRequestSchema.parse>;
 
-async function evaluateWindow(userId: string, payload: IngestAnomalyPayload) {
-  const review = await prepareAnomalyReview(userId, payload);
+async function evaluateWindow(
+  userId: string,
+  payload: IngestAnomalyPayload,
+  heldReviewIds: string[] = [],
+) {
+  const review = await prepareAnomalyReview(userId, {
+    ...payload,
+    holds: heldReviewIds.map((reviewId) => ({ reviewId, createdById: null })),
+  });
   if (review)
     await persistAnomalyReview(
       mocks.prisma as unknown as Prisma.TransactionClient,
@@ -777,6 +784,7 @@ describe("anomaly-triage", () => {
             }),
           ],
         }),
+        ["review-existing"],
       );
 
       expect(mocks.prisma.usageAnomalyReview.update).toHaveBeenCalledWith(
@@ -794,7 +802,7 @@ describe("anomaly-triage", () => {
       ).not.toHaveBeenCalled();
     });
 
-    it("merges substantially overlapping expanding backfill windows into one review and widens its exclusion", async () => {
+    it("widens only the linked automatic exclusion when its reviewed window expands", async () => {
       mocks.getRuntimeSettings.mockResolvedValue({
         moderation: {
           enabled: true,
@@ -842,6 +850,7 @@ describe("anomaly-triage", () => {
             }),
           ],
         }),
+        ["review-backfill-1"],
       );
 
       expect(mocks.prisma.usageAnomalyReview.create).not.toHaveBeenCalled();
@@ -859,7 +868,10 @@ describe("anomaly-triage", () => {
         mocks.extendReviewExclusionWindowAndRecompute,
       ).toHaveBeenCalledWith(
         {
-          reviewId: "review-existing",
+          userId: "user-1",
+          source: "dsh",
+          reviewId: "review-backfill-1",
+          reason: expect.stringContaining("suspected_fraud"),
           windowStart: new Date("2026-11-14T17:30:00.000Z"),
           windowEnd: new Date("2026-12-10T15:00:00.000Z"),
         },

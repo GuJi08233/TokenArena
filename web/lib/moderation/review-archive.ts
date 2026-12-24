@@ -84,7 +84,7 @@ export async function autoArchiveStaleAnomalyReviews(options?: {
           },
           {
             status: { in: ["shadow", "quarantined"] },
-            createdAt: { lt: cutoff },
+            updatedAt: { lt: cutoff },
           },
         ],
       },

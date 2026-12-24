@@ -9,6 +9,7 @@ export type KnownTriggerReasonCode =
   | "slot_generation_tokens_ge_5m"
   | "hour_generation_tokens_ge_10m"
   | "multiple_device_copies"
+  | "retained_quarantine"
   | "zero_input_high_output_ge_3"
   | "batch_bucket_count_ge_30"
   | "cross_device_exact_dup"
@@ -87,6 +88,7 @@ const KNOWN_TRIGGER_REASON_SET = new Set<string>([
   "slot_generation_tokens_ge_5m",
   "hour_generation_tokens_ge_10m",
   "multiple_device_copies",
+  "retained_quarantine",
   "zero_input_high_output_ge_3",
   "batch_bucket_count_ge_30",
   "cross_device_exact_dup",

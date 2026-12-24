@@ -133,7 +133,12 @@ export async function findExistingSessionStartDates(
     },
     select: {
       source: true,
+      sessionHash: true,
       firstMessageAt: true,
+      lastMessageAt: true,
+      activeSeconds: true,
+      messageCount: true,
+      totalTokens: true,
     },
   });
 }

@@ -10,6 +10,9 @@ import { startOfShanghaiDay } from "./date";
 
 export type LeaderboardExclusionRecord = {
   id?: string;
+  reviewId?: string | null;
+  createdById?: string | null;
+  reason?: string;
   userId: string;
   source: string | null;
   windowStart: Date | null;
@@ -325,7 +328,12 @@ async function invalidateWindowReviews(
         lte: windowEnd ? startOfShanghaiDay(windowEnd) : undefined,
       },
     },
-    data: { revision: { increment: 1 } },
+    data: {
+      revision: { increment: 1 },
+      attempts: 0,
+      lastError: null,
+      availableAt: new Date(),
+    },
   });
 }
 
@@ -446,15 +454,21 @@ async function revokeExclusion(
  */
 export async function extendReviewExclusionWindowAndRecompute(
   input: {
+    userId: string;
+    source: string;
     reviewId: string;
     windowStart: Date;
     windowEnd: Date;
+    reason?: string;
   },
   db: Prisma.TransactionClient,
 ) {
   const activeExclusions = await db.leaderboardExclusion.findMany({
     where: {
+      userId: input.userId,
+      source: input.source,
       reviewId: input.reviewId,
+      createdById: null,
       active: true,
     },
   });
@@ -478,6 +492,12 @@ export async function extendReviewExclusionWindowAndRecompute(
       nextStart.getTime() === exclusion.windowStart.getTime() &&
       nextEnd.getTime() === exclusion.windowEnd.getTime()
     ) {
+      if (input.reason && input.reason !== exclusion.reason) {
+        await db.leaderboardExclusion.update({
+          where: { id: exclusion.id },
+          data: { reason: input.reason },
+        });
+      }
       continue;
     }
 
@@ -486,6 +506,7 @@ export async function extendReviewExclusionWindowAndRecompute(
       data: {
         windowStart: nextStart,
         windowEnd: nextEnd,
+        reason: input.reason,
       },
     });
     await invalidateWindowReviews(db, updated);

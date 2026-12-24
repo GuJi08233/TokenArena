@@ -383,7 +383,7 @@ async function upsertDevice(db: UsageWriteClient, input: UpsertDeviceInput) {
         deviceId: input.device.deviceId,
       },
     },
-    select: { id: true },
+    select: { hostname: true },
   });
 
   if (!existing) {
@@ -395,7 +395,7 @@ async function upsertDevice(db: UsageWriteClient, input: UpsertDeviceInput) {
     }
   }
 
-  return db.device.upsert({
+  await db.device.upsert({
     where: {
       userId_deviceId: {
         userId: input.userId,
@@ -415,6 +415,25 @@ async function upsertDevice(db: UsageWriteClient, input: UpsertDeviceInput) {
       lastApiKeyId: input.apiKeyId ?? undefined,
     },
   });
+  return (
+    existing !== null &&
+    existing.hostname.trim().toLowerCase() !==
+      input.device.hostname.trim().toLowerCase()
+  );
+}
+
+function bucketKey(bucket: {
+  source: string;
+  model: string;
+  projectKey: string;
+  bucketStart: Date | string;
+}) {
+  return JSON.stringify([
+    bucket.source,
+    bucket.model,
+    bucket.projectKey,
+    new Date(bucket.bucketStart).getTime(),
+  ]);
 }
 
 /**
@@ -428,19 +447,54 @@ async function upsertBuckets(
   db: UsageWriteClient,
   input: IngestUsagePayloadInput,
 ) {
-  const buckets = dedupeByConflictKey(input.payload.buckets, (bucket) =>
-    JSON.stringify([
-      bucket.source,
-      bucket.model,
-      bucket.projectKey,
-      new Date(bucket.bucketStart).toISOString(),
-    ]),
-  );
+  const buckets = dedupeByConflictKey(input.payload.buckets, bucketKey);
 
   if (buckets.length === 0) {
-    return;
+    return [];
   }
 
+  // 在用户锁内按最终冲突键批读旧值。上报总量、标签和同步时间不属于审核证据。
+  const eligible = buckets.filter((b) => isLeaderboardEligibleSource(b.source));
+  const previous = eligible.length
+    ? await db.usageBucket.findMany({
+        where: {
+          userId: input.userId,
+          deviceId: input.payload.device.deviceId,
+          OR: eligible.map(({ source, model, projectKey, bucketStart }) => ({
+            source,
+            model,
+            projectKey,
+            bucketStart: new Date(bucketStart),
+          })),
+        },
+        select: {
+          source: true,
+          model: true,
+          projectKey: true,
+          bucketStart: true,
+          inputTokens: true,
+          outputTokens: true,
+          reasoningTokens: true,
+          cachedTokens: true,
+          cacheCreationTokens: true,
+          totalTokens: true,
+        },
+      })
+    : [];
+  const prior = new Map(previous.map((row) => [bucketKey(row), row]));
+  const evidence = eligible.map((bucket) => {
+    const old = prior.get(bucketKey(bucket));
+    const next = buildUsageBucketWriteInput(bucket);
+    const changed = old
+      ? old.totalTokens !== next.totalTokens ||
+        old.inputTokens !== next.inputTokens ||
+        old.outputTokens !== next.outputTokens ||
+        old.reasoningTokens !== next.reasoningTokens ||
+        old.cachedTokens !== next.cachedTokens ||
+        old.cacheCreationTokens !== next.cacheCreationTokens
+      : next.totalTokens > 0;
+    return { source: bucket.source, bucketStart: bucket.bucketStart, changed };
+  });
   const nowLiteral = toUtcTimestampLiteral(new Date());
   const apiKeyId = input.apiKeyId ?? null;
   const rows = buckets.map((bucket) => {
@@ -497,6 +551,7 @@ async function upsertBuckets(
       "totalTokens" = EXCLUDED."totalTokens",
       "updatedAt" = EXCLUDED."updatedAt"
   `);
+  return evidence;
 }
 
 const EMPTY_SESSION_USAGE = {
@@ -620,6 +675,7 @@ async function upsertSessions(
   input: IngestUsagePayloadInput,
   inputSessions: IngestPayload["sessions"],
   catalog: Awaited<ReturnType<typeof getPricingCatalog>>,
+  existing: Awaited<ReturnType<typeof findExistingSessionStartDates>>,
 ) {
   const byKey = new Map<
     string,
@@ -658,6 +714,25 @@ async function upsertSessions(
     sessions.filter((row) => row.usage === null),
     false,
   );
+  const prior = new Map(
+    existing.map((s) => [JSON.stringify([s.source, s.sessionHash]), s]),
+  );
+  const windows = [];
+  for (const [key, { session, usage }] of byKey) {
+    if (!isLeaderboardEligibleSource(session.source)) continue;
+    const old = prior.get(key);
+    const timing = normalizeSessionTiming(session);
+    const changed =
+      !old ||
+      old.firstMessageAt.getTime() !== Date.parse(session.firstMessageAt) ||
+      old.lastMessageAt.getTime() !== Date.parse(session.lastMessageAt) ||
+      old.activeSeconds !== timing.activeSeconds ||
+      old.messageCount !== timing.messageCount ||
+      (usage !== null && old.totalTokens !== usage.totalTokens);
+    if (changed && old) windows.push(old);
+    windows.push({ ...session, changed });
+  }
+  return windows;
 }
 
 /**
@@ -694,6 +769,7 @@ export async function deleteUsageDeviceSnapshot(
         select: {
           source: true,
           firstMessageAt: true,
+          lastMessageAt: true,
         },
       }),
     ]);
@@ -763,7 +839,7 @@ export async function ingestUsagePayload(input: IngestUsagePayloadInput) {
   const catalog = sessions.length > 0 ? await getPricingCatalog() : null;
 
   const result = await withUsageWrite(input.userId, async (tx) => {
-    await upsertDevice(tx, {
+    const hostnameChanged = await upsertDevice(tx, {
       userId: input.userId,
       apiKeyId: input.apiKeyId,
       device: input.payload.device,
@@ -799,8 +875,14 @@ export async function ingestUsagePayload(input: IngestUsagePayloadInput) {
       })),
     });
 
-    await upsertBuckets(tx, input);
-    await upsertSessions(tx, input, sessions, catalog);
+    const bucketEvidence = await upsertBuckets(tx, input);
+    const sessionEvidence = await upsertSessions(
+      tx,
+      input,
+      sessions,
+      catalog,
+      existingSessionStarts,
+    );
 
     const affectedDates = collectAffectedLeaderboardDates({
       bucketStarts: eligibleBuckets.map((bucket) => bucket.bucketStart),
@@ -813,11 +895,23 @@ export async function ingestUsagePayload(input: IngestUsagePayloadInput) {
         userId: input.userId,
         dates: affectedDates,
       });
-      await enqueueModerationJobs(tx, input.userId, eligibleBuckets, [
-        ...eligibleSessions,
-        ...existingSessionStarts,
-      ]);
     }
+    // 主机名参与跨设备判定，即使这次只上传设备元数据，也要重审该设备的历史窗口。
+    const renamed = hostnameChanged
+      ? await tx.$queryRaw<{ source: string; bucketStart: Date }[]>`
+          SELECT DISTINCT source,
+            date_trunc('day', "bucketStart" + interval '8 hours') - interval '8 hours' AS "bucketStart"
+          FROM "UsageBucket"
+          WHERE "userId" = ${input.userId} AND "deviceId" = ${input.payload.device.deviceId}
+            AND "totalTokens" > 0`
+      : [];
+    if (affectedDates.length || renamed.length)
+      await enqueueModerationJobs(
+        tx,
+        input.userId,
+        [...bucketEvidence, ...renamed],
+        sessionEvidence,
+      );
 
     return {
       ok: true as const,

@@ -1521,6 +1521,9 @@
       "nextPage": "Next",
       "actionSuccess": "Review updated.",
       "actionFailed": "Failed to update review.",
+      "reviewConflict": "This review or its usage changed. No action was taken. Check the latest evidence and refresh later if reassessment is still running.",
+      "retainedQuarantine": "The latest evidence is shown below. The original quarantine remains in effect. See retainedQuarantine in the features for its basis. Approval lifts only the exclusion linked to this review.",
+      "reassessedWindows": "The original grounds for quarantine are shown below. Check the latest usage by source and Shanghai date in reassessedWindows before approving. Other reviews’ exclusions remain active.",
       "verdicts": {
         "suspected_fraud": "Suspected Spoofing / Fraud",
         "parser_bug": "Likely Parser Bug / Overflow",
@@ -1543,7 +1546,8 @@
         "batch_bucket_count_ge_30": "≥ 30 buckets in the review window (often backfill)",
         "cross_device_exact_dup": "Hard quarantine: multi-device exact bucket cloning",
         "massive_zero_output_cache": "Hard quarantine: massive zero-output cache inflation",
-        "extreme_sustained_generation": "Hard quarantine: extreme sustained generation (>5,000 tok/s)"
+        "extreme_sustained_generation": "Hard quarantine: extreme sustained generation (>5,000 tok/s)",
+        "retained_quarantine": "Usage changed and no new rule was triggered"
       },
       "metrics": {
         "batchTotal": "Window total",

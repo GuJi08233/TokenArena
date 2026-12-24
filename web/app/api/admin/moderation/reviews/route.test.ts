@@ -122,7 +122,7 @@ describe("admin moderation reviews route", () => {
     expect(response.headers.get("cache-control")).toBe("no-store");
     expect(mocks.findManyReviews).toHaveBeenCalledWith({
       where: { status: "pending_review", archivedAt: null },
-      orderBy: { createdAt: "desc" },
+      orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
       take: 100,
       include: {
         user: {

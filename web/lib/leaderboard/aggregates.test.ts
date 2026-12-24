@@ -95,7 +95,15 @@ describe("findExistingSessionStartDates", () => {
           { source: "claude", sessionHash: "def456" },
         ],
       },
-      select: { source: true, firstMessageAt: true },
+      select: {
+        source: true,
+        sessionHash: true,
+        firstMessageAt: true,
+        lastMessageAt: true,
+        activeSeconds: true,
+        messageCount: true,
+        totalTokens: true,
+      },
     });
     expect(result).toHaveLength(2);
     expect(result[0]).toEqual({

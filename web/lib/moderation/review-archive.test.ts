@@ -58,7 +58,7 @@ describe("review-archive", () => {
       },
       {
         status: { in: ["shadow", "quarantined"] },
-        createdAt: { lt: new Date("2026-12-02T00:00:00.000Z") },
+        updatedAt: { lt: new Date("2026-12-02T00:00:00.000Z") },
       },
     ]);
 
