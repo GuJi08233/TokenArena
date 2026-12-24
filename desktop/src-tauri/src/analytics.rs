@@ -1,4 +1,5 @@
 use crate::paths::get_analytics_db_path;
+use crate::pricing::{estimate_model_cost, CostBreakdown};
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, NaiveDate, TimeZone};
 use rusqlite::{params_from_iter, types::Value as SqlValue, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -55,6 +56,14 @@ pub struct OverviewSummary {
   pub ttft_sample_count: u64,
   pub avg_duration_ms: Option<i64>,
   pub timed_request_count: u64,
+  pub estimated_cost_usd: f64,
+  pub input_cost_usd: f64,
+  pub output_cost_usd: f64,
+  pub cache_read_cost_usd: f64,
+  pub cache_creation_cost_usd: f64,
+  pub reasoning_cost_usd: f64,
+  pub cache_saved_usd: f64,
+  pub priced_tokens: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -76,6 +85,11 @@ pub struct TrendPoint {
   pub median_ttft_ms: Option<i64>,
   pub ttft_is_estimated: bool,
   pub avg_duration_ms: Option<i64>,
+  pub estimated_cost_usd: f64,
+  pub input_cost_usd: f64,
+  pub output_cost_usd: f64,
+  pub cache_cost_usd: f64,
+  pub reasoning_cost_usd: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -118,6 +132,7 @@ pub struct HeatmapDay {
   pub reasoning_tokens: u64,
   pub requests: u64,
   pub hit_rate: Option<f64>,
+  pub estimated_cost_usd: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -152,6 +167,14 @@ pub struct RequestLogItem {
   pub tps: Option<f64>,
   pub speed_is_estimated: bool,
   pub speed_exclude_reason: Option<String>,
+  pub estimated_cost_usd: Option<f64>,
+  pub input_cost_usd: Option<f64>,
+  pub output_cost_usd: Option<f64>,
+  pub cache_read_cost_usd: Option<f64>,
+  pub cache_creation_cost_usd: Option<f64>,
+  pub reasoning_cost_usd: Option<f64>,
+  pub matched_model: Option<String>,
+  pub price_provider: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -182,6 +205,7 @@ pub struct RequestSessionSummary {
   pub median_ttft_ms: Option<i64>,
   pub ttft_is_estimated: bool,
   pub total_duration_ms: i64,
+  pub estimated_cost_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -238,6 +262,7 @@ pub struct SessionLogItem {
   pub median_ttft_ms: Option<i64>,
   pub ttft_is_estimated: bool,
   pub timed_duration_ms: i64,
+  pub estimated_cost_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -271,6 +296,9 @@ pub struct DimensionStatRow {
   pub median_ttft_ms: Option<i64>,
   pub ttft_is_estimated: bool,
   pub avg_duration_ms: Option<i64>,
+  pub estimated_cost_usd: f64,
+  pub cost_share_pct: f64,
+  pub has_pricing: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -285,6 +313,7 @@ pub struct ToolStatusRow {
   pub total_tokens: u64,
   pub cached: bool,
   pub failed: bool,
+  pub estimated_cost_usd: f64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -697,6 +726,108 @@ pub fn read_meta_summary_from(db_path: &Path) -> (Option<u64>, Option<String>) {
   read_meta_summary_at(db_path, Local::now())
 }
 
+pub fn read_today_cost_usd() -> Option<f64> {
+  read_today_cost_usd_from(&get_analytics_db_path(), Local::now())
+}
+
+pub fn read_today_cost_usd_from(db_path: &Path, now: DateTime<Local>) -> Option<f64> {
+  let Ok(Some(conn)) = open_readonly_db(db_path) else {
+    return None;
+  };
+  let today = now.date_naive();
+  let today_start = local_day_start_ms(today);
+  let tomorrow_start = local_day_start_ms(today + ChronoDuration::days(1));
+
+  let Ok(mut stmt) = conn.prepare(
+    "SELECT model, SUM(input_tokens), SUM(output_tokens), SUM(cached_tokens), SUM(cache_creation_tokens), SUM(reasoning_tokens) FROM buckets WHERE bucket_start_ms >= ? AND bucket_start_ms < ? GROUP BY model",
+  ) else {
+    return None;
+  };
+  let Ok(rows) = stmt.query_map([today_start, tomorrow_start], |row| {
+    Ok((
+      row.get::<_, String>(0)?,
+      i64_to_u64(row.get::<_, i64>(1)?),
+      i64_to_u64(row.get::<_, i64>(2)?),
+      i64_to_u64(row.get::<_, i64>(3)?),
+      i64_to_u64(row.get::<_, i64>(4)?),
+      i64_to_u64(row.get::<_, i64>(5)?),
+    ))
+  }) else {
+    return None;
+  };
+
+  let mut total_usd = 0.0;
+  for (model, inp, out, cr, cw, reas) in rows.flatten() {
+    if let Some((_, cost)) = estimate_model_cost(&model, inp, out, cr, cw, reas) {
+      total_usd += cost.total_usd;
+    }
+  }
+  Some(total_usd)
+}
+
+fn estimate_session_cost_usd(
+  primary_model: &str,
+  model_usages: &[SessionModelUsageItem],
+  input_tokens: u64,
+  output_tokens: u64,
+  cached_tokens: u64,
+  cache_creation_tokens: u64,
+  reasoning_tokens: u64,
+) -> Option<f64> {
+  if !model_usages.is_empty() {
+    let mut sum = 0.0;
+    let mut any_priced = false;
+    let mut any_non_zero = false;
+    for usage in model_usages {
+      let tot = usage
+        .input_tokens
+        .saturating_add(usage.output_tokens)
+        .saturating_add(usage.cached_tokens)
+        .saturating_add(usage.cache_creation_tokens)
+        .saturating_add(usage.reasoning_tokens);
+      if tot == 0 {
+        continue;
+      }
+      any_non_zero = true;
+      if let Some((_, c)) = estimate_model_cost(
+        &usage.model,
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.cached_tokens,
+        usage.cache_creation_tokens,
+        usage.reasoning_tokens,
+      ) {
+        sum += c.total_usd;
+        any_priced = true;
+      }
+    }
+    if !any_non_zero {
+      return Some(0.0);
+    }
+    if any_priced {
+      return Some(sum);
+    }
+  }
+
+  let tot = input_tokens
+    .saturating_add(output_tokens)
+    .saturating_add(cached_tokens)
+    .saturating_add(cache_creation_tokens)
+    .saturating_add(reasoning_tokens);
+  if tot == 0 {
+    return None;
+  }
+  estimate_model_cost(
+    primary_model,
+    input_tokens,
+    output_tokens,
+    cached_tokens,
+    cache_creation_tokens,
+    reasoning_tokens,
+  )
+  .map(|(_, c)| c.total_usd)
+}
+
 fn read_meta_summary_at(db_path: &Path, now: DateTime<Local>) -> (Option<u64>, Option<String>) {
   let Ok(Some(conn)) = open_readonly_db(db_path) else {
     return (None, None);
@@ -811,6 +942,11 @@ fn empty_trend_point(key: String, label: String) -> TrendPoint {
     median_ttft_ms: None,
     ttft_is_estimated: false,
     avg_duration_ms: None,
+    estimated_cost_usd: 0.0,
+    input_cost_usd: 0.0,
+    output_cost_usd: 0.0,
+    cache_cost_usd: 0.0,
+    reasoning_cost_usd: 0.0,
   }
 }
 
@@ -902,6 +1038,14 @@ pub fn query_overview_from(
         ttft_sample_count: 0,
         avg_duration_ms: None,
         timed_request_count: 0,
+        estimated_cost_usd: 0.0,
+        input_cost_usd: 0.0,
+        output_cost_usd: 0.0,
+        cache_read_cost_usd: 0.0,
+        cache_creation_cost_usd: 0.0,
+        reasoning_cost_usd: 0.0,
+        cache_saved_usd: 0.0,
+        priced_tokens: 0,
       },
       trends: Vec::new(),
       filter_options: FilterOptions {
@@ -938,6 +1082,35 @@ pub fn query_overview_from(
   let mut request_count = 0u64;
   let mut request_tokens_total = 0u64;
   let mut active_days_set = HashSet::new();
+  let mut global_cost = CostBreakdown::default();
+  let mut priced_tokens = 0u64;
+
+  let mut observe_cost = |model: &str,
+                          inp: u64,
+                          out: u64,
+                          cr: u64,
+                          cw: u64,
+                          reas: u64,
+                          tot: u64,
+                          slot: Option<&mut TrendPoint>| {
+    if let Some((_, c)) = estimate_model_cost(model, inp, out, cr, cw, reas) {
+      global_cost.total_usd += c.total_usd;
+      global_cost.input_usd += c.input_usd;
+      global_cost.output_usd += c.output_usd;
+      global_cost.cache_read_usd += c.cache_read_usd;
+      global_cost.cache_creation_usd += c.cache_creation_usd;
+      global_cost.reasoning_usd += c.reasoning_usd;
+      global_cost.cache_saved_usd += c.cache_saved_usd;
+      priced_tokens = priced_tokens.saturating_add(tot);
+      if let Some(pt) = slot {
+        pt.estimated_cost_usd += c.total_usd;
+        pt.input_cost_usd += c.input_usd;
+        pt.output_cost_usd += c.output_usd;
+        pt.cache_cost_usd += c.cache_read_usd + c.cache_creation_usd;
+        pt.reasoning_cost_usd += c.reasoning_usd;
+      }
+    }
+  };
 
   if session_filtered {
     let (where_sql, params) = build_where("ts_ms", start_ms, end_ms, filter, true, true);
@@ -947,7 +1120,7 @@ pub fn query_overview_from(
       "NULL, NULL, 0"
     };
     let sql = format!(
-      "SELECT ts_ms, input_tokens, output_tokens, cached_tokens, cache_creation_tokens, reasoning_tokens, total_tokens, {timing_cols} FROM requests{where_sql}"
+      "SELECT ts_ms, model, input_tokens, output_tokens, cached_tokens, cache_creation_tokens, reasoning_tokens, total_tokens, {timing_cols} FROM requests{where_sql}"
     );
     let mut stmt = conn
       .prepare(&sql)
@@ -956,21 +1129,22 @@ pub fn query_overview_from(
       .query_map(params_from_iter(params), |row| {
         Ok((
           row.get::<_, i64>(0)?,
-          i64_to_u64(row.get::<_, i64>(1)?),
+          row.get::<_, String>(1)?,
           i64_to_u64(row.get::<_, i64>(2)?),
           i64_to_u64(row.get::<_, i64>(3)?),
           i64_to_u64(row.get::<_, i64>(4)?),
           i64_to_u64(row.get::<_, i64>(5)?),
           i64_to_u64(row.get::<_, i64>(6)?),
-          row.get::<_, Option<i64>>(7)?,
+          i64_to_u64(row.get::<_, i64>(7)?),
           row.get::<_, Option<i64>>(8)?,
-          row.get::<_, i64>(9)? != 0,
+          row.get::<_, Option<i64>>(9)?,
+          row.get::<_, i64>(10)? != 0,
         ))
       })
       .map_err(|e| format!("Failed querying session overview: {e}"))?;
 
     for row in rows.flatten() {
-      let (ts, inp, out, cr, cw, reas, tot, dur, ttft, est) = row;
+      let (ts, model, inp, out, cr, cw, reas, tot, dur, ttft, est) = row;
       request_count += 1;
       input_tokens = input_tokens.saturating_add(inp);
       output_tokens = output_tokens.saturating_add(out);
@@ -994,17 +1168,20 @@ pub fn query_overview_from(
         entry.reasoning_tokens = entry.reasoning_tokens.saturating_add(reas);
         entry.total_tokens = entry.total_tokens.saturating_add(tot);
         entry.requests += 1;
+        observe_cost(&model, inp, out, cr, cw, reas, tot, Some(entry));
         slot_speeds
           .entry(key)
           .or_default()
           .observe(out, reas, dur, ttft, est);
+      } else {
+        observe_cost(&model, inp, out, cr, cw, reas, tot, None);
       }
     }
   } else {
     let (where_sql, params) =
       build_where("bucket_start_ms", start_ms, end_ms, filter, true, false);
     let sql = format!(
-      "SELECT bucket_start_ms, input_tokens, output_tokens, cached_tokens, cache_creation_tokens, reasoning_tokens, total_tokens FROM buckets{where_sql}"
+      "SELECT bucket_start_ms, model, input_tokens, output_tokens, cached_tokens, cache_creation_tokens, reasoning_tokens, total_tokens FROM buckets{where_sql}"
     );
     let mut stmt = conn
       .prepare(&sql)
@@ -1013,18 +1190,19 @@ pub fn query_overview_from(
       .query_map(params_from_iter(params), |row| {
         Ok((
           row.get::<_, i64>(0)?,
-          i64_to_u64(row.get::<_, i64>(1)?),
+          row.get::<_, String>(1)?,
           i64_to_u64(row.get::<_, i64>(2)?),
           i64_to_u64(row.get::<_, i64>(3)?),
           i64_to_u64(row.get::<_, i64>(4)?),
           i64_to_u64(row.get::<_, i64>(5)?),
           i64_to_u64(row.get::<_, i64>(6)?),
+          i64_to_u64(row.get::<_, i64>(7)?),
         ))
       })
       .map_err(|e| format!("Failed querying bucket overview: {e}"))?;
 
     for row in rows.flatten() {
-      let (ts, inp, out, cr, cw, reas, tot) = row;
+      let (ts, model, inp, out, cr, cw, reas, tot) = row;
       input_tokens = input_tokens.saturating_add(inp);
       output_tokens = output_tokens.saturating_add(out);
       cached_tokens = cached_tokens.saturating_add(cr);
@@ -1044,6 +1222,9 @@ pub fn query_overview_from(
         entry.cache_creation_tokens = entry.cache_creation_tokens.saturating_add(cw);
         entry.reasoning_tokens = entry.reasoning_tokens.saturating_add(reas);
         entry.total_tokens = entry.total_tokens.saturating_add(tot);
+        observe_cost(&model, inp, out, cr, cw, reas, tot, Some(entry));
+      } else {
+        observe_cost(&model, inp, out, cr, cw, reas, tot, None);
       }
     }
 
@@ -1207,6 +1388,14 @@ pub fn query_overview_from(
       ttft_sample_count: global_speed_summary.ttft_sample_count,
       avg_duration_ms: global_speed_summary.avg_duration_ms,
       timed_request_count: global_speed_summary.timed_request_count,
+      estimated_cost_usd: global_cost.total_usd,
+      input_cost_usd: global_cost.input_usd,
+      output_cost_usd: global_cost.output_usd,
+      cache_read_cost_usd: global_cost.cache_read_usd,
+      cache_creation_cost_usd: global_cost.cache_creation_usd,
+      reasoning_cost_usd: global_cost.reasoning_usd,
+      cache_saved_usd: global_cost.cache_saved_usd,
+      priced_tokens,
     },
     trends,
     filter_options: FilterOptions {
@@ -1251,7 +1440,7 @@ pub fn query_heatmap_from(
     let (where_sql, params) =
       build_where("ts_ms", Some(since_ms), Some(tomorrow_ms), filter, true, true);
     let sql = format!(
-      "SELECT ts_ms, input_tokens, output_tokens, cached_tokens, cache_creation_tokens, reasoning_tokens, total_tokens FROM requests{where_sql}"
+      "SELECT ts_ms, model, input_tokens, output_tokens, cached_tokens, cache_creation_tokens, reasoning_tokens, total_tokens FROM requests{where_sql}"
     );
     let mut stmt = conn
       .prepare(&sql)
@@ -1260,17 +1449,18 @@ pub fn query_heatmap_from(
       .query_map(params_from_iter(params), |row| {
         Ok((
           row.get::<_, i64>(0)?,
-          i64_to_u64(row.get::<_, i64>(1)?),
+          row.get::<_, String>(1)?,
           i64_to_u64(row.get::<_, i64>(2)?),
           i64_to_u64(row.get::<_, i64>(3)?),
           i64_to_u64(row.get::<_, i64>(4)?),
           i64_to_u64(row.get::<_, i64>(5)?),
           i64_to_u64(row.get::<_, i64>(6)?),
+          i64_to_u64(row.get::<_, i64>(7)?),
         ))
       })
       .map_err(|e| format!("Failed querying heatmap session rows: {e}"))?;
     for row in rows.flatten() {
-      let (ts, inp, out, cr, cw, reas, tot) = row;
+      let (ts, model, inp, out, cr, cw, reas, tot) = row;
       if let Some(dt) = Local.timestamp_millis_opt(ts).single() {
         let key = dt.format("%Y-%m-%d").to_string();
         let entry = days_map.entry(key.clone()).or_insert(HeatmapDay {
@@ -1283,6 +1473,7 @@ pub fn query_heatmap_from(
           reasoning_tokens: 0,
           requests: 0,
           hit_rate: None,
+          estimated_cost_usd: 0.0,
         });
         entry.input_tokens = entry.input_tokens.saturating_add(inp);
         entry.output_tokens = entry.output_tokens.saturating_add(out);
@@ -1291,6 +1482,9 @@ pub fn query_heatmap_from(
         entry.reasoning_tokens = entry.reasoning_tokens.saturating_add(reas);
         entry.tokens = entry.tokens.saturating_add(tot);
         entry.requests += 1;
+        if let Some((_, c)) = estimate_model_cost(&model, inp, out, cr, cw, reas) {
+          entry.estimated_cost_usd += c.total_usd;
+        }
       }
     }
   } else {
@@ -1303,7 +1497,7 @@ pub fn query_heatmap_from(
       false,
     );
     let sql = format!(
-      "SELECT bucket_start_ms, input_tokens, output_tokens, cached_tokens, cache_creation_tokens, reasoning_tokens, total_tokens FROM buckets{where_sql}"
+      "SELECT bucket_start_ms, model, input_tokens, output_tokens, cached_tokens, cache_creation_tokens, reasoning_tokens, total_tokens FROM buckets{where_sql}"
     );
     let mut stmt = conn
       .prepare(&sql)
@@ -1312,17 +1506,18 @@ pub fn query_heatmap_from(
       .query_map(params_from_iter(params), |row| {
         Ok((
           row.get::<_, i64>(0)?,
-          i64_to_u64(row.get::<_, i64>(1)?),
+          row.get::<_, String>(1)?,
           i64_to_u64(row.get::<_, i64>(2)?),
           i64_to_u64(row.get::<_, i64>(3)?),
           i64_to_u64(row.get::<_, i64>(4)?),
           i64_to_u64(row.get::<_, i64>(5)?),
           i64_to_u64(row.get::<_, i64>(6)?),
+          i64_to_u64(row.get::<_, i64>(7)?),
         ))
       })
       .map_err(|e| format!("Failed querying heatmap rows: {e}"))?;
     for row in rows.flatten() {
-      let (ts, inp, out, cr, cw, reas, tot) = row;
+      let (ts, model, inp, out, cr, cw, reas, tot) = row;
       if let Some(dt) = Local.timestamp_millis_opt(ts).single() {
         let key = dt.format("%Y-%m-%d").to_string();
         let entry = days_map.entry(key.clone()).or_insert(HeatmapDay {
@@ -1335,6 +1530,7 @@ pub fn query_heatmap_from(
           reasoning_tokens: 0,
           requests: 0,
           hit_rate: None,
+          estimated_cost_usd: 0.0,
         });
         entry.input_tokens = entry.input_tokens.saturating_add(inp);
         entry.output_tokens = entry.output_tokens.saturating_add(out);
@@ -1342,6 +1538,9 @@ pub fn query_heatmap_from(
         entry.cache_creation_tokens = entry.cache_creation_tokens.saturating_add(cw);
         entry.reasoning_tokens = entry.reasoning_tokens.saturating_add(reas);
         entry.tokens = entry.tokens.saturating_add(tot);
+        if let Some((_, c)) = estimate_model_cost(&model, inp, out, cr, cw, reas) {
+          entry.estimated_cost_usd += c.total_usd;
+        }
       }
     }
 
@@ -1367,6 +1566,7 @@ pub fn query_heatmap_from(
           reasoning_tokens: 0,
           requests: 0,
           hit_rate: None,
+          estimated_cost_usd: 0.0,
         });
         entry.requests += 1;
       }
@@ -1393,6 +1593,7 @@ fn map_request_row(
   tool_names: &HashMap<String, String>,
 ) -> rusqlite::Result<RequestLogItem> {
   let source: String = row.get(2)?;
+  let model: String = row.get(3)?;
   let input_tokens = row.get::<_, i64>(6)? as u64;
   let output_tokens = row.get::<_, i64>(7)? as u64;
   let cached_tokens = row.get::<_, i64>(8)? as u64;
@@ -1409,6 +1610,14 @@ fn map_request_row(
     ttft_ms,
     timing_estimated,
   );
+  let cost_eval = estimate_model_cost(
+    &model,
+    input_tokens,
+    output_tokens,
+    cached_tokens,
+    cache_creation_tokens,
+    reasoning_tokens,
+  );
   Ok(RequestLogItem {
     id: row.get(0)?,
     ts_ms: row.get(1)?,
@@ -1417,7 +1626,7 @@ fn map_request_row(
       .cloned()
       .unwrap_or_else(|| source.clone()),
     source,
-    model: row.get(3)?,
+    model,
     project: row.get(4)?,
     session_id: row.get(5)?,
     input_tokens,
@@ -1434,6 +1643,14 @@ fn map_request_row(
     tps: speed.tps,
     speed_is_estimated: speed.estimated,
     speed_exclude_reason: speed.exclude_reason.map(str::to_string),
+    estimated_cost_usd: cost_eval.as_ref().map(|(_, c)| c.total_usd),
+    input_cost_usd: cost_eval.as_ref().map(|(_, c)| c.input_usd),
+    output_cost_usd: cost_eval.as_ref().map(|(_, c)| c.output_usd),
+    cache_read_cost_usd: cost_eval.as_ref().map(|(_, c)| c.cache_read_usd),
+    cache_creation_cost_usd: cost_eval.as_ref().map(|(_, c)| c.cache_creation_usd),
+    reasoning_cost_usd: cost_eval.as_ref().map(|(_, c)| c.reasoning_usd),
+    matched_model: cost_eval.as_ref().map(|(m, _)| m.model_id.clone()),
+    price_provider: cost_eval.as_ref().map(|(m, _)| m.provider_name.clone()),
   })
 }
 
@@ -1528,16 +1745,98 @@ pub fn query_requests_from(
     _ => format!("ts_ms {dir}, id DESC"),
   };
 
-  let offset = (safe_page - 1) * safe_size;
-  let mut query_params = params;
-  query_params.push(SqlValue::Integer(safe_size as i64));
-  query_params.push(SqlValue::Integer(offset as i64));
-
   let timing_cols = if has_v2 {
     "duration_ms, ttft_ms, timing_estimated"
   } else {
     "NULL, NULL, 0"
   };
+
+  let offset = (safe_page - 1) * safe_size;
+
+  if sort_by == "cost" {
+    let asc = sort_dir.eq_ignore_ascii_case("asc");
+    let cost_sql = format!(
+      "SELECT id, model, input_tokens, output_tokens, cached_tokens, cache_creation_tokens, reasoning_tokens FROM requests{where_sql}"
+    );
+    let mut c_stmt = conn
+      .prepare(&cost_sql)
+      .map_err(|e| format!("Failed preparing cost sort query: {e}"))?;
+    let mut scored: Vec<(i64, Option<f64>)> = c_stmt
+      .query_map(params_from_iter(params), |row| {
+        let id: i64 = row.get(0)?;
+        let model: String = row.get(1)?;
+        let inp = i64_to_u64(row.get::<_, i64>(2)?);
+        let out = i64_to_u64(row.get::<_, i64>(3)?);
+        let cr = i64_to_u64(row.get::<_, i64>(4)?);
+        let cw = i64_to_u64(row.get::<_, i64>(5)?);
+        let reas = i64_to_u64(row.get::<_, i64>(6)?);
+        let cost = estimate_model_cost(&model, inp, out, cr, cw, reas).map(|(_, c)| c.total_usd);
+        Ok((id, cost))
+      })
+      .map_err(|e| format!("Failed evaluating request costs: {e}"))?
+      .flatten()
+      .collect();
+
+    scored.sort_by(|a, b| match (a.1, b.1) {
+      (Some(ca), Some(cb)) => {
+        let cmp = if asc {
+          ca.total_cmp(&cb)
+        } else {
+          cb.total_cmp(&ca)
+        };
+        cmp.then_with(|| b.0.cmp(&a.0))
+      }
+      (Some(_), None) => std::cmp::Ordering::Less,
+      (None, Some(_)) => std::cmp::Ordering::Greater,
+      (None, None) => b.0.cmp(&a.0),
+    });
+
+    let page_ids: Vec<i64> = scored
+      .into_iter()
+      .skip(offset as usize)
+      .take(safe_size as usize)
+      .map(|(id, _)| id)
+      .collect();
+
+    if page_ids.is_empty() {
+      return Ok(RequestLogsResponse {
+        items: Vec::new(),
+        total,
+        page: safe_page,
+        page_size: safe_size,
+      });
+    }
+
+    let placeholders = vec!["?"; page_ids.len()].join(",");
+    let fetch_sql = format!(
+      "SELECT id, ts_ms, source, model, project, session_id, input_tokens, output_tokens, cached_tokens, cache_creation_tokens, reasoning_tokens, total_tokens, {timing_cols} FROM requests WHERE id IN ({placeholders})"
+    );
+    let mut f_stmt = conn
+      .prepare(&fetch_sql)
+      .map_err(|e| format!("Failed preparing page fetch query: {e}"))?;
+    let id_params = page_ids.iter().copied().map(SqlValue::Integer);
+    let mut by_id: HashMap<i64, RequestLogItem> = f_stmt
+      .query_map(params_from_iter(id_params), |row| map_request_row(row, &tool_names))
+      .map_err(|e| format!("Failed fetching cost-sorted requests: {e}"))?
+      .flatten()
+      .map(|item| (item.id, item))
+      .collect();
+
+    let items = page_ids
+      .into_iter()
+      .filter_map(|id| by_id.remove(&id))
+      .collect();
+    return Ok(RequestLogsResponse {
+      items,
+      total,
+      page: safe_page,
+      page_size: safe_size,
+    });
+  }
+
+  let mut query_params = params;
+  query_params.push(SqlValue::Integer(safe_size as i64));
+  query_params.push(SqlValue::Integer(offset as i64));
 
   let query_sql = format!(
     "SELECT id, ts_ms, source, model, project, session_id, input_tokens, output_tokens, cached_tokens, cache_creation_tokens, reasoning_tokens, total_tokens, {timing_cols} FROM requests{where_sql} ORDER BY {order_clause} LIMIT ? OFFSET ?"
@@ -1614,6 +1913,8 @@ pub fn query_request_detail_from(
     let mut last_ms = 0i64;
     let mut models_set = BTreeMap::<String, u64>::new();
     let mut speed_acc = SpeedAccumulator::default();
+    let mut session_cost_sum = 0.0;
+    let mut session_any_priced = false;
 
     if let Ok(iter) = s_stmt.query_map((sid.as_str(), request.source.as_str()), |row| {
       Ok((
@@ -1645,6 +1946,10 @@ pub fn query_request_detail_from(
         if ts > last_ms {
           last_ms = ts;
         }
+        if let Some((_, c)) = estimate_model_cost(&model, r_in, r_out, r_cr, r_cw, r_reas) {
+          session_cost_sum += c.total_usd;
+          session_any_priced = true;
+        }
         let model_entry = models_set.entry(model).or_insert(0);
         *model_entry = model_entry.saturating_add(r_tot);
         speed_acc.observe(r_out, r_reas, dur, ttft, est);
@@ -1672,6 +1977,11 @@ pub fn query_request_detail_from(
         median_ttft_ms: sp.median_ttft_ms,
         ttft_is_estimated: sp.ttft_is_estimated,
         total_duration_ms: sp.total_duration_ms,
+        estimated_cost_usd: if session_any_priced {
+          Some(session_cost_sum)
+        } else {
+          None
+        },
       })
     } else {
       None
@@ -1799,65 +2109,150 @@ pub fn query_sessions_from(
   };
 
   let offset = (safe_page - 1) * safe_size;
-  let mut query_params = params;
-  query_params.push(SqlValue::Integer(safe_size as i64));
-  query_params.push(SqlValue::Integer(offset as i64));
-
   let session_id_col = if has_v2 { "session_id" } else { "NULL" };
-  let query_sql = format!(
-    "SELECT id, source, project, session_hash, {session_id_col}, first_message_ms, last_message_ms, duration_seconds, active_seconds, message_count, user_message_count, input_tokens, output_tokens, cached_tokens, cache_creation_tokens, reasoning_tokens, total_tokens, primary_model, model_usages_json FROM sessions{where_sql} ORDER BY {order_col} {dir}, id DESC LIMIT ? OFFSET ?"
-  );
 
-  let mut stmt = conn
-    .prepare(&query_sql)
-    .map_err(|e| format!("Failed preparing sessions query: {e}"))?;
-  let rows = stmt
-    .query_map(params_from_iter(query_params), |row| {
-      let source: String = row.get(1)?;
-      let input_tokens = row.get::<_, i64>(11)? as u64;
-      let output_tokens = row.get::<_, i64>(12)? as u64;
-      let cached_tokens = row.get::<_, i64>(13)? as u64;
-      let cache_creation_tokens = row.get::<_, i64>(14)? as u64;
-      let reasoning_tokens = row.get::<_, i64>(15)? as u64;
-      let total_tokens = row.get::<_, i64>(16)? as u64;
-      let usages_json: String = row.get(18)?;
-      let model_usages: Vec<SessionModelUsageItem> =
-        serde_json::from_str(&usages_json).unwrap_or_default();
-      Ok(SessionLogItem {
-        id: row.get(0)?,
-        tool_name: tool_names
-          .get(&source)
-          .cloned()
-          .unwrap_or_else(|| source.clone()),
-        source,
-        project: row.get(2)?,
-        session_hash: row.get(3)?,
-        session_id: row.get(4)?,
-        first_message_ms: row.get(5)?,
-        last_message_ms: row.get(6)?,
-        duration_seconds: row.get::<_, i64>(7)? as u64,
-        active_seconds: row.get::<_, i64>(8)? as u64,
-        message_count: row.get::<_, i64>(9)? as u64,
-        user_message_count: row.get::<_, i64>(10)? as u64,
-        input_tokens,
-        output_tokens,
-        cached_tokens,
-        cache_creation_tokens,
-        reasoning_tokens,
-        total_tokens,
-        primary_model: row.get(17)?,
-        model_usages,
-        cache_hit_rate: compute_hit_rate(input_tokens, cache_creation_tokens, cached_tokens),
-        median_tps: None,
-        speed_is_estimated: false,
-        median_ttft_ms: None,
-        ttft_is_estimated: false,
-        timed_duration_ms: 0,
-      })
+  let map_session_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<SessionLogItem> {
+    let source: String = row.get(1)?;
+    let input_tokens = row.get::<_, i64>(11)? as u64;
+    let output_tokens = row.get::<_, i64>(12)? as u64;
+    let cached_tokens = row.get::<_, i64>(13)? as u64;
+    let cache_creation_tokens = row.get::<_, i64>(14)? as u64;
+    let reasoning_tokens = row.get::<_, i64>(15)? as u64;
+    let total_tokens = row.get::<_, i64>(16)? as u64;
+    let primary_model: String = row.get(17)?;
+    let usages_json: String = row.get(18)?;
+    let model_usages: Vec<SessionModelUsageItem> =
+      serde_json::from_str(&usages_json).unwrap_or_default();
+    let estimated_cost_usd = estimate_session_cost_usd(
+      &primary_model,
+      &model_usages,
+      input_tokens,
+      output_tokens,
+      cached_tokens,
+      cache_creation_tokens,
+      reasoning_tokens,
+    );
+    Ok(SessionLogItem {
+      id: row.get(0)?,
+      tool_name: tool_names
+        .get(&source)
+        .cloned()
+        .unwrap_or_else(|| source.clone()),
+      source,
+      project: row.get(2)?,
+      session_hash: row.get(3)?,
+      session_id: row.get(4)?,
+      first_message_ms: row.get(5)?,
+      last_message_ms: row.get(6)?,
+      duration_seconds: row.get::<_, i64>(7)? as u64,
+      active_seconds: row.get::<_, i64>(8)? as u64,
+      message_count: row.get::<_, i64>(9)? as u64,
+      user_message_count: row.get::<_, i64>(10)? as u64,
+      input_tokens,
+      output_tokens,
+      cached_tokens,
+      cache_creation_tokens,
+      reasoning_tokens,
+      total_tokens,
+      primary_model,
+      model_usages,
+      cache_hit_rate: compute_hit_rate(input_tokens, cache_creation_tokens, cached_tokens),
+      median_tps: None,
+      speed_is_estimated: false,
+      median_ttft_ms: None,
+      ttft_is_estimated: false,
+      timed_duration_ms: 0,
+      estimated_cost_usd,
     })
-    .map_err(|e| format!("Failed querying sessions: {e}"))?;
+  };
 
-  let mut items: Vec<SessionLogItem> = rows.flatten().collect();
+  let mut items: Vec<SessionLogItem> = if sort_by == "cost" {
+    let asc = sort_dir.eq_ignore_ascii_case("asc");
+    let cost_sql = format!(
+      "SELECT id, primary_model, model_usages_json, input_tokens, output_tokens, cached_tokens, cache_creation_tokens, reasoning_tokens FROM sessions{where_sql}"
+    );
+    let mut c_stmt = conn
+      .prepare(&cost_sql)
+      .map_err(|e| format!("Failed preparing session cost sort query: {e}"))?;
+    let mut scored: Vec<(i64, Option<f64>)> = c_stmt
+      .query_map(params_from_iter(params), |row| {
+        let id: i64 = row.get(0)?;
+        let primary: String = row.get(1)?;
+        let usages_json: String = row.get(2)?;
+        let usages: Vec<SessionModelUsageItem> =
+          serde_json::from_str(&usages_json).unwrap_or_default();
+        let inp = i64_to_u64(row.get::<_, i64>(3)?);
+        let out = i64_to_u64(row.get::<_, i64>(4)?);
+        let cr = i64_to_u64(row.get::<_, i64>(5)?);
+        let cw = i64_to_u64(row.get::<_, i64>(6)?);
+        let reas = i64_to_u64(row.get::<_, i64>(7)?);
+        let cost = estimate_session_cost_usd(&primary, &usages, inp, out, cr, cw, reas);
+        Ok((id, cost))
+      })
+      .map_err(|e| format!("Failed evaluating session costs: {e}"))?
+      .flatten()
+      .collect();
+
+    scored.sort_by(|a, b| match (a.1, b.1) {
+      (Some(ca), Some(cb)) => {
+        let cmp = if asc {
+          ca.total_cmp(&cb)
+        } else {
+          cb.total_cmp(&ca)
+        };
+        cmp.then_with(|| b.0.cmp(&a.0))
+      }
+      (Some(_), None) => std::cmp::Ordering::Less,
+      (None, Some(_)) => std::cmp::Ordering::Greater,
+      (None, None) => b.0.cmp(&a.0),
+    });
+
+    let page_ids: Vec<i64> = scored
+      .into_iter()
+      .skip(offset as usize)
+      .take(safe_size as usize)
+      .map(|(id, _)| id)
+      .collect();
+
+    if page_ids.is_empty() {
+      Vec::new()
+    } else {
+      let placeholders = vec!["?"; page_ids.len()].join(",");
+      let fetch_sql = format!(
+        "SELECT id, source, project, session_hash, {session_id_col}, first_message_ms, last_message_ms, duration_seconds, active_seconds, message_count, user_message_count, input_tokens, output_tokens, cached_tokens, cache_creation_tokens, reasoning_tokens, total_tokens, primary_model, model_usages_json FROM sessions WHERE id IN ({placeholders})"
+      );
+      let mut f_stmt = conn
+        .prepare(&fetch_sql)
+        .map_err(|e| format!("Failed preparing session page fetch query: {e}"))?;
+      let id_params = page_ids.iter().copied().map(SqlValue::Integer);
+      let mut by_id: HashMap<i64, SessionLogItem> = f_stmt
+        .query_map(params_from_iter(id_params), map_session_row)
+        .map_err(|e| format!("Failed fetching cost-sorted sessions: {e}"))?
+        .flatten()
+        .map(|item| (item.id, item))
+        .collect();
+      page_ids
+        .into_iter()
+        .filter_map(|id| by_id.remove(&id))
+        .collect()
+    }
+  } else {
+    let mut query_params = params;
+    query_params.push(SqlValue::Integer(safe_size as i64));
+    query_params.push(SqlValue::Integer(offset as i64));
+
+    let query_sql = format!(
+      "SELECT id, source, project, session_hash, {session_id_col}, first_message_ms, last_message_ms, duration_seconds, active_seconds, message_count, user_message_count, input_tokens, output_tokens, cached_tokens, cache_creation_tokens, reasoning_tokens, total_tokens, primary_model, model_usages_json FROM sessions{where_sql} ORDER BY {order_col} {dir}, id DESC LIMIT ? OFFSET ?"
+    );
+
+    let mut stmt = conn
+      .prepare(&query_sql)
+      .map_err(|e| format!("Failed preparing sessions query: {e}"))?;
+    let rows = stmt
+      .query_map(params_from_iter(query_params), map_session_row)
+      .map_err(|e| format!("Failed querying sessions: {e}"))?;
+    rows.flatten().collect()
+  };
 
   // Enrich returned page sessions with speed / TTFT / total timed duration from `requests`.
   if has_v2 && !items.is_empty() {
@@ -1936,27 +2331,58 @@ pub fn query_dimension_stats_from(
 
   let (where_sql, params) = build_where(ts_col, start_ms, end_ms, filter, true, session_filtered);
   let sql = format!(
-    "SELECT {col}, SUM(input_tokens), SUM(output_tokens), SUM(cached_tokens), SUM(cache_creation_tokens), SUM(reasoning_tokens), SUM(total_tokens) FROM {table}{where_sql} GROUP BY {col} ORDER BY SUM(total_tokens) DESC"
+    "SELECT {col}, model, SUM(input_tokens), SUM(output_tokens), SUM(cached_tokens), SUM(cache_creation_tokens), SUM(reasoning_tokens), SUM(total_tokens) FROM {table}{where_sql} GROUP BY {col}, model"
   );
 
   let mut stmt = conn
     .prepare(&sql)
     .map_err(|e| format!("Failed preparing dimension stats query: {e}"))?;
-  let raw_rows: Vec<(String, u64, u64, u64, u64, u64, u64)> = stmt
+  let grouped_rows: Vec<(String, String, u64, u64, u64, u64, u64, u64)> = stmt
     .query_map(params_from_iter(params), |row| {
       Ok((
         row.get::<_, String>(0)?,
-        row.get::<_, i64>(1)? as u64,
+        row.get::<_, String>(1)?,
         row.get::<_, i64>(2)? as u64,
         row.get::<_, i64>(3)? as u64,
         row.get::<_, i64>(4)? as u64,
         row.get::<_, i64>(5)? as u64,
         row.get::<_, i64>(6)? as u64,
+        row.get::<_, i64>(7)? as u64,
       ))
     })
     .map_err(|e| format!("Failed querying dimension stats: {e}"))?
     .flatten()
     .collect();
+
+  #[derive(Default)]
+  struct DimAgg {
+    inp: u64,
+    out: u64,
+    cr: u64,
+    cw: u64,
+    reas: u64,
+    tot: u64,
+    cost_usd: f64,
+    has_pricing: bool,
+  }
+
+  let mut dim_map: HashMap<String, DimAgg> = HashMap::new();
+  for (key, model, inp, out, cr, cw, reas, tot) in grouped_rows {
+    let agg = dim_map.entry(key).or_default();
+    agg.inp = agg.inp.saturating_add(inp);
+    agg.out = agg.out.saturating_add(out);
+    agg.cr = agg.cr.saturating_add(cr);
+    agg.cw = agg.cw.saturating_add(cw);
+    agg.reas = agg.reas.saturating_add(reas);
+    agg.tot = agg.tot.saturating_add(tot);
+    if let Some((_, c)) = estimate_model_cost(&model, inp, out, cr, cw, reas) {
+      agg.cost_usd += c.total_usd;
+      agg.has_pricing = true;
+    }
+  }
+
+  let mut raw_rows: Vec<(String, DimAgg)> = dim_map.into_iter().collect();
+  raw_rows.sort_by(|a, b| b.1.tot.cmp(&a.1.tot).then_with(|| a.0.cmp(&b.0)));
 
   // Request counts & per-dimension speed/TTFT histograms from `requests`.
   let (req_where, req_params) =
@@ -2033,10 +2459,11 @@ pub fn query_dimension_stats_from(
     }
   }
 
-  let grand_total: u64 = raw_rows.iter().map(|r| r.6).sum();
+  let grand_total: u64 = raw_rows.iter().map(|r| r.1.tot).sum();
+  let grand_cost: f64 = raw_rows.iter().map(|r| r.1.cost_usd).sum();
   let rows = raw_rows
     .into_iter()
-    .map(|(key, inp, out, cr, cw, reas, tot)| {
+    .map(|(key, agg)| {
       let requests = req_counts.get(&key).copied().unwrap_or(0);
       let sessions = sess_counts.get(&key).copied().unwrap_or(0);
       let sp = speed_by_key
@@ -2053,20 +2480,20 @@ pub fn query_dimension_stats_from(
         label,
         requests,
         sessions,
-        input_tokens: inp,
-        output_tokens: out,
-        cached_tokens: cr,
-        cache_creation_tokens: cw,
-        reasoning_tokens: reas,
-        total_tokens: tot,
-        cache_hit_rate: compute_hit_rate(inp, cw, cr),
+        input_tokens: agg.inp,
+        output_tokens: agg.out,
+        cached_tokens: agg.cr,
+        cache_creation_tokens: agg.cw,
+        reasoning_tokens: agg.reas,
+        total_tokens: agg.tot,
+        cache_hit_rate: compute_hit_rate(agg.inp, agg.cw, agg.cr),
         avg_tokens_per_request: if requests > 0 {
-          Some(tot as f64 / requests as f64)
+          Some(agg.tot as f64 / requests as f64)
         } else {
           None
         },
         share_pct: if grand_total > 0 {
-          (tot as f64 / grand_total as f64) * 100.0
+          (agg.tot as f64 / grand_total as f64) * 100.0
         } else {
           0.0
         },
@@ -2076,6 +2503,13 @@ pub fn query_dimension_stats_from(
         median_ttft_ms: sp.median_ttft_ms,
         ttft_is_estimated: sp.ttft_is_estimated,
         avg_duration_ms: sp.avg_duration_ms,
+        estimated_cost_usd: agg.cost_usd,
+        cost_share_pct: if grand_cost > 0.0 {
+          (agg.cost_usd / grand_cost) * 100.0
+        } else {
+          0.0
+        },
+        has_pricing: agg.has_pricing,
       }
     })
     .collect();
@@ -2091,6 +2525,30 @@ pub fn query_tools_status_from(db_path: &Path) -> Result<Vec<ToolStatusRow>, Str
   let Some(conn) = open_readonly_db(db_path)? else {
     return Ok(Vec::new());
   };
+
+  let mut cost_by_source: HashMap<String, f64> = HashMap::new();
+  if let Ok(mut b_stmt) = conn.prepare(
+    "SELECT source, model, SUM(input_tokens), SUM(output_tokens), SUM(cached_tokens), SUM(cache_creation_tokens), SUM(reasoning_tokens) FROM buckets GROUP BY source, model",
+  ) {
+    if let Ok(b_rows) = b_stmt.query_map([], |row| {
+      Ok((
+        row.get::<_, String>(0)?,
+        row.get::<_, String>(1)?,
+        i64_to_u64(row.get::<_, i64>(2)?),
+        i64_to_u64(row.get::<_, i64>(3)?),
+        i64_to_u64(row.get::<_, i64>(4)?),
+        i64_to_u64(row.get::<_, i64>(5)?),
+        i64_to_u64(row.get::<_, i64>(6)?),
+      ))
+    }) {
+      for (src, model, inp, out, cr, cw, reas) in b_rows.flatten() {
+        if let Some((_, c)) = estimate_model_cost(&model, inp, out, cr, cw, reas) {
+          *cost_by_source.entry(src).or_insert(0.0) += c.total_usd;
+        }
+      }
+    }
+  }
+
   let mut stmt = conn
     .prepare(
       "SELECT id, name, detected, buckets, sessions, requests, total_tokens, cached, failed FROM tools ORDER BY total_tokens DESC, detected DESC, name ASC",
@@ -2099,8 +2557,10 @@ pub fn query_tools_status_from(db_path: &Path) -> Result<Vec<ToolStatusRow>, Str
 
   let rows = stmt
     .query_map([], |row| {
+      let id: String = row.get(0)?;
+      let estimated_cost_usd = cost_by_source.get(&id).copied().unwrap_or(0.0);
       Ok(ToolStatusRow {
-        id: row.get(0)?,
+        id,
         name: row.get(1)?,
         detected: row.get::<_, i64>(2)? != 0,
         buckets: row.get::<_, i64>(3)? as u64,
@@ -2109,6 +2569,7 @@ pub fn query_tools_status_from(db_path: &Path) -> Result<Vec<ToolStatusRow>, Str
         total_tokens: row.get::<_, i64>(6)? as u64,
         cached: row.get::<_, i64>(7)? != 0,
         failed: row.get::<_, i64>(8)? != 0,
+        estimated_cost_usd,
       })
     })
     .map_err(|e| format!("Failed querying tools: {e}"))?;
@@ -2162,7 +2623,7 @@ mod tests {
       .unwrap();
     conn
       .execute(
-        "INSERT INTO buckets (source, model, project, bucket_start_ms, input_tokens, output_tokens, cached_tokens, cache_creation_tokens, reasoning_tokens, total_tokens) VALUES ('antigravity', 'gemini-4-neon', 'TokenArena', ?, 100, 200, 30, 10, 0, 340), ('antigravity', 'gemini-4-neon', 'Other', ?, 100, 300, 0, 0, 0, 400)",
+        "INSERT INTO buckets (source, model, project, bucket_start_ms, input_tokens, output_tokens, cached_tokens, cache_creation_tokens, reasoning_tokens, total_tokens) VALUES ('antigravity', 'gpt-5.4', 'TokenArena', ?, 100, 200, 30, 10, 0, 340), ('antigravity', 'gpt-5.4', 'Other', ?, 100, 300, 0, 0, 0, 400)",
         [today_10, two_days_ago],
       )
       .unwrap();
@@ -2170,13 +2631,13 @@ mod tests {
     // Row 2: exact native timing (dur=6000ms, ttft=1000ms -> decode=5000ms, out=300 -> 60 tok/s)
     conn
       .execute(
-        "INSERT INTO requests (ts_ms, source, model, project, session_id, input_tokens, output_tokens, cached_tokens, cache_creation_tokens, reasoning_tokens, total_tokens, duration_ms, ttft_ms, timing_estimated) VALUES (?, 'antigravity', 'gemini-4-neon', 'TokenArena', 'sess-1', 100, 200, 30, 10, 0, 340, 4000, 2000, 0), (?, 'antigravity', 'gemini-4-neon', 'Other', 'sess-2', 100, 300, 0, 0, 0, 400, 6000, 1000, 0)",
+        "INSERT INTO requests (ts_ms, source, model, project, session_id, input_tokens, output_tokens, cached_tokens, cache_creation_tokens, reasoning_tokens, total_tokens, duration_ms, ttft_ms, timing_estimated) VALUES (?, 'antigravity', 'gpt-5.4', 'TokenArena', 'sess-1', 100, 200, 30, 10, 0, 340, 4000, 2000, 0), (?, 'antigravity', 'gpt-5.4', 'Other', 'sess-2', 100, 300, 0, 0, 0, 400, 6000, 1000, 0)",
         [today_10, two_days_ago],
       )
       .unwrap();
     conn
       .execute(
-        "INSERT INTO sessions (source, project, session_hash, session_id, first_message_ms, last_message_ms, duration_seconds, active_seconds, message_count, user_message_count, input_tokens, output_tokens, cached_tokens, cache_creation_tokens, reasoning_tokens, total_tokens, primary_model, model_usages_json) VALUES ('antigravity', 'TokenArena', 'h1', 'sess-1', ?, ?, 300, 120, 4, 2, 100, 200, 30, 10, 0, 340, 'gemini-4-neon', '[]')",
+        "INSERT INTO sessions (source, project, session_hash, session_id, first_message_ms, last_message_ms, duration_seconds, active_seconds, message_count, user_message_count, input_tokens, output_tokens, cached_tokens, cache_creation_tokens, reasoning_tokens, total_tokens, primary_model, model_usages_json) VALUES ('antigravity', 'TokenArena', 'h1', 'sess-1', ?, ?, 300, 120, 4, 2, 100, 200, 30, 10, 0, 340, 'gpt-5.4', '[]')",
         [today_10, today_10],
       )
       .unwrap();
@@ -2236,10 +2697,18 @@ mod tests {
     // Median of [1000, 2000] = 1500 ms
     assert_eq!(overview.summary.median_ttft_ms, Some(1500));
     assert_eq!(overview.summary.avg_duration_ms, Some(5000));
+    assert!(overview.summary.estimated_cost_usd > 0.0);
+    assert_eq!(overview.summary.priced_tokens, 740);
+    assert!(read_today_cost_usd_from(&db_path, now).unwrap() > 0.0);
 
     let heatmap = query_heatmap_from(&db_path, &filter, now).unwrap();
     assert_eq!(heatmap.days.len(), 2);
     assert_eq!(heatmap.to, "2026-12-05");
+    assert!(heatmap.days.iter().all(|d| d.estimated_cost_usd > 0.0));
+
+    let reqs_by_cost = query_requests_from(&db_path, &filter, "cost", "desc", 1, 10, now).unwrap();
+    assert_eq!(reqs_by_cost.items[0].session_id.as_deref(), Some("sess-2"));
+    assert!(reqs_by_cost.items[0].estimated_cost_usd.unwrap() > reqs_by_cost.items[1].estimated_cost_usd.unwrap());
 
     let reqs = query_requests_from(&db_path, &filter, "speed", "desc", 1, 10, now).unwrap();
     assert_eq!(reqs.total, 2);

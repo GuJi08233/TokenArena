@@ -4,11 +4,13 @@ import { queryRequestDetail } from "../lib/api";
 import {
   formatCompactTokens,
   formatExactTokens,
+  formatExactUsd,
   formatHitRate,
   formatLatencyMs,
   formatLogFullTime,
   formatSpeedExcludeReason,
   formatTps,
+  formatUsd,
 } from "../lib/format";
 import type { RequestDetailResponse, RequestLogItem } from "../types";
 
@@ -211,35 +213,67 @@ export function RequestDetailDrawer({
               <PerformanceSection request={detail.request} />
 
               <section className="space-y-1.5">
-                <h4 className="font-semibold text-slate-800 dark:text-slate-200">
-                  Token 构成拆解
-                </h4>
+                <div className="flex items-center justify-between">
+                  <h4 className="font-semibold text-slate-800 dark:text-slate-200">
+                    Token 与花费拆解
+                  </h4>
+                  {detail.request.matchedModel && (
+                    <span className="rounded bg-teal-50 px-1.5 py-0.5 font-mono text-[10px] text-teal-700 dark:bg-teal-950/60 dark:text-teal-300">
+                      {detail.request.matchedModel}
+                      {detail.request.priceProvider
+                        ? ` · ${detail.request.priceProvider}`
+                        : ""}
+                    </span>
+                  )}
+                </div>
                 <div className="divide-y divide-slate-100 rounded-lg border border-slate-200 dark:divide-slate-800 dark:border-slate-800">
                   <DetailRow
                     label="新增输入 (Input)"
-                    value={formatExactTokens(detail.request.inputTokens)}
+                    value={`${formatExactTokens(detail.request.inputTokens)}${
+                      detail.request.inputCostUsd != null
+                        ? ` (${formatExactUsd(detail.request.inputCostUsd)})`
+                        : ""
+                    }`}
                     mono
                   />
                   <DetailRow
                     label="输出 (Output)"
-                    value={formatExactTokens(detail.request.outputTokens)}
+                    value={`${formatExactTokens(detail.request.outputTokens)}${
+                      detail.request.outputCostUsd != null
+                        ? ` (${formatExactUsd(detail.request.outputCostUsd)})`
+                        : ""
+                    }`}
                     mono
                   />
                   <DetailRow
                     label="缓存写入 (Cache Write)"
-                    value={formatExactTokens(
+                    value={`${formatExactTokens(
                       detail.request.cacheCreationTokens,
-                    )}
+                    )}${
+                      detail.request.cacheCreationCostUsd != null
+                        ? ` (${formatExactUsd(detail.request.cacheCreationCostUsd)})`
+                        : ""
+                    }`}
                     mono
                   />
                   <DetailRow
                     label="缓存命中 (Cache Read)"
-                    value={formatExactTokens(detail.request.cachedTokens)}
+                    value={`${formatExactTokens(detail.request.cachedTokens)}${
+                      detail.request.cacheReadCostUsd != null
+                        ? ` (${formatExactUsd(detail.request.cacheReadCostUsd)})`
+                        : ""
+                    }`}
                     mono
                   />
                   <DetailRow
                     label="推理 (Reasoning)"
-                    value={formatExactTokens(detail.request.reasoningTokens)}
+                    value={`${formatExactTokens(
+                      detail.request.reasoningTokens,
+                    )}${
+                      detail.request.reasoningCostUsd != null
+                        ? ` (${formatExactUsd(detail.request.reasoningCostUsd)})`
+                        : ""
+                    }`}
                     mono
                   />
                   <DetailRow
@@ -247,6 +281,20 @@ export function RequestDetailDrawer({
                     value={formatExactTokens(detail.request.totalTokens)}
                     mono
                     strong
+                  />
+                  <DetailRow
+                    label="预估花费 (USD)"
+                    value={
+                      detail.request.estimatedCostUsd != null
+                        ? formatExactUsd(detail.request.estimatedCostUsd)
+                        : "未匹配价格"
+                    }
+                    mono
+                    accentClass={
+                      detail.request.estimatedCostUsd != null
+                        ? "font-semibold text-teal-600 dark:text-teal-400"
+                        : "text-slate-400"
+                    }
                   />
                   <DetailRow
                     label="缓存命中率"
@@ -290,6 +338,20 @@ export function RequestDetailDrawer({
                           label="会话总 Tokens"
                           value={`${formatCompactTokens(summary.totalTokens)} (${formatExactTokens(summary.totalTokens)})`}
                           mono
+                        />
+                        <DetailRow
+                          label="会话预估花费"
+                          value={
+                            summary.estimatedCostUsd != null
+                              ? `${formatUsd(summary.estimatedCostUsd)} (${formatExactUsd(summary.estimatedCostUsd)})`
+                              : "—"
+                          }
+                          mono
+                          accentClass={
+                            summary.estimatedCostUsd != null
+                              ? "font-semibold text-teal-600 dark:text-teal-400"
+                              : undefined
+                          }
                         />
                         <DetailRow
                           label="会话中位速率"

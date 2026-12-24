@@ -101,6 +101,10 @@ pub fn get_analytics_db_path() -> PathBuf {
   get_state_dir().join("desktop-analytics.sqlite")
 }
 
+pub fn get_pricing_cache_path() -> PathBuf {
+  get_state_dir().join("pricing-cache.json")
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;

@@ -4,9 +4,11 @@ import { queryDimensionStats } from "../lib/api";
 import {
   formatCompactTokens,
   formatExactTokens,
+  formatExactUsd,
   formatHitRate,
   formatLatencyMs,
   formatTps,
+  formatUsd,
 } from "../lib/format";
 import type { DimensionStatRow, UsageFilter } from "../types";
 
@@ -19,6 +21,7 @@ interface DimensionStatsTableProps {
 
 type DimensionSortKey =
   | "totalTokens"
+  | "cost"
   | "requests"
   | "hitRate"
   | "speed"
@@ -62,6 +65,11 @@ export function DimensionStatsTable({
 
   const sorted = useMemo(() => {
     return [...rows].sort((a, b) => {
+      if (sortBy === "cost") {
+        if (b.estimatedCostUsd !== a.estimatedCostUsd) {
+          return b.estimatedCostUsd - a.estimatedCostUsd;
+        }
+      }
       if (sortBy === "requests") return b.requests - a.requests;
       if (sortBy === "hitRate") {
         return (b.cacheHitRate ?? -1) - (a.cacheHitRate ?? -1);
@@ -94,6 +102,7 @@ export function DimensionStatsTable({
           className="h-8 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs text-slate-700 outline-none dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200"
         >
           <option value="totalTokens">按总消耗排序</option>
+          <option value="cost">按预估花费排序</option>
           <option value="requests">按请求数排序</option>
           <option value="hitRate">按缓存命中率排序</option>
           <option value="speed">按生成速率排行</option>
@@ -129,6 +138,7 @@ export function DimensionStatsTable({
               <th className="px-3 py-2 text-right font-medium">Cache 读/写</th>
               <th className="px-3 py-2 text-right font-medium">Reasoning</th>
               <th className="px-3 py-2 text-right font-medium">总 Tokens</th>
+              <th className="px-3 py-2 text-right font-medium">预估花费</th>
               <th className="px-3 py-2 text-right font-medium">命中率</th>
               <th className="px-3 py-2 text-right font-medium">均值/请求</th>
             </tr>
@@ -136,14 +146,14 @@ export function DimensionStatsTable({
           <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
             {loading && sorted.length === 0 ? (
               <tr>
-                <td colSpan={13} className="py-10 text-center text-slate-400">
+                <td colSpan={14} className="py-10 text-center text-slate-400">
                   加载中...
                 </td>
               </tr>
             ) : error && sorted.length === 0 ? (
               <tr>
                 <td
-                  colSpan={13}
+                  colSpan={14}
                   className="select-text py-10 text-center text-rose-500 dark:text-rose-400"
                 >
                   {dimLabel}统计加载失败：{error}
@@ -151,7 +161,7 @@ export function DimensionStatsTable({
               </tr>
             ) : sorted.length === 0 ? (
               <tr>
-                <td colSpan={13} className="py-10 text-center text-slate-400">
+                <td colSpan={14} className="py-10 text-center text-slate-400">
                   暂无{dimLabel}统计数据
                 </td>
               </tr>
@@ -248,6 +258,20 @@ export function DimensionStatsTable({
                     className="px-3 py-2 text-right font-semibold tabular-nums text-slate-900 dark:text-slate-100"
                   >
                     {formatCompactTokens(row.totalTokens)}
+                  </td>
+                  <td
+                    title={
+                      row.hasPricing
+                        ? `${formatExactUsd(row.estimatedCostUsd)}（占总花费 ${row.costSharePct.toFixed(1)}%）`
+                        : "未匹配价格"
+                    }
+                    className={`whitespace-nowrap px-3 py-2 text-right font-medium tabular-nums ${
+                      row.hasPricing
+                        ? "text-teal-600 dark:text-teal-400"
+                        : "text-slate-300 dark:text-slate-600"
+                    }`}
+                  >
+                    {row.hasPricing ? formatUsd(row.estimatedCostUsd) : "—"}
                   </td>
                   <td className="px-3 py-2 text-right tabular-nums text-emerald-600 dark:text-emerald-400">
                     {formatHitRate(row.cacheHitRate)}

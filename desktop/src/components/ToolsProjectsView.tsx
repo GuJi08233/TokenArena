@@ -8,7 +8,7 @@ import {
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { queryToolsStatus } from "../lib/api";
-import { formatCompactTokens } from "../lib/format";
+import { formatCompactTokens, formatHeroUsd } from "../lib/format";
 import type { ToolStatusRow, UsageFilter } from "../types";
 import { DimensionStatsTable } from "./DimensionStatsTable";
 
@@ -138,9 +138,16 @@ export function ToolsProjectsView({
                       {tool.requests} 请求 · {tool.sessions} 会话
                     </div>
                   </div>
-                  <span className="ml-2 shrink-0 text-xs font-semibold tabular-nums text-slate-900 dark:text-slate-100">
-                    {formatCompactTokens(tool.totalTokens)}
-                  </span>
+                  <div className="ml-2 shrink-0 text-right tabular-nums">
+                    <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                      {formatCompactTokens(tool.totalTokens)}
+                    </div>
+                    {tool.estimatedCostUsd > 0 && (
+                      <div className="text-[10px] font-medium text-teal-600 dark:text-teal-400">
+                        ≈ {formatHeroUsd(tool.estimatedCostUsd)}
+                      </div>
+                    )}
+                  </div>
                 </button>
               ))}
             </div>

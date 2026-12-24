@@ -9,7 +9,9 @@ import {
 import {
   formatCompactTokens,
   formatExactTokens,
+  formatHeroUsd,
   formatHitRate,
+  formatUsd,
 } from "../lib/format";
 import type { HeatmapDay, HeroMetric, UsageHeatmapResponse } from "../types";
 
@@ -45,6 +47,8 @@ function formatYmd(date: Date): string {
 
 function metricScore(day: HeatmapDay, metric: HeroMetric): number | null {
   switch (metric) {
+    case "cost":
+      return day.estimatedCostUsd > 0 ? day.estimatedCostUsd : null;
     case "requests":
       return day.requests > 0 ? day.requests : null;
     case "hitRate":
@@ -134,16 +138,19 @@ export function UsageHeatmap({
         activeDays: 0,
         totalTokens: 0,
         totalRequests: 0,
+        totalCostUsd: 0,
       };
     }
 
     const byDate = new Map<string, HeatmapDay>();
     let totalTokens = 0;
     let totalRequests = 0;
+    let totalCostUsd = 0;
     for (const d of data.days) {
       byDate.set(d.date, d);
       totalTokens += d.tokens;
       totalRequests += d.requests;
+      totalCostUsd += d.estimatedCostUsd;
     }
 
     const start = parseLocalDate(data.from);
@@ -200,6 +207,7 @@ export function UsageHeatmap({
       activeDays: data.days.length,
       totalTokens,
       totalRequests,
+      totalCostUsd,
     };
   }, [data]);
 
@@ -300,15 +308,17 @@ export function UsageHeatmap({
     if (!selectedRange || !data?.days) return null;
     let tokens = 0;
     let requests = 0;
+    let costUsd = 0;
     let activeDays = 0;
     for (const day of data.days) {
       if (day.date >= selectedRange.start && day.date <= selectedRange.end) {
         tokens += day.tokens;
         requests += day.requests;
+        costUsd += day.estimatedCostUsd;
         if (day.tokens > 0 || day.requests > 0) activeDays += 1;
       }
     }
-    return { tokens, requests, activeDays };
+    return { tokens, requests, costUsd, activeDays };
   }, [selectedRange, data]);
 
   function showCellTooltip(day: HeatmapDay, target: HTMLElement) {
@@ -357,6 +367,9 @@ export function UsageHeatmap({
           <span className="text-xs tabular-nums text-slate-400 dark:text-slate-500">
             近一年活跃 {grid.activeDays} 天 ·{" "}
             {formatCompactTokens(grid.totalTokens)} tokens
+            {grid.totalCostUsd > 0
+              ? ` · ≈ ${formatHeroUsd(grid.totalCostUsd)}`
+              : ""}
             {grid.totalRequests > 0
               ? ` · ${grid.totalRequests.toLocaleString("en-US")} 请求`
               : ""}
@@ -446,6 +459,7 @@ export function UsageHeatmap({
                           reasoningTokens: 0,
                           requests: 0,
                           hitRate: null,
+                          estimatedCostUsd: 0,
                         };
                         return (
                           <button
@@ -503,6 +517,11 @@ export function UsageHeatmap({
                 <span className="tabular-nums">
                   {formatCompactTokens(selectionSummary.tokens)} tokens
                 </span>
+                {selectionSummary.costUsd > 0 && (
+                  <span className="font-medium tabular-nums text-teal-700 dark:text-teal-300">
+                    ≈ {formatHeroUsd(selectionSummary.costUsd)}
+                  </span>
+                )}
                 {selectionSummary.requests > 0 && (
                   <span className="tabular-nums">
                     {selectionSummary.requests.toLocaleString("en-US")} 请求
@@ -563,6 +582,10 @@ export function UsageHeatmap({
             <span className="text-slate-500 dark:text-slate-400">Tokens</span>
             <span className="text-right font-semibold text-emerald-600 dark:text-emerald-400">
               {formatCompactTokens(hover.day.tokens)}
+            </span>
+            <span className="text-slate-500 dark:text-slate-400">预估花费</span>
+            <span className="text-right font-semibold text-teal-600 dark:text-teal-400">
+              {formatUsd(hover.day.estimatedCostUsd)}
             </span>
             {hover.day.requests > 0 && (
               <>

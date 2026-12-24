@@ -34,12 +34,37 @@ fn format_refresh_hhmm(iso: Option<&str>) -> Option<String> {
   Some(local.format("%H:%M").to_string())
 }
 
-pub fn format_tray_summary(today_tokens: Option<u64>, last_refreshed_at: Option<&str>) -> String {
+pub fn format_compact_usd(usd: f64) -> String {
+  if !usd.is_finite() || usd <= 0.0 {
+    "$0.00".to_string()
+  } else if usd < 0.01 {
+    "<$0.01".to_string()
+  } else if usd < 1000.0 {
+    format!("${usd:.2}")
+  } else {
+    format!("${:.1}k", usd / 1000.0)
+  }
+}
+
+pub fn format_tray_summary(
+  today_tokens: Option<u64>,
+  today_cost_usd: Option<f64>,
+  last_refreshed_at: Option<&str>,
+) -> String {
+  let cost_part = match (today_tokens, today_cost_usd) {
+    (Some(tokens), Some(cost)) if tokens > 0 && cost > 0.0 => {
+      format!(" (≈ {})", format_compact_usd(cost))
+    }
+    _ => String::new(),
+  };
   match (today_tokens, format_refresh_hhmm(last_refreshed_at)) {
     (Some(tokens), Some(hhmm)) => {
-      format!("今日消耗：{} tokens · {}", format_compact_tokens(tokens), hhmm)
+      format!(
+        "今日消耗：{} tokens{cost_part} · {hhmm}",
+        format_compact_tokens(tokens)
+      )
     }
-    (Some(tokens), None) => format!("今日消耗：{} tokens", format_compact_tokens(tokens)),
+    (Some(tokens), None) => format!("今日消耗：{} tokens{cost_part}", format_compact_tokens(tokens)),
     _ => "今日消耗：尚未刷新".to_string(),
   }
 }
@@ -53,7 +78,12 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
       rt.last_refreshed_at.as_deref(),
       Local::now(),
     );
-    let summary = format_tray_summary(today_tokens, rt.last_refreshed_at.as_deref());
+    let today_cost = if today_tokens.is_some() {
+      rt.today_cost_usd
+    } else {
+      None
+    };
+    let summary = format_tray_summary(today_tokens, today_cost, rt.last_refreshed_at.as_deref());
     let upload_ready = can_upload(rt.shared_config.as_ref(), &rt.desktop_settings);
     (
       summary,
@@ -136,7 +166,12 @@ pub fn refresh_tray(app: &AppHandle) {
       rt.last_refreshed_at.as_deref(),
       Local::now(),
     );
-    let summary = format_tray_summary(today_tokens, rt.last_refreshed_at.as_deref());
+    let today_cost = if today_tokens.is_some() {
+      rt.today_cost_usd
+    } else {
+      None
+    };
+    let summary = format_tray_summary(today_tokens, today_cost, rt.last_refreshed_at.as_deref());
     let mode = if can_upload(rt.shared_config.as_ref(), &rt.desktop_settings) {
       if rt.desktop_settings.paused {
         "自动上报已暂停"
@@ -289,8 +324,11 @@ mod tests {
 
   #[test]
   fn formats_tray_summary_with_timestamp() {
-    assert_eq!(format_tray_summary(None, None), "今日消耗：尚未刷新");
-    let text = format_tray_summary(Some(128_400), Some("2026-12-05T14:20:00+08:00"));
+    assert_eq!(format_tray_summary(None, None, None), "今日消耗：尚未刷新");
+    let text = format_tray_summary(Some(128_400), None, Some("2026-12-05T14:20:00+08:00"));
     assert!(text.starts_with("今日消耗：128.4k tokens · "));
+    let with_cost =
+      format_tray_summary(Some(1_284_000), Some(1.426), Some("2026-12-05T14:20:00+08:00"));
+    assert!(with_cost.starts_with("今日消耗：1.28M tokens (≈ $1.43) · "));
   }
 }

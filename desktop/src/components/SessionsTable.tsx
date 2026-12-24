@@ -5,10 +5,12 @@ import {
   formatCompactTokens,
   formatDuration,
   formatExactTokens,
+  formatExactUsd,
   formatHitRate,
   formatLatencyMs,
   formatLogTime,
   formatTps,
+  formatUsd,
 } from "../lib/format";
 import type { SessionLogItem, SessionsResponse, UsageFilter } from "../types";
 import { PaginationBar } from "./RequestLogTable";
@@ -131,6 +133,7 @@ export function SessionsTable({
             className="h-8 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs text-slate-700 outline-none dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200"
           >
             <option value="lastMessage">最近活跃</option>
+            <option value="cost">最高花费</option>
             <option value="totalTokens">最高总消耗</option>
             <option value="messageCount">最多消息</option>
             <option value="activeSeconds">最长耗时</option>
@@ -161,6 +164,7 @@ export function SessionsTable({
                 In / Out / Cache / Reason
               </th>
               <th className="px-3 py-2 text-right font-medium">总计</th>
+              <th className="px-3 py-2 text-right font-medium">花费</th>
               <th className="px-3 py-2 text-right font-medium">命中率</th>
               <th className="px-3 py-2 text-right font-medium">最后活跃</th>
             </tr>
@@ -168,14 +172,14 @@ export function SessionsTable({
           <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
             {loading && data.items.length === 0 ? (
               <tr>
-                <td colSpan={10} className="py-10 text-center text-slate-400">
+                <td colSpan={11} className="py-10 text-center text-slate-400">
                   加载中...
                 </td>
               </tr>
             ) : error && data.items.length === 0 ? (
               <tr>
                 <td
-                  colSpan={10}
+                  colSpan={11}
                   className="select-text py-10 text-center text-rose-500 dark:text-rose-400"
                 >
                   会话列表加载失败：{error}
@@ -183,7 +187,7 @@ export function SessionsTable({
               </tr>
             ) : data.items.length === 0 ? (
               <tr>
-                <td colSpan={10} className="py-10 text-center text-slate-400">
+                <td colSpan={11} className="py-10 text-center text-slate-400">
                   当前筛选条件下暂无会话记录
                 </td>
               </tr>
@@ -275,6 +279,20 @@ export function SessionsTable({
                       className="px-3 py-2 text-right font-semibold tabular-nums text-slate-900 dark:text-slate-100"
                     >
                       {formatCompactTokens(row.totalTokens)}
+                    </td>
+                    <td
+                      title={
+                        row.estimatedCostUsd != null
+                          ? formatExactUsd(row.estimatedCostUsd)
+                          : "未匹配价格"
+                      }
+                      className={`whitespace-nowrap px-3 py-2 text-right font-medium tabular-nums ${
+                        row.estimatedCostUsd != null
+                          ? "text-teal-600 dark:text-teal-400"
+                          : "text-slate-300 dark:text-slate-600"
+                      }`}
+                    >
+                      {formatUsd(row.estimatedCostUsd)}
                     </td>
                     <td className="px-3 py-2 text-right tabular-nums text-emerald-600 dark:text-emerald-400">
                       {formatHitRate(row.cacheHitRate)}

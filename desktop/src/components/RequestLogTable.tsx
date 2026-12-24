@@ -11,12 +11,14 @@ import { queryRequestLogs } from "../lib/api";
 import {
   formatCompactTokens,
   formatExactTokens,
+  formatExactUsd,
   formatHitRate,
   formatLatencyMs,
   formatLogFullTime,
   formatLogTime,
   formatSpeedExcludeReason,
   formatTps,
+  formatUsd,
 } from "../lib/format";
 import type {
   RequestLogItem,
@@ -44,6 +46,7 @@ type ColumnId =
   | "reasoning"
   | "cache"
   | "total"
+  | "cost"
   | "hitRate";
 
 interface ColumnDef {
@@ -137,6 +140,13 @@ const COLUMNS: ColumnDef[] = [
   {
     id: "total",
     label: "总计",
+    group: "tokens",
+    align: "right",
+    defaultVisible: true,
+  },
+  {
+    id: "cost",
+    label: "花费",
     group: "tokens",
     align: "right",
     defaultVisible: true,
@@ -344,6 +354,7 @@ export function RequestLogTable({
             className="h-8 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs text-slate-700 outline-none dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200"
           >
             <option value="ts">最新时间</option>
+            <option value="cost">最高花费</option>
             <option value="totalTokens">最高总消耗</option>
             <option value="outputTokens">最高输出</option>
             <option value="cachedTokens">最高缓存命中</option>
@@ -664,6 +675,29 @@ function RequestCell({
           className={`px-3 py-2 text-right font-semibold tabular-nums text-slate-900 dark:text-slate-100 ${dividerClass}`}
         >
           {formatCompactTokens(row.totalTokens)}
+        </td>
+      );
+    case "cost":
+      return (
+        <td
+          title={
+            row.estimatedCostUsd != null
+              ? `${formatExactUsd(row.estimatedCostUsd)}${
+                  row.matchedModel
+                    ? ` · 计价模型 ${row.matchedModel}${
+                        row.priceProvider ? ` (${row.priceProvider})` : ""
+                      }`
+                    : ""
+                }`
+              : "未匹配到该模型的单价"
+          }
+          className={`whitespace-nowrap px-3 py-2 text-right font-medium tabular-nums ${
+            row.estimatedCostUsd != null
+              ? "text-teal-600 dark:text-teal-400"
+              : "text-slate-300 dark:text-slate-600"
+          } ${dividerClass}`}
+        >
+          {formatUsd(row.estimatedCostUsd)}
         </td>
       );
     case "hitRate":

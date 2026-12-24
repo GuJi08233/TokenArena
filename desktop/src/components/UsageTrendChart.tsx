@@ -3,9 +3,12 @@ import { useEffect, useId, useMemo, useState } from "react";
 import {
   formatCompactTokens,
   formatExactTokens,
+  formatExactUsd,
+  formatHeroUsd,
   formatHitRate,
   formatLatencyMs,
   formatTps,
+  formatUsd,
 } from "../lib/format";
 import type { HeroMetric, TrendPoint } from "../types";
 
@@ -189,6 +192,37 @@ const TOKEN_SERIES = [
   },
 ] as const;
 
+const COST_SERIES = [
+  {
+    key: "cached",
+    label: "Cached",
+    color: "#f59e0b",
+    dotClass: "bg-amber-500",
+    get: (p: TrendPoint) => p.cacheCostUsd,
+  },
+  {
+    key: "input",
+    label: "Input",
+    color: "#10b981",
+    dotClass: "bg-emerald-500",
+    get: (p: TrendPoint) => p.inputCostUsd,
+  },
+  {
+    key: "output",
+    label: "Output",
+    color: "#3b82f6",
+    dotClass: "bg-blue-500",
+    get: (p: TrendPoint) => p.outputCostUsd,
+  },
+  {
+    key: "reasoning",
+    label: "Reasoning",
+    color: "#8b5cf6",
+    dotClass: "bg-violet-500",
+    get: (p: TrendPoint) => p.reasoningCostUsd,
+  },
+] as const;
+
 export function UsageTrendChart({
   points,
   isHourly,
@@ -210,6 +244,7 @@ export function UsageTrendChart({
 
   const titleByMetric: Record<HeroMetric, string> = {
     tokens: isHourly ? "分时 Token 消耗趋势" : "每日 Token 消耗趋势",
+    cost: isHourly ? "分时预估花费趋势 (USD)" : "每日预估花费趋势 (USD)",
     requests: isHourly ? "分时请求频次趋势" : "每日请求频次趋势",
     hitRate: isHourly ? "分时缓存命中率走势" : "每日缓存命中率走势",
     speed: isHourly ? "分时生成速率走势 (tok/s)" : "每日生成速率走势 (tok/s)",
@@ -218,6 +253,7 @@ export function UsageTrendChart({
 
   const accentByMetric: Record<HeroMetric, string> = {
     tokens: "#10b981",
+    cost: "#14b8a6",
     requests: "#10b981",
     hitRate: "#10b981",
     speed: "#0ea5e9",
@@ -289,6 +325,19 @@ export function UsageTrendChart({
         getVal: (p: TrendPoint) => p.requests,
       };
     }
+    if (metric === "cost") {
+      const maxCost = Math.max(0, ...points.map((p) => p.estimatedCostUsd));
+      const upper = maxCost > 0 ? niceUpperBound(maxCost) : 1;
+      return {
+        minY: 0,
+        maxY: upper,
+        ticks: [upper, upper / 2, 0],
+        hasAny: maxCost > 0,
+        formatTick: (v: number) =>
+          v === 0 ? "$0" : upper < 0.05 ? `$${v.toFixed(3)}` : formatHeroUsd(v),
+        getVal: (p: TrendPoint) => p.estimatedCostUsd,
+      };
+    }
     const maxTok = Math.max(0, ...points.map((p) => p.totalTokens));
     const upper = niceUpperBound(Math.max(1, maxTok));
     return {
@@ -301,11 +350,14 @@ export function UsageTrendChart({
     };
   }, [metric, points]);
 
+  const isStackedMetric = metric === "tokens" || metric === "cost";
+  const activeStackedSeries = metric === "cost" ? COST_SERIES : TOKEN_SERIES;
+
   const headerControls = (
     <div className="flex flex-wrap items-center gap-3">
-      {metric === "tokens" && (
+      {isStackedMetric && (
         <div className="flex items-center gap-2.5 text-[11px] text-slate-500 dark:text-slate-400">
-          {TOKEN_SERIES.map((s) => (
+          {activeStackedSeries.map((s) => (
             <LegendDot key={s.key} color={s.dotClass} label={s.label} />
           ))}
         </div>
@@ -404,12 +456,12 @@ export function UsageTrendChart({
     });
   const singleRuns = splitContiguousRuns(singleCoords);
 
-  // Stacked token area bands (bottom-to-top: cached -> input -> output -> reasoning)
+  // Stacked token/cost area bands (bottom-to-top: cached -> input -> output -> reasoning)
   const stackedBands =
-    metric === "tokens" && chartType === "area"
+    isStackedMetric && chartType === "area"
       ? (() => {
           const prevCumulative = new Array<number>(points.length).fill(0);
-          return TOKEN_SERIES.map((series) => {
+          return activeStackedSeries.map((series) => {
             const bottomCoords = points.map((_, idx) => ({
               x: xAt(idx),
               y: yAt(prevCumulative[idx]),
@@ -522,6 +574,12 @@ export function UsageTrendChart({
                                 heightPct={heightPct}
                                 dimmed={isDimmed}
                               />
+                            ) : metric === "cost" ? (
+                              <CostStackedBar
+                                point={point}
+                                heightPct={heightPct}
+                                dimmed={isDimmed}
+                              />
                             ) : (
                               <div
                                 style={{
@@ -589,7 +647,7 @@ export function UsageTrendChart({
                     );
                   })}
 
-                  {metric === "tokens"
+                  {isStackedMetric
                     ? stackedBands.map((band) =>
                         band.hasValues ? (
                           <g key={band.key}>
@@ -658,7 +716,7 @@ export function UsageTrendChart({
                 </svg>
 
                 {/* Crisp circular dots for isolated single points (HTML overlay avoids SVG non-uniform scaling distortion) */}
-                {metric === "tokens"
+                {isStackedMetric
                   ? points.length === 1 &&
                     stackedBands.map((band) => {
                       if (!band.hasValues || band.topCoords.length !== 1) {
@@ -776,6 +834,18 @@ export function UsageTrendChart({
                   </span>
 
                   <span className="text-slate-500 dark:text-slate-400">
+                    预估花费
+                  </span>
+                  <span className="text-right font-semibold text-teal-600 dark:text-teal-400">
+                    {formatUsd(hovered.estimatedCostUsd)}
+                    {hovered.estimatedCostUsd > 0 && (
+                      <span className="ml-1 text-[10px] font-normal text-slate-400">
+                        ({formatExactUsd(hovered.estimatedCostUsd)})
+                      </span>
+                    )}
+                  </span>
+
+                  <span className="text-slate-500 dark:text-slate-400">
                     请求数
                   </span>
                   <span className="text-right text-slate-800 dark:text-slate-200">
@@ -837,6 +907,16 @@ export function UsageTrendChart({
                     )}
                     {hovered.reasoningTokens > 0
                       ? ` · Reason ${formatCompactTokens(hovered.reasoningTokens)}`
+                      : ""}
+                  </div>
+                )}
+                {metric === "cost" && hovered.estimatedCostUsd > 0 && (
+                  <div className="mt-1.5 border-t border-slate-100 pt-1 text-[10px] tabular-nums text-slate-400 dark:border-slate-800 dark:text-slate-500">
+                    In {formatUsd(hovered.inputCostUsd)} · Out{" "}
+                    {formatUsd(hovered.outputCostUsd)} · Cache{" "}
+                    {formatUsd(hovered.cacheCostUsd)}
+                    {hovered.reasoningCostUsd > 0
+                      ? ` · Reason ${formatUsd(hovered.reasoningCostUsd)}`
                       : ""}
                   </div>
                 )}
@@ -918,6 +998,55 @@ function TokenStackedBar({
       {point.reasoningTokens > 0 && (
         <div
           style={{ height: `${(point.reasoningTokens / denom) * 100}%` }}
+          className="w-full bg-violet-500"
+        />
+      )}
+    </div>
+  );
+}
+
+function CostStackedBar({
+  point,
+  heightPct,
+  dimmed,
+}: {
+  point: TrendPoint;
+  heightPct: number;
+  dimmed: boolean;
+}) {
+  const denom =
+    point.inputCostUsd +
+      point.outputCostUsd +
+      point.cacheCostUsd +
+      point.reasoningCostUsd || 1;
+  return (
+    <div
+      style={{ height: `${heightPct}%` }}
+      className={`flex w-full max-w-8 flex-col-reverse overflow-hidden rounded-t-[3px] transition-opacity ${
+        dimmed ? "opacity-45" : "opacity-100"
+      }`}
+    >
+      {point.cacheCostUsd > 0 && (
+        <div
+          style={{ height: `${(point.cacheCostUsd / denom) * 100}%` }}
+          className="w-full bg-amber-500"
+        />
+      )}
+      {point.inputCostUsd > 0 && (
+        <div
+          style={{ height: `${(point.inputCostUsd / denom) * 100}%` }}
+          className="w-full bg-emerald-500"
+        />
+      )}
+      {point.outputCostUsd > 0 && (
+        <div
+          style={{ height: `${(point.outputCostUsd / denom) * 100}%` }}
+          className="w-full bg-blue-500"
+        />
+      )}
+      {point.reasoningCostUsd > 0 && (
+        <div
+          style={{ height: `${(point.reasoningCostUsd / denom) * 100}%` }}
           className="w-full bg-violet-500"
         />
       )}

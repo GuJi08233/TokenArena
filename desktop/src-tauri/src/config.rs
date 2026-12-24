@@ -322,6 +322,7 @@ pub struct BootstrapState {
   pub sync_state: SyncState,
   pub last_refreshed_at: Option<String>,
   pub today_tokens: Option<u64>,
+  pub today_cost_usd: Option<f64>,
   pub sync_running: bool,
   pub scan_running: bool,
   pub update_in_progress: bool,
@@ -333,6 +334,7 @@ pub struct RuntimeCache {
   pub sync_state: SyncState,
   pub last_refreshed_at: Option<String>,
   pub today_tokens: Option<u64>,
+  pub today_cost_usd: Option<f64>,
   pub sync_running: bool,
   pub scan_running: bool,
   pub consecutive_failures: u32,
@@ -361,6 +363,11 @@ impl AppState {
     let desktop_settings = load_desktop_settings_from(&get_desktop_config_path());
     let sync_state = load_sync_state_from(&get_status_path());
     let (today_tokens, last_refreshed_at) = crate::analytics::read_meta_summary();
+    let today_cost_usd = if today_tokens.is_some() {
+      crate::analytics::read_today_cost_usd()
+    } else {
+      None
+    };
     Self {
       runtime: Mutex::new(RuntimeCache {
         shared_config,
@@ -368,6 +375,7 @@ impl AppState {
         sync_state,
         last_refreshed_at,
         today_tokens,
+        today_cost_usd,
         sync_running: false,
         scan_running: false,
         consecutive_failures: 0,
@@ -418,11 +426,17 @@ impl AppState {
 
   pub fn bootstrap_state(&self, app_version: &str) -> BootstrapState {
     let rt = self.lock_runtime();
+    let now = Local::now();
     let today_tokens = effective_today_tokens(
       rt.today_tokens,
       rt.last_refreshed_at.as_deref(),
-      Local::now(),
+      now,
     );
+    let today_cost_usd = if today_tokens.is_some() {
+      rt.today_cost_usd
+    } else {
+      None
+    };
     BootstrapState {
       app_version: app_version.to_string(),
       shared_config: build_shared_config_view(rt.shared_config.as_ref()),
@@ -430,6 +444,7 @@ impl AppState {
       sync_state: rt.sync_state.clone(),
       last_refreshed_at: rt.last_refreshed_at.clone(),
       today_tokens,
+      today_cost_usd,
       sync_running: rt.sync_running,
       scan_running: rt.scan_running,
       update_in_progress: self.update_in_progress.load(Ordering::SeqCst),

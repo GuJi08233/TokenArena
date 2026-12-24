@@ -5,6 +5,7 @@ import {
   FolderGit2,
   ListFilter,
   MessagesSquare,
+  RefreshCw,
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { DimensionStatsTable } from "../components/DimensionStatsTable";
@@ -16,10 +17,17 @@ import { UsageFilterBar } from "../components/UsageFilterBar";
 import { UsageHeatmap } from "../components/UsageHeatmap";
 import { UsageHero } from "../components/UsageHero";
 import { UsageTrendChart } from "../components/UsageTrendChart";
-import { queryUsageHeatmap, queryUsageOverview } from "../lib/api";
+import {
+  getPricingStatus,
+  queryUsageHeatmap,
+  queryUsageOverview,
+  refreshPricingCatalog,
+} from "../lib/api";
+import { formatTimeShort } from "../lib/format";
 import type {
   BootstrapState,
   HeroMetric,
+  PricingCatalogStatus,
   UsageFilter,
   UsageHeatmapResponse,
   UsageOverviewResponse,
@@ -61,6 +69,14 @@ const EMPTY_OVERVIEW: UsageOverviewResponse = {
     ttftSampleCount: 0,
     avgDurationMs: null,
     timedRequestCount: 0,
+    estimatedCostUsd: 0,
+    inputCostUsd: 0,
+    outputCostUsd: 0,
+    cacheReadCostUsd: 0,
+    cacheCreationCostUsd: 0,
+    reasoningCostUsd: 0,
+    cacheSavedUsd: 0,
+    pricedTokens: 0,
   },
   trends: [],
   filterOptions: {
@@ -90,9 +106,38 @@ export function UsageAnalyticsPage({
   const [loadingOverview, setLoadingOverview] = useState(true);
   const [overviewError, setOverviewError] = useState<string | null>(null);
   const [heatmapError, setHeatmapError] = useState<string | null>(null);
+  const [pricingStatus, setPricingStatus] =
+    useState<PricingCatalogStatus | null>(null);
+  const [refreshingPricing, setRefreshingPricing] = useState(false);
 
   const uploadReady =
     bootstrap.desktopSettings.uploadEnabled && bootstrap.sharedConfig.hasApiKey;
+
+  useEffect(() => {
+    if (refreshToken < 0) return;
+    let active = true;
+    void getPricingStatus()
+      .then((status) => {
+        if (active) setPricingStatus(status);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [refreshToken]);
+
+  async function handleRefreshPricing() {
+    if (refreshingPricing) return;
+    setRefreshingPricing(true);
+    try {
+      const next = await refreshPricingCatalog();
+      setPricingStatus(next);
+    } catch {
+      // Offline / unreachable catalog keeps existing cache silently.
+    } finally {
+      setRefreshingPricing(false);
+    }
+  }
 
   useEffect(() => {
     if (refreshToken < 0) return;
@@ -249,9 +294,30 @@ export function UsageAnalyticsPage({
                 />
               </div>
 
-              <span className="text-[11px] text-slate-400 dark:text-slate-500">
-                所有明细仅存本地，点击任意行可查看详情或下钻筛选
-              </span>
+              <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-400 dark:text-slate-500">
+                {pricingStatus && (
+                  <button
+                    type="button"
+                    disabled={refreshingPricing}
+                    onClick={() => void handleRefreshPricing()}
+                    title={`价格源：${pricingStatus.sources.join(" + ")}${
+                      pricingStatus.updatedAt
+                        ? ` · 更新于 ${formatTimeShort(pricingStatus.updatedAt)}`
+                        : " · 内置基线价格"
+                    }（点击更新远程多源价格表）`}
+                    className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] text-slate-500 transition-colors hover:border-emerald-300 hover:text-emerald-600 disabled:opacity-50 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400 dark:hover:border-emerald-800 dark:hover:text-emerald-400"
+                  >
+                    <RefreshCw
+                      className={`h-2.5 w-2.5 ${
+                        refreshingPricing ? "animate-spin" : ""
+                      }`}
+                    />
+                    价格库 {pricingStatus.modelCount.toLocaleString("en-US")}{" "}
+                    模型
+                  </button>
+                )}
+                <span>所有明细仅存本地，点击任意行可查看详情或下钻筛选</span>
+              </div>
             </div>
 
             {detailTab === "requests" && (

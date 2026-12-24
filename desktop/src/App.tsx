@@ -26,7 +26,7 @@ import {
   showMainWindow,
   triggerSync,
 } from "./lib/api";
-import { formatBytes, formatCompactTokens } from "./lib/format";
+import { formatBytes, formatCompactTokens, formatHeroUsd } from "./lib/format";
 import { SettingsPage } from "./pages/SettingsPage";
 import { UsageAnalyticsPage } from "./pages/UsageAnalyticsPage";
 import type {
@@ -431,9 +431,16 @@ export function App() {
     );
   }
 
+  const todayCostPart =
+    bootstrap.todayTokens !== null &&
+    bootstrap.todayTokens > 0 &&
+    bootstrap.todayCostUsd != null &&
+    bootstrap.todayCostUsd > 0
+      ? ` · ≈ ${formatHeroUsd(bootstrap.todayCostUsd)}`
+      : "";
   const todayDisplay =
     bootstrap.todayTokens !== null
-      ? `${formatCompactTokens(bootstrap.todayTokens)} tokens`
+      ? `${formatCompactTokens(bootstrap.todayTokens)} tokens${todayCostPart}`
       : "待刷新";
 
   const activeRebuildHint =

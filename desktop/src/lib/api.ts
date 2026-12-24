@@ -4,6 +4,7 @@ import type {
   BootstrapState,
   DesktopSettings,
   DimensionStatRow,
+  PricingCatalogStatus,
   RequestDetailResponse,
   RequestLogsResponse,
   SessionsResponse,
@@ -147,6 +148,14 @@ export async function queryDimensionStats(
 
 export async function queryToolsStatus(): Promise<ToolStatusRow[]> {
   return invoke<ToolStatusRow[]>("query_tools_status");
+}
+
+export async function getPricingStatus(): Promise<PricingCatalogStatus> {
+  return invoke<PricingCatalogStatus>("get_pricing_status");
+}
+
+export async function refreshPricingCatalog(): Promise<PricingCatalogStatus> {
+  return invoke<PricingCatalogStatus>("refresh_pricing_catalog");
 }
 
 export function onStateChanged(cb: () => void): Promise<UnlistenFn> {

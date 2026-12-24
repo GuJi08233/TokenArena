@@ -7,7 +7,13 @@ export type UsageRangePreset =
   | "all"
   | "custom";
 
-export type HeroMetric = "tokens" | "requests" | "hitRate" | "speed" | "ttft";
+export type HeroMetric =
+  | "tokens"
+  | "cost"
+  | "requests"
+  | "hitRate"
+  | "speed"
+  | "ttft";
 
 export interface UsageFilter {
   preset: UsageRangePreset;
@@ -41,6 +47,14 @@ export interface OverviewSummary {
   ttftSampleCount: number;
   avgDurationMs: number | null;
   timedRequestCount: number;
+  estimatedCostUsd: number;
+  inputCostUsd: number;
+  outputCostUsd: number;
+  cacheReadCostUsd: number;
+  cacheCreationCostUsd: number;
+  reasoningCostUsd: number;
+  cacheSavedUsd: number;
+  pricedTokens: number;
 }
 
 export interface TrendPoint {
@@ -60,6 +74,11 @@ export interface TrendPoint {
   medianTtftMs: number | null;
   ttftIsEstimated: boolean;
   avgDurationMs: number | null;
+  estimatedCostUsd: number;
+  inputCostUsd: number;
+  outputCostUsd: number;
+  cacheCostUsd: number;
+  reasoningCostUsd: number;
 }
 
 export interface FilterOptionItem {
@@ -94,6 +113,7 @@ export interface HeatmapDay {
   reasoningTokens: number;
   requests: number;
   hitRate: number | null;
+  estimatedCostUsd: number;
 }
 
 export interface UsageHeatmapResponse {
@@ -124,6 +144,14 @@ export interface RequestLogItem {
   tps: number | null;
   speedIsEstimated: boolean;
   speedExcludeReason: string | null;
+  estimatedCostUsd: number | null;
+  inputCostUsd: number | null;
+  outputCostUsd: number | null;
+  cacheReadCostUsd: number | null;
+  cacheCreationCostUsd: number | null;
+  reasoningCostUsd: number | null;
+  matchedModel: string | null;
+  priceProvider: string | null;
 }
 
 export interface RequestLogsResponse {
@@ -150,6 +178,7 @@ export interface RequestSessionSummary {
   medianTtftMs: number | null;
   ttftIsEstimated: boolean;
   totalDurationMs: number;
+  estimatedCostUsd: number | null;
 }
 
 export interface RequestDetailResponse {
@@ -194,6 +223,7 @@ export interface SessionLogItem {
   medianTtftMs: number | null;
   ttftIsEstimated: boolean;
   timedDurationMs: number;
+  estimatedCostUsd: number | null;
 }
 
 export interface SessionsResponse {
@@ -223,6 +253,9 @@ export interface DimensionStatRow {
   medianTtftMs: number | null;
   ttftIsEstimated: boolean;
   avgDurationMs: number | null;
+  estimatedCostUsd: number;
+  costSharePct: number;
+  hasPricing: boolean;
 }
 
 export interface ToolStatusRow {
@@ -235,6 +268,7 @@ export interface ToolStatusRow {
   totalTokens: number;
   cached: boolean;
   failed: boolean;
+  estimatedCostUsd: number;
 }
 
 export interface SharedConfigView {
@@ -288,6 +322,7 @@ export interface BootstrapState {
   syncState: SyncState;
   lastRefreshedAt: string | null;
   todayTokens: number | null;
+  todayCostUsd?: number | null;
   syncRunning: boolean;
   scanRunning: boolean;
   updateInProgress?: boolean;
@@ -337,4 +372,11 @@ export interface UpdateProgressEvent {
   totalBytes?: number | null;
   percent?: number | null;
   message: string;
+}
+
+export interface PricingCatalogStatus {
+  modelCount: number;
+  updatedAt: string | null;
+  sources: string[];
+  usingBuiltinOnly: boolean;
 }

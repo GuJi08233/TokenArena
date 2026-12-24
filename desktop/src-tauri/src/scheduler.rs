@@ -82,6 +82,14 @@ pub async fn perform_scan(app: &AppHandle) -> Result<Value, String> {
   emit_if_open(app, "state-changed");
 
   let result = run_scan(Some(app), &state).await;
+  let today_cost_usd = if result.is_ok() {
+    tokio::task::spawn_blocking(crate::analytics::read_today_cost_usd)
+      .await
+      .ok()
+      .flatten()
+  } else {
+    None
+  };
 
   {
     let mut rt = state.lock_runtime();
@@ -97,6 +105,7 @@ pub async fn perform_scan(app: &AppHandle) -> Result<Value, String> {
           .map(str::to_string)
           .unwrap_or_else(|| Local::now().to_rfc3339());
         rt.today_tokens = today_tokens;
+        rt.today_cost_usd = today_cost_usd;
         rt.last_refreshed_at = Some(generated_at);
       }
       Err(_) => {
@@ -130,17 +139,18 @@ pub async fn perform_sync(app: &AppHandle, rebuild: bool) -> Result<Value, Strin
 
   let result = run_sync(Some(app), &state, rebuild).await;
   let read_meta_fallback = result.is_err();
-  let (sync_state_outcome, fallback_meta) = tokio::task::spawn_blocking(move || {
+  let (sync_state_outcome, fallback_meta, latest_today_cost) = tokio::task::spawn_blocking(move || {
     let sync_state = try_load_sync_state_from(&get_status_path());
     let meta = if read_meta_fallback {
       Some(crate::analytics::read_meta_summary())
     } else {
       None
     };
-    (sync_state, meta)
+    let today_cost = crate::analytics::read_today_cost_usd();
+    (sync_state, meta, today_cost)
   })
   .await
-  .unwrap_or((ConfigLoadOutcome::TransientError, None));
+  .unwrap_or((ConfigLoadOutcome::TransientError, None, None));
 
   let mut analytics_updated = false;
   let mut needs_fallback_scan = false;
@@ -165,6 +175,7 @@ pub async fn perform_sync(app: &AppHandle, rebuild: bool) -> Result<Value, Strin
             .map(str::to_string)
             .unwrap_or_else(|| Local::now().to_rfc3339());
           rt.today_tokens = today_tokens;
+          rt.today_cost_usd = latest_today_cost;
           rt.last_refreshed_at = Some(generated_at);
           rt.last_local_scan_attempt_at = Some(Local::now());
           rt.scan_consecutive_failures = 0;
@@ -185,6 +196,7 @@ pub async fn perform_sync(app: &AppHandle, rebuild: bool) -> Result<Value, Strin
         if let Some((today_tokens, Some(generated_at))) = fallback_meta {
           if is_newer_timestamp(&generated_at, rt.last_refreshed_at.as_deref()) {
             rt.today_tokens = today_tokens;
+            rt.today_cost_usd = latest_today_cost;
             rt.last_refreshed_at = Some(generated_at);
             rt.last_local_scan_attempt_at = Some(Local::now());
             rt.scan_consecutive_failures = 0;
@@ -350,6 +362,7 @@ fn start_heartbeat_scheduler(app: AppHandle) {
 
     let mut last_wall = SystemTime::now();
     let mut last_local_date = Local::now().date_naive();
+    let mut last_pricing_attempt: Option<std::time::Instant> = None;
 
     loop {
       ticker.tick().await;
@@ -368,6 +381,22 @@ fn start_heartbeat_scheduler(app: AppHandle) {
         last_local_date = now.date_naive();
         refresh_tray(&app);
         emit_if_open(&app, "state-changed");
+      }
+
+      let pricing_retry_ready = last_pricing_attempt
+        .map(|at| at.elapsed() >= Duration::from_secs(30 * 60))
+        .unwrap_or(true);
+      if pricing_retry_ready && crate::pricing::should_refresh_pricing(chrono::Utc::now()) {
+        last_pricing_attempt = Some(std::time::Instant::now());
+        if crate::pricing::refresh_pricing_catalog().await.is_ok() {
+          if let Ok(cost) = tokio::task::spawn_blocking(crate::analytics::read_today_cost_usd).await
+          {
+            app.state::<AppState>().lock_runtime().today_cost_usd = cost;
+          }
+          refresh_tray(&app);
+          emit_if_open(&app, "state-changed");
+          emit_if_open(&app, "usage-updated");
+        }
       }
 
       let state = app.state::<AppState>();

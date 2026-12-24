@@ -11,6 +11,45 @@ export function formatExactTokens(value: number): string {
   return Math.round(value).toLocaleString("en-US");
 }
 
+export function formatHeroUsd(value?: number | null): string {
+  if (value == null || !Number.isFinite(value)) return "—";
+  if (value <= 0) return "$0.00";
+  if (value < 0.01) return "<$0.01";
+  if (value < 1000) return `$${value.toFixed(2)}`;
+  if (value < 10_000) {
+    return `$${value.toLocaleString("en-US", {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    })}`;
+  }
+  return `$${(value / 1000).toFixed(1)}k`;
+}
+
+export function formatUsd(value?: number | null): string {
+  if (value == null || !Number.isFinite(value)) return "—";
+  if (value <= 0) return "$0.00";
+  if (value < 0.0001) return "<$0.0001";
+  if (value < 0.01) return `$${value.toFixed(4)}`;
+  if (value < 1000) return `$${value.toFixed(2)}`;
+  if (value < 10_000) {
+    return `$${value.toLocaleString("en-US", {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    })}`;
+  }
+  return `$${(value / 1000).toFixed(1)}k`;
+}
+
+export function formatExactUsd(value?: number | null): string {
+  if (value == null || !Number.isFinite(value)) return "—";
+  if (value <= 0) return "$0.0000";
+  if (value < 1) return `$${value.toFixed(6)}`;
+  return `$${value.toLocaleString("en-US", {
+    minimumFractionDigits: 4,
+    maximumFractionDigits: 4,
+  })}`;
+}
+
 export function formatHitRate(rate?: number | null): string {
   if (rate == null || !Number.isFinite(rate)) return "—";
   const pct = Math.max(0, Math.min(100, rate * 100));

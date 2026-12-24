@@ -1,6 +1,7 @@
 mod analytics;
 mod config;
 mod paths;
+mod pricing;
 mod scheduler;
 mod tray;
 mod updater;
@@ -18,6 +19,7 @@ use config::{
   WatchedFileKind, DEFAULT_SYNC_INTERVAL_MS,
 };
 use paths::{get_config_dir, get_config_path, get_desktop_config_path};
+use pricing::PricingCatalogStatus;
 use scheduler::{perform_scan, perform_sync, start_background_tasks};
 use serde::Deserialize;
 use serde_json::Value;
@@ -389,6 +391,26 @@ async fn query_tools_status() -> Result<Vec<ToolStatusRow>, String> {
     .map_err(|e| format!("Task join error: {e}"))?
 }
 
+#[tauri::command]
+fn get_pricing_status() -> PricingCatalogStatus {
+  pricing::get_pricing_status()
+}
+
+#[tauri::command]
+async fn refresh_pricing_catalog(
+  app: AppHandle,
+  state: tauri::State<'_, AppState>,
+) -> Result<PricingCatalogStatus, String> {
+  let status = pricing::refresh_pricing_catalog().await?;
+  if let Ok(cost) = tauri::async_runtime::spawn_blocking(analytics::read_today_cost_usd).await {
+    state.lock_runtime().today_cost_usd = cost;
+  }
+  refresh_tray(&app);
+  let _ = app.emit("state-changed", ());
+  let _ = app.emit("usage-updated", ());
+  Ok(status)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
   let is_autostart_launch = std::env::args().any(|arg| arg == "--autostart");
@@ -426,6 +448,8 @@ pub fn run() {
       query_sessions,
       query_dimension_stats,
       query_tools_status,
+      get_pricing_status,
+      refresh_pricing_catalog,
     ])
     .setup(move |app| {
       let handle = app.handle().clone();
@@ -461,6 +485,26 @@ pub fn run() {
       let scan_handle = handle.clone();
       tauri::async_runtime::spawn(async move {
         let _ = perform_scan(&scan_handle).await;
+      });
+
+      // Refresh live multi-source model pricing asynchronously when cache is missing or stale.
+      let pricing_handle = handle.clone();
+      tauri::async_runtime::spawn(async move {
+        if pricing::should_refresh_pricing(chrono::Utc::now())
+          && pricing::refresh_pricing_catalog().await.is_ok()
+        {
+          if let Ok(cost) =
+            tokio::task::spawn_blocking(analytics::read_today_cost_usd).await
+          {
+            pricing_handle
+              .state::<AppState>()
+              .lock_runtime()
+              .today_cost_usd = cost;
+          }
+          refresh_tray(&pricing_handle);
+          let _ = pricing_handle.emit("state-changed", ());
+          let _ = pricing_handle.emit("usage-updated", ());
+        }
       });
 
       Ok(())

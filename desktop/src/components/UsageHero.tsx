@@ -3,9 +3,12 @@ import { useId, useState } from "react";
 import {
   formatCompactTokens,
   formatExactTokens,
+  formatExactUsd,
+  formatHeroUsd,
   formatHitRate,
   formatLatencyMs,
   formatTps,
+  formatUsd,
 } from "../lib/format";
 import type { HeroMetric, OverviewSummary } from "../types";
 
@@ -31,6 +34,13 @@ export function UsageHero({
       ? ((outputPlusReasoning / summary.totalTokens) * 100).toFixed(1)
       : "0.0";
 
+  const dailyAvgUsd =
+    summary.activeDays > 0 ? summary.estimatedCostUsd / summary.activeDays : 0;
+  const pricedPct =
+    summary.totalTokens > 0
+      ? Math.min(100, (summary.pricedTokens / summary.totalTokens) * 100)
+      : 100;
+
   const cells: Array<{
     id: HeroMetric;
     label: string;
@@ -46,6 +56,23 @@ export function UsageHero({
       sub: `活跃 ${summary.activeDays} 天 · 输出占 ${outputShare}%`,
       title: `精确总计 ${formatExactTokens(summary.totalTokens)} tokens`,
       accentClass: "bg-emerald-500",
+    },
+    {
+      id: "cost",
+      label: "预估花费 (USD)",
+      value: loading ? "…" : formatHeroUsd(summary.estimatedCostUsd),
+      sub:
+        summary.cacheSavedUsd > 0.005
+          ? `日均 ${formatHeroUsd(dailyAvgUsd)} · 缓存省 ${formatHeroUsd(summary.cacheSavedUsd)}`
+          : summary.activeDays > 0
+            ? `日均 ${formatHeroUsd(dailyAvgUsd)} · 计价覆盖 ${pricedPct.toFixed(0)}%`
+            : "基于多源官方 API 单价估算",
+      title: `精确估算 ${formatExactUsd(summary.estimatedCostUsd)}（已匹配计价 ${formatExactTokens(summary.pricedTokens)} / ${formatExactTokens(summary.totalTokens)} tokens${
+        summary.cacheSavedUsd > 0
+          ? `，缓存净省 ${formatExactUsd(summary.cacheSavedUsd)}`
+          : ""
+      }）`,
+      accentClass: "bg-teal-500",
     },
     {
       id: "requests",
@@ -108,7 +135,7 @@ export function UsageHero({
 
   return (
     <section className="relative rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-      <div className="grid grid-cols-2 divide-x divide-y divide-slate-100 overflow-hidden rounded-t-xl lg:grid-cols-5 lg:divide-y-0 dark:divide-slate-800">
+      <div className="grid grid-cols-2 divide-x divide-y divide-slate-100 overflow-hidden rounded-t-xl sm:grid-cols-3 lg:grid-cols-6 lg:divide-y-0 dark:divide-slate-800">
         {cells.map((cell) => {
           const selected = metric === cell.id;
           return (
@@ -161,31 +188,36 @@ export function UsageHero({
             <SubMetric
               label="新增输入 (Input)"
               value={formatCompactTokens(summary.inputTokens)}
-              exact={formatExactTokens(summary.inputTokens)}
+              cost={formatUsd(summary.inputCostUsd)}
+              exact={`${formatExactTokens(summary.inputTokens)} tokens · ${formatExactUsd(summary.inputCostUsd)}`}
               dotClass="bg-emerald-500"
             />
             <SubMetric
               label="输出 (Output)"
               value={formatCompactTokens(summary.outputTokens)}
-              exact={formatExactTokens(summary.outputTokens)}
+              cost={formatUsd(summary.outputCostUsd)}
+              exact={`${formatExactTokens(summary.outputTokens)} tokens · ${formatExactUsd(summary.outputCostUsd)}`}
               dotClass="bg-blue-500"
             />
             <SubMetric
               label="缓存写入 (Write)"
               value={formatCompactTokens(summary.cacheCreationTokens)}
-              exact={formatExactTokens(summary.cacheCreationTokens)}
+              cost={formatUsd(summary.cacheCreationCostUsd)}
+              exact={`${formatExactTokens(summary.cacheCreationTokens)} tokens · ${formatExactUsd(summary.cacheCreationCostUsd)}`}
               dotClass="bg-orange-400"
             />
             <SubMetric
               label="缓存命中 (Read)"
               value={formatCompactTokens(summary.cachedTokens)}
-              exact={formatExactTokens(summary.cachedTokens)}
+              cost={formatUsd(summary.cacheReadCostUsd)}
+              exact={`${formatExactTokens(summary.cachedTokens)} tokens · ${formatExactUsd(summary.cacheReadCostUsd)}`}
               dotClass="bg-amber-500"
             />
             <SubMetric
               label="推理 (Reasoning)"
               value={formatCompactTokens(summary.reasoningTokens)}
-              exact={formatExactTokens(summary.reasoningTokens)}
+              cost={formatUsd(summary.reasoningCostUsd)}
+              exact={`${formatExactTokens(summary.reasoningTokens)} tokens · ${formatExactUsd(summary.reasoningCostUsd)}`}
               dotClass="bg-violet-500"
             />
           </div>
@@ -215,11 +247,13 @@ export function UsageHero({
 function SubMetric({
   label,
   value,
+  cost,
   exact,
   dotClass,
 }: {
   label: string;
   value: string;
+  cost: string;
   exact: string;
   dotClass: string;
 }) {
@@ -229,8 +263,13 @@ function SubMetric({
         <span className={`h-2 w-2 shrink-0 rounded-xs ${dotClass}`} />
         <span className="truncate">{label}</span>
       </div>
-      <div className="mt-0.5 text-sm font-semibold tabular-nums text-slate-800 dark:text-slate-200">
-        {value}
+      <div className="mt-0.5 flex items-baseline gap-1.5 tabular-nums">
+        <span className="text-sm font-semibold text-slate-800 dark:text-slate-200">
+          {value}
+        </span>
+        <span className="text-[11px] text-slate-400 dark:text-slate-500">
+          {cost}
+        </span>
       </div>
     </div>
   );
