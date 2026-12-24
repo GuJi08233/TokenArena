@@ -6,9 +6,15 @@ WORKDIR /app
 
 # Shared minimal Node runtime base: patch Alpine OS packages and strip unused
 # package managers (npm/npx/corepack/yarn) from final runtime images.
+# ALPINE_CACHE_BUST ensures CI builds never reuse a stale cached `apk upgrade`
+# layer across releases while keeping `pnpm-base` / `deps` / `builder` cached.
 FROM base AS runtime-base
-RUN apk upgrade --no-cache \
+ARG ALPINE_CACHE_BUST=local
+RUN echo "apk-refresh:${ALPINE_CACHE_BUST}" >/dev/null \
+    && apk update \
+    && apk upgrade --no-cache --available \
     && rm -rf \
+      /var/cache/apk/* \
       /usr/local/lib/node_modules/npm \
       /usr/local/lib/node_modules/corepack \
       /usr/local/bin/npm \

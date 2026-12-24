@@ -47,15 +47,18 @@
       "cross-spawn": "^7.1.2",
       "deepmerge-ts": "^8.0.2",
       "effect": "^3.22.6",
+      "es-toolkit": "^1.53.1",
       "esbuild": "^0.28.1",
       "fast-uri": "^3.1.9",
-      "hono": "^4.13.16",
-      "mysql2": "^3.23.1",
+      "hono": "^4.13.26",
+      "mysql2": "^3.25.0",
+      "parse5": "^8.1.1",
       "postcss": "^8.5.23",
+      "semver@>=7.0.0 <7.8.6": "^7.8.6",
       "source-map-js": "^1.2.2",
       "undici": "^7.30.5",
       "valibot": "^1.4.2",
-      "vite": "^7.3.7"
+      "vite": "^7.3.8"
     }
   },
   "devDependencies": {

@@ -230,6 +230,8 @@ jobs:
           provenance: false
           sbom: false
           tags: tokenarena-scan:migrate
+          build-args: |
+            ALPINE_CACHE_BUST=${{ github.run_id }}-${{ github.run_attempt }}
           cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache
           cache-to: type=local,dest=/tmp/.buildx-cache-migrate,mode=max
 
@@ -247,6 +249,7 @@ jobs:
           sbom: false
           tags: tokenarena-scan:runner
           build-args: |
+            ALPINE_CACHE_BUST=${{ github.run_id }}-${{ github.run_attempt }}
             NEXT_PUBLIC_APP_VERSION=${{ needs.release.outputs.tag_name }}
           cache-from: |
             type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache
@@ -330,6 +333,8 @@ jobs:
           sbom: true
           tags: ${{ steps.meta-migrate.outputs.tags }}
           labels: ${{ steps.meta-migrate.outputs.labels }}
+          build-args: |
+            ALPINE_CACHE_BUST=${{ github.run_id }}-${{ github.run_attempt }}
           cache-from: |
             type=local,src=/tmp/.buildx-cache-migrate
             type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache
@@ -349,6 +354,7 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
+            ALPINE_CACHE_BUST=${{ github.run_id }}-${{ github.run_attempt }}
             NEXT_PUBLIC_APP_VERSION=${{ needs.release.outputs.tag_name }}
           cache-from: |
             type=local,src=/tmp/.buildx-cache-web
