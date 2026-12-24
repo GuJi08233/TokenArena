@@ -1,4 +1,5 @@
 import { prisma } from "@/lib/prisma";
+import { withUsageWrite } from "@/lib/usage/write-transaction";
 import type { Prisma } from "../../generated/prisma/client";
 import {
   ageAllLeaderboardSnapshots,
@@ -228,12 +229,15 @@ function enumerateShanghaiDaysBetween(start: Date, end: Date): Date[] | null {
   return dates;
 }
 
-async function resolveDatesForExclusionRecompute(input: {
-  userId: string;
-  windowStart: Date | null;
-  windowEnd: Date | null;
-  includeRawUsageTables: boolean;
-}): Promise<Date[]> {
+async function resolveDatesForExclusionRecompute(
+  db: Prisma.TransactionClient,
+  input: {
+    userId: string;
+    windowStart: Date | null;
+    windowEnd: Date | null;
+    includeRawUsageTables: boolean;
+  },
+): Promise<Date[]> {
   if (input.windowStart && input.windowEnd) {
     const enumerated = enumerateShanghaiDaysBetween(
       input.windowStart,
@@ -265,11 +269,11 @@ async function resolveDatesForExclusionRecompute(input: {
         : {};
 
     const [buckets, sessions] = await Promise.all([
-      prisma.usageBucket.findMany({
+      db.usageBucket.findMany({
         where: { userId: input.userId, ...bucketRange },
         select: { bucketStart: true },
       }),
-      prisma.usageSession.findMany({
+      db.usageSession.findMany({
         where: { userId: input.userId, ...sessionRange },
         select: { firstMessageAt: true },
       }),
@@ -295,7 +299,7 @@ async function resolveDatesForExclusionRecompute(input: {
         }
       : {};
 
-  const existingDays = await prisma.leaderboardUserDay.findMany({
+  const existingDays = await db.leaderboardUserDay.findMany({
     where: {
       userId: input.userId,
       ...statDateRange,
@@ -306,7 +310,26 @@ async function resolveDatesForExclusionRecompute(input: {
   return existingDays.map((row) => row.statDate);
 }
 
-export async function applyLeaderboardExclusionAndRecompute(input: {
+// 窗口内容在模型调用期间可能被管理员改变。让同日的旧任务重新读取当前可计分用量。
+async function invalidateWindowReviews(
+  db: Prisma.TransactionClient,
+  exclusion: LeaderboardExclusionRecord,
+) {
+  const { userId, source, windowStart, windowEnd } = exclusion;
+  await db.moderationJob.updateMany({
+    where: {
+      userId,
+      source: source ?? undefined,
+      statDate: {
+        gte: windowStart ? startOfShanghaiDay(windowStart) : undefined,
+        lte: windowEnd ? startOfShanghaiDay(windowEnd) : undefined,
+      },
+    },
+    data: { revision: { increment: 1 } },
+  });
+}
+
+type ExclusionInput = {
   userId: string;
   source?: string | null;
   windowStart?: Date | null;
@@ -314,8 +337,21 @@ export async function applyLeaderboardExclusionAndRecompute(input: {
   reason: string;
   reviewId?: string | null;
   createdById?: string | null;
-}) {
-  const exclusion = await prisma.leaderboardExclusion.create({
+};
+
+export async function applyLeaderboardExclusionAndRecompute(
+  input: ExclusionInput,
+  tx?: Prisma.TransactionClient,
+) {
+  if (tx) return applyExclusion(input, tx);
+  return withUsageWrite(input.userId, (db) => applyExclusion(input, db));
+}
+
+async function applyExclusion(
+  input: ExclusionInput,
+  db: Prisma.TransactionClient,
+) {
+  const exclusion = await db.leaderboardExclusion.create({
     data: {
       userId: input.userId,
       source: input.source ?? null,
@@ -334,32 +370,34 @@ export async function applyLeaderboardExclusionAndRecompute(input: {
     exclusion.windowEnd === null;
 
   if (isWholeAccount) {
-    await prisma.leaderboardUserDay.deleteMany({
+    await db.leaderboardUserDay.deleteMany({
       where: { userId: exclusion.userId },
     });
   } else {
-    const dates = await resolveDatesForExclusionRecompute({
+    const dates = await resolveDatesForExclusionRecompute(db, {
       userId: exclusion.userId,
       windowStart: exclusion.windowStart,
       windowEnd: exclusion.windowEnd,
       includeRawUsageTables: false,
     });
     if (dates.length > 0) {
-      await recomputeLeaderboardUserDays(prisma, {
+      await recomputeLeaderboardUserDays(db, {
         userId: exclusion.userId,
         dates,
       });
     }
   }
 
-  await ageAllLeaderboardSnapshots(prisma);
+  await invalidateWindowReviews(db, exclusion);
+  await ageAllLeaderboardSnapshots(db, new Date(), true);
   return exclusion;
 }
 
 export async function revokeLeaderboardExclusionAndRecompute(
   exclusionId: string,
+  tx?: Prisma.TransactionClient,
 ) {
-  const existing = await prisma.leaderboardExclusion.findUnique({
+  const existing = await (tx ?? prisma).leaderboardExclusion.findUnique({
     where: { id: exclusionId },
   });
 
@@ -367,12 +405,22 @@ export async function revokeLeaderboardExclusionAndRecompute(
     return null;
   }
 
-  const updated = await prisma.leaderboardExclusion.update({
+  if (tx) return revokeExclusion(exclusionId, tx);
+  return withUsageWrite(existing.userId, (db) =>
+    revokeExclusion(exclusionId, db),
+  );
+}
+
+async function revokeExclusion(
+  exclusionId: string,
+  db: Prisma.TransactionClient,
+) {
+  const updated = await db.leaderboardExclusion.update({
     where: { id: exclusionId },
     data: { active: false },
   });
 
-  const dates = await resolveDatesForExclusionRecompute({
+  const dates = await resolveDatesForExclusionRecompute(db, {
     userId: updated.userId,
     windowStart: updated.windowStart,
     windowEnd: updated.windowEnd,
@@ -380,13 +428,14 @@ export async function revokeLeaderboardExclusionAndRecompute(
   });
 
   if (dates.length > 0) {
-    await recomputeLeaderboardUserDays(prisma, {
+    await recomputeLeaderboardUserDays(db, {
       userId: updated.userId,
       dates,
     });
   }
 
-  await ageAllLeaderboardSnapshots(prisma);
+  await invalidateWindowReviews(db, updated);
+  await ageAllLeaderboardSnapshots(db, new Date(), true);
   return updated;
 }
 
@@ -395,19 +444,15 @@ export async function revokeLeaderboardExclusionAndRecompute(
  * substantially overlapping ingest batch widens the review's window, avoiding
  * duplicate overlapping exclusion rows while keeping leaderboard totals synced.
  */
-export async function extendReviewExclusionWindowAndRecompute(input: {
-  reviewId: string;
-  windowStart: Date;
-  windowEnd: Date;
-}) {
-  if (
-    typeof prisma.leaderboardExclusion?.findMany !== "function" ||
-    typeof prisma.leaderboardExclusion?.update !== "function"
-  ) {
-    return [];
-  }
-
-  const activeExclusions = await prisma.leaderboardExclusion.findMany({
+export async function extendReviewExclusionWindowAndRecompute(
+  input: {
+    reviewId: string;
+    windowStart: Date;
+    windowEnd: Date;
+  },
+  db: Prisma.TransactionClient,
+) {
+  const activeExclusions = await db.leaderboardExclusion.findMany({
     where: {
       reviewId: input.reviewId,
       active: true,
@@ -436,23 +481,24 @@ export async function extendReviewExclusionWindowAndRecompute(input: {
       continue;
     }
 
-    const updated = await prisma.leaderboardExclusion.update({
+    const updated = await db.leaderboardExclusion.update({
       where: { id: exclusion.id },
       data: {
         windowStart: nextStart,
         windowEnd: nextEnd,
       },
     });
+    await invalidateWindowReviews(db, updated);
     updatedRows.push(updated);
 
-    const dates = await resolveDatesForExclusionRecompute({
+    const dates = await resolveDatesForExclusionRecompute(db, {
       userId: updated.userId,
       windowStart: nextStart,
       windowEnd: nextEnd,
       includeRawUsageTables: false,
     });
     if (dates.length > 0) {
-      await recomputeLeaderboardUserDays(prisma, {
+      await recomputeLeaderboardUserDays(db, {
         userId: updated.userId,
         dates,
       });
@@ -460,7 +506,7 @@ export async function extendReviewExclusionWindowAndRecompute(input: {
   }
 
   if (updatedRows.length > 0) {
-    await ageAllLeaderboardSnapshots(prisma);
+    await ageAllLeaderboardSnapshots(db, new Date(), true);
   }
 
   return updatedRows;

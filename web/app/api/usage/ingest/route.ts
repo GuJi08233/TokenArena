@@ -2,7 +2,6 @@ import { after, NextResponse } from "next/server";
 
 import { synchronizeAchievementsInBackground } from "@/lib/achievements/queries";
 import { readJsonBody } from "@/lib/json-body";
-import { evaluateIngestAnomalyInBackground } from "@/lib/moderation/anomaly-triage";
 import { resolveIngestModelsInBackground } from "@/lib/pricing/jev-resolver";
 import {
   createRateLimitResponse,
@@ -133,17 +132,7 @@ export async function POST(request: Request) {
   }
 
   if (parsedData.buckets.length > 0 || parsedData.sessions.length > 0) {
-    after(async () => {
-      const tasks: Promise<unknown>[] = [
-        resolveIngestModelsInBackground(parsedData),
-      ];
-      if (parsedData.buckets.length > 0) {
-        tasks.push(
-          evaluateIngestAnomalyInBackground(apiKey.userId, parsedData),
-        );
-      }
-      await Promise.allSettled(tasks);
-    });
+    after(() => resolveIngestModelsInBackground(parsedData));
   }
 
   return NextResponse.json(responseBody);

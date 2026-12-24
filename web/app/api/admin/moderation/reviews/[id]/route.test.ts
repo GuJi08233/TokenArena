@@ -5,6 +5,8 @@ const mocks = vi.hoisted(() => ({
   applyLeaderboardExclusionAndRecompute: vi.fn(),
   revokeLeaderboardExclusionAndRecompute: vi.fn(),
   prisma: {
+    $transaction: vi.fn(),
+    $executeRaw: vi.fn(),
     usageAnomalyReview: {
       findUnique: vi.fn(),
       findMany: vi.fn(),
@@ -43,6 +45,7 @@ import { POST } from "./route";
 describe("admin moderation review action route", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.prisma.$transaction.mockImplementation((fn) => fn(mocks.prisma));
     mocks.requireAdminApiSession.mockResolvedValue({
       ok: true,
       session: {
@@ -63,7 +66,7 @@ describe("admin moderation review action route", () => {
     const windowStart = new Date("2026-11-14T17:30:00.000Z");
     const windowEnd = new Date("2026-12-10T15:00:00.000Z");
 
-    mocks.prisma.usageAnomalyReview.findUnique.mockResolvedValueOnce({
+    mocks.prisma.usageAnomalyReview.findUnique.mockResolvedValue({
       id: "rev-1",
       userId: "user-rina",
       source: "dsh",
@@ -139,16 +142,18 @@ describe("admin moderation review action route", () => {
     );
     expect(mocks.revokeLeaderboardExclusionAndRecompute).toHaveBeenCalledWith(
       "ex-1",
+      mocks.prisma,
     );
     expect(mocks.revokeLeaderboardExclusionAndRecompute).toHaveBeenCalledWith(
       "ex-2",
+      mocks.prisma,
     );
     expect(
       mocks.revokeLeaderboardExclusionAndRecompute,
-    ).not.toHaveBeenCalledWith("ex-other-source");
+    ).not.toHaveBeenCalledWith("ex-other-source", mocks.prisma);
     expect(
       mocks.revokeLeaderboardExclusionAndRecompute,
-    ).not.toHaveBeenCalledWith("ex-whole");
+    ).not.toHaveBeenCalledWith("ex-whole", mocks.prisma);
 
     // Sibling overlapping quarantined review is also approved & archived; tiny spike untouched.
     expect(mocks.prisma.usageAnomalyReview.updateMany).toHaveBeenCalledWith({

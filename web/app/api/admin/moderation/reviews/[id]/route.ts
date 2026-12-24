@@ -7,6 +7,7 @@ import {
   revokeLeaderboardExclusionAndRecompute,
 } from "@/lib/leaderboard/exclusions";
 import { prisma } from "@/lib/prisma";
+import { withUsageWrite } from "@/lib/usage/write-transaction";
 
 const NO_STORE_HEADERS = {
   "Cache-Control": "no-store",
@@ -53,179 +54,200 @@ export async function POST(request: Request, context: RouteContext) {
     );
   }
 
-  const existing = await prisma.usageAnomalyReview.findUnique({
+  const owner = await prisma.usageAnomalyReview.findUnique({
     where: { id },
+    select: { userId: true },
   });
-
-  if (!existing) {
+  if (!owner)
     return NextResponse.json(
       { error: "REVIEW_NOT_FOUND" },
       { status: 404, headers: NO_STORE_HEADERS },
     );
-  }
-
-  const now = new Date();
-  const note = parsed.data.note || null;
-  const userInclude = {
-    user: {
-      select: {
-        id: true,
-        name: true,
-        username: true,
-        image: true,
-      },
-    },
-  } as const;
-
-  if (parsed.data.action === "archive" || parsed.data.action === "unarchive") {
-    const updated = await prisma.usageAnomalyReview.update({
+  return withUsageWrite(owner.userId, async (tx) => {
+    const existing = await tx.usageAnomalyReview.findUnique({
       where: { id },
-      data: {
-        archivedAt: parsed.data.action === "archive" ? now : null,
-      },
-      include: userInclude,
     });
 
-    return NextResponse.json(
-      { review: updated },
-      { headers: NO_STORE_HEADERS },
-    );
-  }
+    if (!existing) {
+      return NextResponse.json(
+        { error: "REVIEW_NOT_FOUND" },
+        { status: 404, headers: NO_STORE_HEADERS },
+      );
+    }
 
-  if (parsed.data.action === "quarantine") {
-    const updated = await prisma.usageAnomalyReview.update({
+    const now = new Date();
+    const note = parsed.data.note || null;
+    const userInclude = {
+      user: {
+        select: {
+          id: true,
+          name: true,
+          username: true,
+          image: true,
+        },
+      },
+    } as const;
+
+    if (
+      parsed.data.action === "archive" ||
+      parsed.data.action === "unarchive"
+    ) {
+      const updated = await tx.usageAnomalyReview.update({
+        where: { id },
+        data: {
+          archivedAt: parsed.data.action === "archive" ? now : null,
+        },
+        include: userInclude,
+      });
+
+      return NextResponse.json(
+        { review: updated },
+        { headers: NO_STORE_HEADERS },
+      );
+    }
+
+    if (parsed.data.action === "quarantine") {
+      const updated = await tx.usageAnomalyReview.update({
+        where: { id },
+        data: {
+          status: "quarantined",
+          reviewedById: auth.session.user.id,
+          reviewedAt: now,
+          reviewNote: note,
+          archivedAt: null,
+        },
+        include: userInclude,
+      });
+
+      const existingExclusion = await tx.leaderboardExclusion.findFirst({
+        where: {
+          userId: existing.userId,
+          source: existing.source,
+          windowStart: existing.windowStart,
+          windowEnd: existing.windowEnd,
+          active: true,
+        },
+        select: { id: true },
+      });
+
+      if (!existingExclusion) {
+        await applyLeaderboardExclusionAndRecompute(
+          {
+            userId: existing.userId,
+            source: existing.source,
+            windowStart: existing.windowStart,
+            windowEnd: existing.windowEnd,
+            reason: note || existing.triggeredReason || "Quarantined by admin",
+            reviewId: existing.id,
+            createdById: auth.session.user.id,
+          },
+          tx,
+        );
+      }
+
+      return NextResponse.json(
+        { review: updated },
+        { headers: NO_STORE_HEADERS },
+      );
+    }
+
+    const updated = await tx.usageAnomalyReview.update({
       where: { id },
       data: {
-        status: "quarantined",
+        status: "approved",
         reviewedById: auth.session.user.id,
         reviewedAt: now,
         reviewNote: note,
-        archivedAt: null,
+        archivedAt: now,
       },
       include: userInclude,
     });
 
-    const existingExclusion = await prisma.leaderboardExclusion.findFirst({
+    const activeUserExclusions = await tx.leaderboardExclusion.findMany({
       where: {
         userId: existing.userId,
-        source: existing.source,
-        windowStart: existing.windowStart,
-        windowEnd: existing.windowEnd,
         active: true,
-      },
-      select: { id: true },
-    });
-
-    if (!existingExclusion) {
-      await applyLeaderboardExclusionAndRecompute({
-        userId: existing.userId,
-        source: existing.source,
-        windowStart: existing.windowStart,
-        windowEnd: existing.windowEnd,
-        reason: note || existing.triggeredReason || "Quarantined by admin",
-        reviewId: existing.id,
-        createdById: auth.session.user.id,
-      });
-    }
-
-    return NextResponse.json(
-      { review: updated },
-      { headers: NO_STORE_HEADERS },
-    );
-  }
-
-  const updated = await prisma.usageAnomalyReview.update({
-    where: { id },
-    data: {
-      status: "approved",
-      reviewedById: auth.session.user.id,
-      reviewedAt: now,
-      reviewNote: note,
-      archivedAt: now,
-    },
-    include: userInclude,
-  });
-
-  const activeUserExclusions = await prisma.leaderboardExclusion.findMany({
-    where: {
-      userId: existing.userId,
-      active: true,
-    },
-    select: {
-      id: true,
-      reviewId: true,
-      source: true,
-      windowStart: true,
-      windowEnd: true,
-    },
-  });
-
-  const exclusionsToRevoke = activeUserExclusions.filter(
-    (exclusion) =>
-      exclusion.reviewId === existing.id ||
-      (existing.windowStart !== null &&
-        existing.windowEnd !== null &&
-        exclusion.source === existing.source &&
-        exclusion.windowStart !== null &&
-        exclusion.windowEnd !== null &&
-        isSubstantiallyOverlappingWindow(
-          exclusion.windowStart,
-          exclusion.windowEnd,
-          existing.windowStart,
-          existing.windowEnd,
-        )),
-  );
-
-  for (const exclusion of exclusionsToRevoke) {
-    await revokeLeaderboardExclusionAndRecompute(exclusion.id);
-  }
-
-  if (
-    existing.windowStart !== null &&
-    existing.windowEnd !== null &&
-    typeof prisma.usageAnomalyReview.findMany === "function" &&
-    typeof prisma.usageAnomalyReview.updateMany === "function"
-  ) {
-    const siblingCandidates = await prisma.usageAnomalyReview.findMany({
-      where: {
-        id: { not: existing.id },
-        userId: existing.userId,
-        source: existing.source,
-        status: "quarantined",
-        archivedAt: null,
-        windowStart: { lte: existing.windowEnd },
-        windowEnd: { gte: existing.windowStart },
       },
       select: {
         id: true,
+        reviewId: true,
+        source: true,
         windowStart: true,
         windowEnd: true,
       },
     });
-    const siblingIds = siblingCandidates
-      .filter((candidate) =>
-        isSubstantiallyOverlappingWindow(
-          candidate.windowStart,
-          candidate.windowEnd,
-          existing.windowStart,
-          existing.windowEnd,
-        ),
-      )
-      .map((candidate) => candidate.id);
 
-    if (siblingIds.length > 0) {
-      await prisma.usageAnomalyReview.updateMany({
-        where: { id: { in: siblingIds } },
-        data: {
-          status: "approved",
-          reviewedById: auth.session.user.id,
-          reviewedAt: now,
-          reviewNote: note ?? `Approved with overlapping review ${existing.id}`,
-          archivedAt: now,
+    const exclusionsToRevoke = activeUserExclusions.filter(
+      (exclusion) =>
+        exclusion.reviewId === existing.id ||
+        (existing.windowStart !== null &&
+          existing.windowEnd !== null &&
+          exclusion.source === existing.source &&
+          exclusion.windowStart !== null &&
+          exclusion.windowEnd !== null &&
+          isSubstantiallyOverlappingWindow(
+            exclusion.windowStart,
+            exclusion.windowEnd,
+            existing.windowStart,
+            existing.windowEnd,
+          )),
+    );
+
+    for (const exclusion of exclusionsToRevoke) {
+      await revokeLeaderboardExclusionAndRecompute(exclusion.id, tx);
+    }
+
+    if (
+      existing.windowStart !== null &&
+      existing.windowEnd !== null &&
+      typeof tx.usageAnomalyReview.findMany === "function" &&
+      typeof tx.usageAnomalyReview.updateMany === "function"
+    ) {
+      const siblingCandidates = await tx.usageAnomalyReview.findMany({
+        where: {
+          id: { not: existing.id },
+          userId: existing.userId,
+          source: existing.source,
+          status: "quarantined",
+          archivedAt: null,
+          windowStart: { lte: existing.windowEnd },
+          windowEnd: { gte: existing.windowStart },
+        },
+        select: {
+          id: true,
+          windowStart: true,
+          windowEnd: true,
         },
       });
-    }
-  }
+      const siblingIds = siblingCandidates
+        .filter((candidate) =>
+          isSubstantiallyOverlappingWindow(
+            candidate.windowStart,
+            candidate.windowEnd,
+            existing.windowStart,
+            existing.windowEnd,
+          ),
+        )
+        .map((candidate) => candidate.id);
 
-  return NextResponse.json({ review: updated }, { headers: NO_STORE_HEADERS });
+      if (siblingIds.length > 0) {
+        await tx.usageAnomalyReview.updateMany({
+          where: { id: { in: siblingIds } },
+          data: {
+            status: "approved",
+            reviewedById: auth.session.user.id,
+            reviewedAt: now,
+            reviewNote:
+              note ?? `Approved with overlapping review ${existing.id}`,
+            archivedAt: now,
+          },
+        });
+      }
+    }
+
+    return NextResponse.json(
+      { review: updated },
+      { headers: NO_STORE_HEADERS },
+    );
+  });
 }

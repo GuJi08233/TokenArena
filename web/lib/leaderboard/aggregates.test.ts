@@ -62,13 +62,17 @@ describe("findExistingSessionStartDates", () => {
     expect(db.usageSession.findMany).not.toHaveBeenCalled();
   });
 
-  it("queries sessions and returns firstMessageAt dates", async () => {
-    const findMany = vi
-      .fn()
-      .mockResolvedValue([
-        { firstMessageAt: new Date("2026-03-28T02:00:00.000Z") },
-        { firstMessageAt: new Date("2026-03-29T10:00:00.000Z") },
-      ]);
+  it("returns each session's original source and start date", async () => {
+    const findMany = vi.fn().mockResolvedValue([
+      {
+        source: "claude",
+        firstMessageAt: new Date("2026-03-28T02:00:00.000Z"),
+      },
+      {
+        source: "claude",
+        firstMessageAt: new Date("2026-03-29T10:00:00.000Z"),
+      },
+    ]);
     const db = {
       usageSession: { findMany },
     };
@@ -91,11 +95,16 @@ describe("findExistingSessionStartDates", () => {
           { source: "claude", sessionHash: "def456" },
         ],
       },
-      select: { firstMessageAt: true },
+      select: { source: true, firstMessageAt: true },
     });
     expect(result).toHaveLength(2);
-    expect(result[0]).toEqual(new Date("2026-03-28T02:00:00.000Z"));
-    expect(result[1]).toEqual(new Date("2026-03-29T10:00:00.000Z"));
+    expect(result[0]).toEqual({
+      source: "claude",
+      firstMessageAt: new Date("2026-03-28T02:00:00.000Z"),
+    });
+    expect(result[1].firstMessageAt).toEqual(
+      new Date("2026-03-29T10:00:00.000Z"),
+    );
   });
 });
 
@@ -219,6 +228,7 @@ describe("recomputeLeaderboardUserDays", () => {
         findMany: vi.fn().mockResolvedValue([]),
         ...((overrides.usageSession as Record<string, unknown>) ?? {}),
       },
+      leaderboardModelDay: { deleteMany: vi.fn(), createMany: vi.fn() },
       leaderboardUserDay: {
         deleteMany: vi.fn().mockResolvedValue({ count: 0 }),
         ...((overrides.leaderboardUserDay as Record<string, unknown>) ?? {}),
@@ -443,6 +453,20 @@ describe("recomputeLeaderboardUserDays", () => {
     });
 
     const stmt = rawUpsert(db);
+    expect(db.leaderboardModelDay.createMany).toHaveBeenCalledWith({
+      data: [
+        expect.objectContaining({
+          model: "gpt-6-luna",
+          totalTokens: BigInt(80_297_401),
+          normalBucketCount: 0,
+        }),
+        expect.objectContaining({
+          model: "rina-codex/gpt-6-luna",
+          totalTokens: BigInt(10_010_000),
+          normalBucketCount: 1,
+        }),
+      ],
+    });
     // 80,297,401 (counted once, not twice) + 10,010,000 = 90,307,401
     expect(stmt.values).toContain(BigInt(90_307_401));
     expect(stmt.values).not.toContain(BigInt(170_604_802));

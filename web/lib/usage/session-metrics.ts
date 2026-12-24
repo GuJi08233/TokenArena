@@ -120,6 +120,11 @@ export function dedupeCrossDeviceSessions<T extends CrossDeviceSessionLike>(
  */
 export function dedupeCrossDeviceBuckets<T extends CrossDeviceBucketLike>(
   buckets: readonly T[],
+  onDuplicate?: (
+    signature: string,
+    deviceId: string,
+    retainedDeviceId: string,
+  ) => void,
 ): T[] {
   if (buckets.length <= 1) {
     return [...buckets];
@@ -177,8 +182,11 @@ export function dedupeCrossDeviceBuckets<T extends CrossDeviceBucketLike>(
       continue;
     }
     const winner = winnerBySig.get(sig);
-    if (!winner || deviceIds[i] === winner.deviceId) {
+    const deviceId = deviceIds[i];
+    if (!winner || !deviceId || deviceId === winner.deviceId) {
       result.push(buckets[i]);
+    } else {
+      onDuplicate?.(sig, deviceId, winner.deviceId);
     }
   }
 

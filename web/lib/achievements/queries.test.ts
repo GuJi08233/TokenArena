@@ -13,6 +13,7 @@ const mocks = vi.hoisted(() => ({
   prisma: {
     $transaction: vi.fn(),
     user: { findUniqueOrThrow: vi.fn() },
+    leaderboardExclusion: { findMany: vi.fn().mockResolvedValue([]) },
     usageBucket: { findMany: vi.fn() },
     usageSession: { findMany: vi.fn() },
     follow: { findMany: vi.fn(), count: vi.fn() },
@@ -250,6 +251,7 @@ describe("achievement synchronization", () => {
     mocks.prisma.user.findUniqueOrThrow.mockResolvedValue({
       usagePreference: { publicProfileEnabled: false, updatedAt: null },
     });
+    mocks.prisma.leaderboardExclusion.findMany.mockResolvedValue([]);
     useUsage(1_500);
     mocks.prisma.usageSession.findMany.mockResolvedValue([]);
     mocks.prisma.follow.findMany.mockResolvedValue([]);
@@ -357,6 +359,28 @@ describe("achievement synchronization", () => {
         pointsAwarded: 25_000,
       }),
     ]);
+  });
+
+  it("omits quarantined usage from new awards and can grant it after restoration", async () => {
+    useUsage(20_000_000);
+    mocks.prisma.leaderboardExclusion.findMany.mockResolvedValueOnce([
+      {
+        userId: "user-1",
+        source: "codex",
+        windowStart: FIRST_SYNC_AT,
+        windowEnd: FIRST_SYNC_AT,
+      },
+    ]);
+    await synchronizeAchievementsForUser("user-1", "ingest");
+    expect(mocks.tx.achievementAward.createMany).not.toHaveBeenCalled();
+    await synchronizeAchievementsForUser("user-1", "ingest");
+    expect(mocks.tx.achievementAward.createMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.arrayContaining([
+          expect.objectContaining({ code: "tokens_100k" }),
+        ]),
+      }),
+    );
   });
 
   it("loads only leaderboard-eligible tool sources when synchronizing achievements", async () => {

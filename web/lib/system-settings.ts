@@ -237,6 +237,54 @@ function parseClampedInt(
   return Math.min(max, Math.max(min, n));
 }
 
+function resolveModerationSettings(
+  get: (key: SystemSettingKey) => string,
+): RuntimeSettings["moderation"] {
+  const models = parseModelList(
+    get("moderation.models"),
+    DEFAULT_MODERATION_MODELS,
+  );
+  return {
+    enabled: get("moderation.enabled") === "true",
+    mode: get("moderation.mode") === "enforce" ? "enforce" : "shadow",
+    apiBaseUrl: get("moderation.apiBaseUrl"),
+    apiKey: get("moderation.apiKey"),
+    models,
+    quarantineThreshold: parseClampedFloat(
+      get("moderation.quarantineThreshold"),
+      DEFAULT_MODERATION_THRESHOLD,
+      0.5,
+      0.99,
+    ),
+    minVotes: parseClampedInt(
+      get("moderation.minVotes"),
+      resolveDefaultMinVotes(models.length),
+      1,
+      Math.max(1, models.length),
+    ),
+    autoArchiveDays: parseClampedInt(
+      get("moderation.autoArchiveDays"),
+      DEFAULT_MODERATION_AUTO_ARCHIVE_DAYS,
+      1,
+      90,
+    ),
+  };
+}
+
+// 队列在调用模型前和提交结果前都读取最新策略。读取失败要重试，不能按默认关闭消费任务。
+export async function readModerationSettings(
+  db: Pick<typeof prisma, "systemSetting">,
+) {
+  const records = await db.systemSetting.findMany({
+    where: { key: { startsWith: "moderation." } },
+    select: { key: true, value: true, isSecret: true },
+  });
+  const rows = new Map(records.map((row) => [row.key, row]));
+  return resolveModerationSettings(
+    (key) => readResolvedSetting(key, rows).value,
+  );
+}
+
 export async function getRuntimeSettings(
   env: Record<string, string | undefined> = process.env,
 ): Promise<RuntimeSettings> {
@@ -251,14 +299,6 @@ export async function getRuntimeSettings(
     authMode = "self-hosted";
   }
 
-  const rawModerationMode = get("moderation.mode");
-  const moderationMode: ModerationMode =
-    rawModerationMode === "enforce" ? "enforce" : "shadow";
-
-  const models = parseModelList(
-    get("moderation.models"),
-    DEFAULT_MODERATION_MODELS,
-  );
   const pricingAiModels = parseModelList(
     get("pricing.ai.models"),
     DEFAULT_PRICING_AI_MODELS,
@@ -299,31 +339,7 @@ export async function getRuntimeSettings(
       wechatOpenAppId: get("integrations.wechatOpenAppId"),
       wechatOpenAppSecret: get("integrations.wechatOpenAppSecret"),
     },
-    moderation: {
-      enabled: get("moderation.enabled") === "true",
-      mode: moderationMode,
-      apiBaseUrl: get("moderation.apiBaseUrl"),
-      apiKey: get("moderation.apiKey"),
-      models,
-      quarantineThreshold: parseClampedFloat(
-        get("moderation.quarantineThreshold"),
-        DEFAULT_MODERATION_THRESHOLD,
-        0.5,
-        0.99,
-      ),
-      minVotes: parseClampedInt(
-        get("moderation.minVotes"),
-        resolveDefaultMinVotes(models.length),
-        1,
-        Math.max(1, models.length),
-      ),
-      autoArchiveDays: parseClampedInt(
-        get("moderation.autoArchiveDays"),
-        DEFAULT_MODERATION_AUTO_ARCHIVE_DAYS,
-        1,
-        90,
-      ),
-    },
+    moderation: resolveModerationSettings(get),
     pricingAi: {
       enabled: get("pricing.ai.enabled") === "true",
       apiBaseUrl: get("pricing.ai.apiBaseUrl") || get("moderation.apiBaseUrl"),

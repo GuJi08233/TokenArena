@@ -155,7 +155,7 @@ export async function GET(request: Request) {
 
   const canCount = typeof prisma.usageAnomalyReview?.count === "function";
 
-  const [reviews, counts, matchedTotal] = await Promise.all([
+  const [reviews, counts, matchedTotal, [jobs]] = await Promise.all([
     prisma.usageAnomalyReview.findMany({
       where,
       orderBy: { createdAt: "desc" },
@@ -176,6 +176,20 @@ export async function GET(request: Request) {
     canCount
       ? prisma.usageAnomalyReview.count({ where })
       : Promise.resolve(null),
+    prisma.$queryRaw<
+      Array<{
+        total: number;
+        running: number;
+        retrying: number;
+        oldestQueuedAt: Date | null;
+      }>
+    >`
+      SELECT count(*)::int AS total,
+        (count(*) FILTER (WHERE "leaseUntil" > timezone('UTC',now())))::int AS running,
+        (count(*) FILTER (WHERE attempts > 0))::int AS retrying,
+        min("queuedAt") AS "oldestQueuedAt"
+      FROM "moderation_job"
+    `,
   ]);
 
   const total =
@@ -186,6 +200,7 @@ export async function GET(request: Request) {
   return NextResponse.json(
     {
       reviews,
+      jobs,
       counts,
       total,
       hasMore: offset + reviews.length < total,

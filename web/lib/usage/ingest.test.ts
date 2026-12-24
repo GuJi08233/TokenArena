@@ -122,6 +122,7 @@ describe("ingestUsagePayload", () => {
 
   it("locks the user's usage and collects all deleted dates to self-heal stale leaderboard rows", async () => {
     const tx = {
+      $executeRaw: vi.fn(),
       usageBucket: {
         findMany: vi.fn().mockResolvedValue([]),
         deleteMany: vi.fn().mockResolvedValue({ count: 0 }),
@@ -150,14 +151,14 @@ describe("ingestUsagePayload", () => {
         userId: "user-1",
         deviceId: "dev-1",
       },
-      select: { bucketStart: true },
+      select: { source: true, bucketStart: true },
     });
     expect(tx.usageSession.findMany).toHaveBeenCalledWith({
       where: {
         userId: "user-1",
         deviceId: "dev-1",
       },
-      select: { firstMessageAt: true },
+      select: { source: true, firstMessageAt: true },
     });
     expect(tx.usageBucket.deleteMany).toHaveBeenCalledWith({
       where: { userId: "user-1", deviceId: "dev-1" },
@@ -172,6 +173,7 @@ describe("ingestUsagePayload", () => {
     const affectedDate = new Date("2026-12-02T16:00:00.000Z");
     mocks.collectAffectedLeaderboardDates.mockReturnValue([affectedDate]);
     const tx = {
+      $executeRaw: vi.fn(),
       usageBucket: {
         findMany: vi.fn().mockResolvedValue([{ bucketStart: museDate }]),
         deleteMany: vi.fn().mockResolvedValue({ count: 3 }),
@@ -568,8 +570,11 @@ describe("ingestUsagePayload", () => {
         updateCall.where.OR[1].lastUsedAt.lt.getTime(),
     ).toBe(USAGE_API_KEY_LAST_USED_THROTTLE_MS);
     // The 25 buckets share one conflict key and collapse into a single row, and
-    // both tables are written with one statement each rather than per row.
-    expect(tx.$executeRaw).toHaveBeenCalledTimes(2);
+    // One statement for each table plus one for the durable job.
+    expect(tx.$executeRaw).toHaveBeenCalledTimes(3);
+    expect(tx.$executeRaw.mock.calls[2][0].sql).toContain(
+      'INSERT INTO "moderation_job"',
+    );
     expect(mocks.recomputeLeaderboardUserDays).toHaveBeenCalledOnce();
     expect(mocks.invalidateLeaderboardSnapshots).toHaveBeenCalledWith(
       mocks.prisma,

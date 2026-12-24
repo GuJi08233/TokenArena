@@ -124,6 +124,7 @@ const VERDICT_SEVERITY_ORDER: readonly ModerationVerdict[] = [
  */
 export const DOMAIN_BASELINES = [
   "TokenArena AI coding-tool usage telemetry moderation baselines:",
+  "Batch fields cover a deduplicated Shanghai calendar day for a single tool. Prior 7/14/30-day features use earlier eligible days. Never infer fraud from high volume alone.",
   "",
   "ORGANIC / LEGITIMATE BASELINES (do NOT quarantine):",
   "- Typical impliedOutputTokensPerSec is 5–500 tok/s (heavy multi-agent parallel coding can reach 500–1,500 tok/s briefly).",
