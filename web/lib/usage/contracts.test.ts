@@ -79,7 +79,7 @@ function parseIngest(input: {
 
 describe("ingestRequestSchema bounds", () => {
   it("rejects token counts above the per-field ceiling", () => {
-    expect(INGEST_MAX_TOKEN_COUNT).toBe(200_000_000);
+    expect(INGEST_MAX_TOKEN_COUNT).toBe(500_000_000);
     expect(INGEST_MAX_SESSION_TOKEN_COUNT).toBe(1_000_000_000_000);
     expect(Number.isSafeInteger(INGEST_MAX_SESSION_TOKEN_COUNT * 5)).toBe(true);
     expect(
@@ -158,6 +158,22 @@ describe("ingestRequestSchema bounds", () => {
             reasoningTokens: 1_000_000,
             cachedTokens: 180_000_000,
             totalTokens: 224_000_000,
+          }),
+        ],
+      }).success,
+    ).toBe(true);
+
+    // Legitimate heavy cached multi-agent bucket (>200M cachedTokens across
+    // parallel sessions in one 30-minute window) still passes.
+    expect(
+      parseIngest({
+        buckets: [
+          ingestBucket({
+            inputTokens: 11_177_740,
+            outputTokens: 295_486,
+            reasoningTokens: 310_817,
+            cachedTokens: 400_662_400,
+            totalTokens: 412_446_443,
           }),
         ],
       }).success,
