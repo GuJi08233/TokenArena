@@ -21,6 +21,7 @@ import {
   isWholeAccountExcludedFromLeaderboard,
 } from "./exclusions";
 import { LEADERBOARD_SNAPSHOT_TTL_MS } from "./snapshot";
+import { readSnapshotVersion } from "./snapshot-version";
 import type {
   LeaderboardDataset,
   LeaderboardEntry,
@@ -750,11 +751,12 @@ async function keepPublicSummaries(
   return kept;
 }
 
-async function rebuildGlobalSnapshot(
+async function tryRebuildGlobalSnapshot(
   period: LeaderboardPeriod,
   metric: LeaderboardMetric,
   now: Date,
 ) {
+  const version = await readSnapshotVersion();
   const { window, summaries: computed } = await computeGlobalSummaries({
     period,
     metric,
@@ -763,13 +765,14 @@ async function rebuildGlobalSnapshot(
   });
   const snapshotMetric = toSnapshotMetric(metric);
 
-  const { snapshot, summaries } = await prisma.$transaction(async (tx) => {
+  const published = await prisma.$transaction(async (tx) => {
     // Serialize cross-instance rebuilds for the same (period, metric) to
     // prevent P2002 unique violations and out-of-order stale overwrites.
     await lockAdvisoryKeys(tx, ADVISORY_LOCK_NAMESPACE.leaderboardFinalize, [
       `snapshot:${period}:${snapshotMetric}`,
     ]);
 
+    if ((await readSnapshotVersion(tx)) !== version) return null;
     const current = await tx.leaderboardSnapshot.findUnique({
       where: {
         period_metric: {
@@ -855,11 +858,25 @@ async function rebuildGlobalSnapshot(
     return { snapshot: nextSnapshot, summaries };
   });
 
-  return {
-    snapshot,
-    summaries: summaries.slice(0, LEADERBOARD_PAGE_LIMIT),
-    window,
-  };
+  return published ? { ...published, window } : null;
+}
+
+async function rebuildGlobalSnapshot(
+  period: LeaderboardPeriod,
+  metric: LeaderboardMetric,
+  now: Date,
+) {
+  const rebuild = () => tryRebuildGlobalSnapshot(period, metric, now);
+  const published = (await rebuild()) ?? (await rebuild());
+  if (published) return published;
+  // 连续冲突时只返回一次实时查询，不发布未经校验的缓存，也不无限重试。
+  const live = await computeGlobalSummaries({
+    period,
+    metric,
+    now,
+    limit: LEADERBOARD_SNAPSHOT_LIMIT,
+  });
+  return { snapshot: null, ...live };
 }
 
 /**
@@ -1069,11 +1086,17 @@ async function getGlobalViewerRankSummary(input: {
     // Cost ordering lives in the cached top 100. Look up the viewer directly so
     // ranks 51–100 remain visible even though the board only renders 50 rows.
     // A viewer outside that depth has no standalone row.
-    const { snapshot } = await ensureGlobalSnapshot(
+    const { snapshot, summaries } = await ensureGlobalSnapshot(
       input.period,
       input.metric,
       input.now,
     );
+    if (!snapshot) {
+      const summary = summaries.find(
+        (item) => item.userId === input.viewerUserId,
+      );
+      return summary ? { summary, window } : null;
+    }
     const row = await prisma.leaderboardSnapshotEntry.findUnique({
       where: {
         snapshotId_userId: {
@@ -1106,12 +1129,16 @@ async function getGlobalLeaderboard(input: {
     input.metric,
     now,
   );
-  const entries = await hydrateEntries(summaries, window, input.viewerUserId);
+  const entries = await hydrateEntries(
+    summaries.slice(0, LEADERBOARD_PAGE_LIMIT),
+    window,
+    input.viewerUserId,
+  );
 
   return toDataset({
     scope: "global",
     period: input.period,
-    generatedAt: snapshot.generatedAt,
+    generatedAt: snapshot?.generatedAt ?? now,
     window,
     entries,
   });

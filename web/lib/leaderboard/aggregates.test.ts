@@ -102,6 +102,8 @@ describe("findExistingSessionStartDates", () => {
         lastMessageAt: true,
         activeSeconds: true,
         messageCount: true,
+        outputTokens: true,
+        reasoningTokens: true,
         totalTokens: true,
       },
     });

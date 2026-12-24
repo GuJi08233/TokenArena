@@ -138,6 +138,8 @@ export async function findExistingSessionStartDates(
       lastMessageAt: true,
       activeSeconds: true,
       messageCount: true,
+      outputTokens: true,
+      reasoningTokens: true,
       totalTokens: true,
     },
   });
@@ -158,6 +160,14 @@ export async function ageAllLeaderboardSnapshots(
   now = new Date(),
   immediate = false,
 ) {
+  // 先取得版本行写锁，再让快照失效。即便尚无快照或它已过期，
+  // 在途重建也必须发现这次隔离变更。常规上传和资料更新不参与。
+  if (immediate) {
+    await db.$executeRaw`
+      INSERT INTO "leaderboard_snapshot_version" ("id", "revision") VALUES (1, 1)
+      ON CONFLICT ("id") DO UPDATE SET "revision" = "leaderboard_snapshot_version"."revision" + 1
+    `;
+  }
   const staleLiteral = toUtcTimestampLiteral(
     immediate ? new Date(0) : resolveStaleSnapshotGeneratedAt(now),
   );

@@ -978,6 +978,7 @@ describe("anomaly-triage", () => {
           crossDeviceExactDupCount: 0,
           bucketSlotOutputTokensPerSec: 6_000,
           sessionCount: 1,
+          sessionGenerationMatches: true,
         }),
       ).toBe("extreme_sustained_generation");
     });

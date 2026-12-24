@@ -5,10 +5,12 @@ import { toUtcTimestampLiteral } from "@/lib/sql-timestamp";
 import { withUsageWrite } from "@/lib/usage/write-transaction";
 import { type ModerationJob, Prisma } from "../../generated/prisma/client";
 import {
+  extractUserTelemetryFeatures,
   isReviewPolicyCurrent,
   persistAnomalyReview,
   prepareAnomalyReview,
   reviewInputHash,
+  shouldTriggerAnomalyTriage,
 } from "./anomaly-triage";
 import { loadReviewWindow, type ReviewWindow } from "./window";
 
@@ -20,15 +22,11 @@ export async function claimModerationJob() {
       SELECT "userId","source","statDate" FROM "moderation_job" AS job
       WHERE "availableAt" <= timezone('UTC',now())
         AND ("leaseUntil" IS NULL OR "leaseUntil" <= timezone('UTC',now()))
-        -- 整账号排除时看不到被隔离的替换用量。保留对应任务，账号恢复后再重审。
+        -- 整账号排除时所有窗口都不可见，包括尚未产生过审核记录的新日期。
         AND NOT EXISTS (
           SELECT 1 FROM "leaderboard_exclusion" AS account
-          JOIN "leaderboard_exclusion" AS held ON held."userId" = account."userId"
           WHERE account."userId" = job."userId" AND account.active
             AND account.source IS NULL AND account."windowStart" IS NULL AND account."windowEnd" IS NULL
-            AND held.active AND held."reviewId" IS NOT NULL
-            AND (held.source IS NULL OR held.source = job.source)
-            AND held."windowStart" < job."statDate" + interval '1 day' AND held."windowEnd" >= job."statDate"
         )
       ORDER BY "availableAt","statDate"
       LIMIT 1 FOR UPDATE SKIP LOCKED
@@ -126,6 +124,23 @@ async function recordLegacyReassessment(
   }
 }
 
+// 全天的触发条件可能仅来自已隔离的桶。额外提醒只展示仍在计分、独立触发
+// 审核的证据。复用同一套过滤和去重逻辑，不重复调用模型。
+async function prepareUnheldAlert(job: ModerationJob) {
+  const window = await loadReviewWindow(job, prisma, "unheld");
+  if (!window) return null;
+  const { reason } = shouldTriggerAnomalyTriage(window);
+  if (!reason) return null;
+  const features = await extractUserTelemetryFeatures(job.userId, window);
+  if (!features.windowStart || !features.windowEnd) return null;
+  return {
+    windowStart: new Date(features.windowStart),
+    windowEnd: new Date(features.windowEnd),
+    triggeredReason: reason,
+    features,
+  };
+}
+
 // 校验租约和版本后再落库。旧任务不得消费模型调用期间新上传的数据。
 export async function processModerationJob(job: ModerationJob) {
   const where = jobKey(job);
@@ -135,6 +150,10 @@ export async function processModerationJob(job: ModerationJob) {
     const review = window
       ? await prepareAnomalyReview(job.userId, window, inputHash)
       : null;
+    const unheldAlert =
+      review?.holds.length && review.data.status === "pending_review"
+        ? await prepareUnheldAlert(job)
+        : null;
     const applied = await withUsageWrite(job.userId, async (tx) => {
       if (review && !(await isReviewPolicyCurrent(tx, review.policyHash)))
         return false;
@@ -146,9 +165,24 @@ export async function processModerationJob(job: ModerationJob) {
             })
           ).count;
       if (!claimed) return false;
-      if (review) await persistAnomalyReview(tx, review);
+      if (review) await persistAnomalyReview(tx, review, unheldAlert);
       if (window?.legacyReviewIds?.length && inputHash)
         await recordLegacyReassessment(tx, job, window, inputHash);
+      // 旧版待审没有指纹，不能在消费任务后再次放行旧页面。连同手动归档的
+      // 旧提醒一起标记，防止从归档页对已替换的证据执行隔离。保留原始特征。
+      const day = toUtcTimestampLiteral(job.statDate);
+      await tx.$executeRaw`
+        UPDATE "usage_anomaly_review"
+        SET "featuresJson" = "featuresJson" || '{"superseded":true}'::jsonb,
+            "archivedAt" = COALESCE("archivedAt", timezone('UTC',now())),
+            "updatedAt" = timezone('UTC',now())
+        WHERE "userId" = ${job.userId} AND "inputHash" IS NULL AND "reviewedAt" IS NULL
+          AND status IN ('pending_review', 'shadow')
+          AND (source IS NULL OR source = ${job.source})
+          AND "windowStart" < ${day}::timestamp + interval '1 day'
+          AND "windowEnd" >= ${day}::timestamp
+          AND NOT ("featuresJson" ?| ARRAY['policyHash', 'superseded'])
+      `;
       // 复用旧结论时也要清除其他版本的待审提醒。再次出现时重新审核，
       // 人工结论和手动归档不受影响。
       await tx.usageAnomalyReview.updateMany({

@@ -728,7 +728,10 @@ async function upsertSessions(
       old.lastMessageAt.getTime() !== Date.parse(session.lastMessageAt) ||
       old.activeSeconds !== timing.activeSeconds ||
       old.messageCount !== timing.messageCount ||
-      (usage !== null && old.totalTokens !== usage.totalTokens);
+      (usage !== null &&
+        (old.totalTokens !== usage.totalTokens ||
+          old.outputTokens + old.reasoningTokens !==
+            usage.outputTokens + usage.reasoningTokens));
     if (changed && old) windows.push(old);
     windows.push({ ...session, changed });
   }

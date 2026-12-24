@@ -111,9 +111,10 @@ export async function POST(request: Request, context: RouteContext) {
     } else if (
       existing.featuresJson &&
       typeof existing.featuresJson === "object" &&
-      "policyHash" in existing.featuresJson
+      ("policyHash" in existing.featuresJson ||
+        "superseded" in existing.featuresJson)
     ) {
-      // 新队列已撤回的风险没有复用键，不能从归档页再次执行。旧版审核没有策略哈希。
+      // 已被新证据撤回的记录即便从归档页重新加载，也不能再执行。
       return conflict();
     } else if (
       existing.windowStart &&

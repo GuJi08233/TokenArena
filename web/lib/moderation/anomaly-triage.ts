@@ -83,6 +83,7 @@ export type UserTelemetryFeatures = {
   rawVsMergedActiveSecondsRatio: number;
   hasConcurrentSessions: boolean;
   hasUncoveredGeneration: boolean;
+  sessionGenerationMatches: boolean;
   sampleBuckets: SampleBucketFeature[];
 };
 
@@ -576,6 +577,13 @@ export async function extractUserTelemetryFeatures(
     batchInputTokens,
     batchOutputTokens,
     batchReasoningTokens,
+    // 只凭时间重叠不能判定会话已到齐。分批同步时，要求日内会话的
+    // 标准化生成量能完整解释桶里的生成量，才允许按合计速率硬隔离。
+    sessionGenerationMatches:
+      batchGenerationTokens > 0 &&
+      sessions.every((s) => s.generationTokens !== undefined) &&
+      sessions.reduce((sum, s) => sum + (s.generationTokens ?? 0), 0) ===
+        batchGenerationTokens,
     batchCachedTokens,
     batchCacheCreationTokens,
     sources,
@@ -630,6 +638,7 @@ export function detectHardAutoQuarantineReason(
         | "sessionCount"
         | "hasConcurrentSessions"
         | "hasUncoveredGeneration"
+        | "sessionGenerationMatches"
         | "rawVsMergedActiveSecondsRatio"
       >
     >,
@@ -674,6 +683,7 @@ export function detectHardAutoQuarantineReason(
   if (
     // 会话可能在后续批次送达。缺少会话或存在并行时，不以合计速率直接隔离。
     (features.sessionCount ?? 0) > 0 &&
+    features.sessionGenerationMatches &&
     !features.hasUncoveredGeneration &&
     !features.hasConcurrentSessions &&
     (features.rawVsMergedActiveSecondsRatio ?? 1) <= 1 &&
@@ -911,6 +921,17 @@ export async function prepareAnomalyReview(
   ) {
     return null;
   }
+  // 原隔离和范围外提醒共享整日证据。后者获人工批准时，不能再用
+  // 原隔离上残留的 incomplete 标记反复发起模型重试。
+  if (
+    prior &&
+    heldReviewIds.length &&
+    (await prisma.usageAnomalyReview.findFirst({
+      where: { userId, inputHash, reviewedAt: { not: null } },
+      select: { id: true },
+    }))
+  )
+    return null;
   if (
     await prisma.leaderboardExclusion.findFirst({
       where: {
@@ -1040,6 +1061,12 @@ type PreparedReview = NonNullable<
 export async function persistAnomalyReview(
   tx: Prisma.TransactionClient,
   review: PreparedReview,
+  unheldAlert: {
+    windowStart: Date;
+    windowEnd: Date;
+    triggeredReason: string;
+    features: UserTelemetryFeatures;
+  } | null = null,
 ) {
   const { userId, source, windowStart, windowEnd, shouldExclude, data } =
     review;
@@ -1062,20 +1089,17 @@ export async function persistAnomalyReview(
     },
     orderBy: { updatedAt: "desc" },
   });
-  // 运行期间管理员可能已通过同一批数据。审核与隔离共用用户锁，不能覆盖人工决定。
-  if (
-    candidates.some(
-      (row) =>
-        row.reviewedAt &&
-        row.inputHash === data.inputHash &&
-        (!heldReviewIds.length || heldReviewIds.includes(row.id)),
-    )
-  )
-    return;
-  const reason = `Auto-quarantined (${data.consensusVerdict}): ${data.triggeredReason}`;
   const holds = candidates.filter(
     (row) => row.status === "quarantined" && heldReviewIds.includes(row.id),
   );
+  // 运行期间管理员可能已通过同一批数据，包括原隔离范围外独立待审的部分。
+  // 若旧隔离尚未绑定本轮证据，则仍须更新其依据。
+  const reviewed = candidates.some(
+    (row) => row.reviewedAt && row.inputHash === data.inputHash,
+  );
+  if (reviewed && holds.every((row) => row.inputHash === data.inputHash))
+    return;
+  const reason = `Auto-quarantined (${data.consensusVerdict}): ${data.triggeredReason}`;
   // 既有隔离只能由管理员解除。新证据本身不足以隔离时，单独保留原始依据，
   // 不把新模型的正常结论当作隔离理由，也不递归嵌套每一轮重试。
   let covered = false;
@@ -1084,7 +1108,10 @@ export async function persistAnomalyReview(
     const previous = (held.featuresJson as Prisma.JsonObject)
       ?.retainedQuarantine as Prisma.JsonObject | undefined;
     const retain =
-      !!exclusion?.createdById || !!held.reviewedAt || !shouldExclude;
+      !!exclusion?.createdById ||
+      !!held.reviewedAt ||
+      reviewed ||
+      !shouldExclude;
     const start =
       held.windowStart && (retain || held.windowStart < windowStart)
         ? held.windowStart
@@ -1148,8 +1175,38 @@ export async function persistAnomalyReview(
       );
     }
   }
-  // 人工隔离绝不扩展。新判定还覆盖其他用量时单独建立自动隔离与审批关系。
-  if (holds.length && (!shouldExclude || covered)) return;
+  // 保留原隔离及其审批关系。范围外的待审用量必须仍有可操作的记录，
+  // 否则在无模型或票数不足时，新用量会被标为已隔离，实际却仍在计分。
+  const values = { ...data, windowStart, windowEnd };
+  if (holds.length) {
+    if (reviewed) return;
+    if (covered || (!shouldExclude && !unheldAlert)) {
+      // 重试已得到结论或自动隔离已扩展，撤回上轮为范围外用量建立的待审提醒。
+      const pending = candidates.filter(
+        (row) =>
+          row.status === "pending_review" &&
+          row.inputHash === data.inputHash &&
+          !row.reviewedAt,
+      );
+      if (pending.length) {
+        await tx.usageAnomalyReview.updateMany({
+          where: { id: { in: pending.map((row) => row.id) } },
+          data: { archivedAt: new Date(), inputHash: null },
+        });
+      }
+      return;
+    }
+    if (unheldAlert) {
+      // 用量指纹和模型重试仍绑定整日，人工操作及展示的统计只覆盖范围外用量。
+      values.windowStart = unheldAlert.windowStart;
+      values.windowEnd = unheldAlert.windowEnd;
+      values.triggeredReason = unheldAlert.triggeredReason;
+      values.featuresJson = {
+        ...(data.featuresJson as Prisma.InputJsonObject),
+        ...unheldAlert.features,
+      };
+    }
+  }
   const existing = candidates.find(
     (row) =>
       !row.reviewedAt &&
@@ -1167,7 +1224,6 @@ export async function persistAnomalyReview(
           startOfShanghaiDay(row.windowEnd).getTime() ===
             startOfShanghaiDay(windowStart).getTime())),
   );
-  const values = { ...data, windowStart, windowEnd };
   const saved = existing
     ? await tx.usageAnomalyReview.update({
         where: { id: existing.id },

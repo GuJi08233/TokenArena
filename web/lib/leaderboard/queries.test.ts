@@ -21,6 +21,9 @@ vi.mock("@/lib/pricing/catalog", async (importOriginal) => ({
   getPricingCatalog: mocks.getPricingCatalog,
 }));
 vi.mock("@/lib/prisma", () => ({ prisma: mocks.prisma }));
+vi.mock("./snapshot-version", () => ({
+  readSnapshotVersion: async () => BigInt(0),
+}));
 
 import { getLeaderboardEligibleSourceFilter } from "@/lib/usage/sources";
 import { getLeaderboardPageData } from "./queries";

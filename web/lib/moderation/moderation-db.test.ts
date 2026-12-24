@@ -9,7 +9,11 @@ import {
   vi,
 } from "vitest";
 
-const mocks = vi.hoisted(() => ({ decide: vi.fn(), settings: vi.fn() }));
+const mocks = vi.hoisted(() => ({
+  decide: vi.fn(),
+  settings: vi.fn(),
+  afterCostRead: vi.fn(),
+}));
 vi.mock("@/lib/admin-auth", () => ({
   requireAdminApiSession: async () => ({
     ok: true,
@@ -32,7 +36,19 @@ vi.mock("@/lib/prisma", async () => {
     import("../../generated/prisma/client"),
   ]);
   return {
-    prisma: new PrismaClient({ adapter: new PrismaPg({ connectionString }) }),
+    prisma: new PrismaClient({
+      adapter: new PrismaPg({ connectionString }),
+    }).$extends({
+      query: {
+        leaderboardModelDay: {
+          async groupBy({ args, query }) {
+            const result = await query(args);
+            await mocks.afterCostRead();
+            return result;
+          },
+        },
+      },
+    }),
   };
 });
 
@@ -181,6 +197,7 @@ describe.skipIf(!process.env.VERIFY_DATABASE_URL)(
       await prisma.device.deleteMany({ where: { userId } });
       await prisma.leaderboardUserDay.deleteMany({ where: { userId } });
       await prisma.leaderboardSnapshot.deleteMany({});
+      mocks.afterCostRead.mockReset();
       mocks.settings.mockReset().mockResolvedValue({
         moderation: {
           enabled: true,
@@ -705,7 +722,12 @@ describe.skipIf(!process.env.VERIFY_DATABASE_URL)(
       await upload(
         "first-device",
         [{ ...bucket, outputTokens: 12_000_000 }],
-        [session(bucket.bucketStart, "2026-04-01T10:30:00Z")],
+        [
+          {
+            ...session(bucket.bucketStart, "2026-04-01T10:30:00Z"),
+            outputTokens: 12_000_000,
+          },
+        ],
       );
       await processModerationJob(await ready());
       if (!old.reviewId) throw new Error("Expected a linked exclusion");
@@ -1362,6 +1384,317 @@ describe.skipIf(!process.env.VERIFY_DATABASE_URL)(
       expect(await prisma.leaderboardUserDay.findFirst()).toMatchObject({
         totalTokens: BigInt(500_000_000),
       });
+    });
+
+    it("rejects a pre-migration pending decision after the replacement is processed", async () => {
+      const original = { ...bucket, inputTokens: 52_123_456 };
+      await upload("first-device", [original]);
+      // 模拟升级前尚未绑定输入指纹的待审记录。
+      await prisma.moderationJob.deleteMany({ where: { userId } });
+      const legacy = await prisma.usageAnomalyReview.create({
+        data: {
+          userId,
+          source: bucket.source,
+          windowStart: new Date(bucket.bucketStart),
+          windowEnd: new Date(bucket.bucketStart),
+          status: "pending_review",
+          triggeredReason: "batch_total_tokens_ge_50m",
+          consensusVerdict: "uncertain",
+          votesQuarantine: 0,
+          modelCount: 1,
+          maxQuarantineProb: 0,
+          featuresJson: { batchTotalTokens: original.inputTokens },
+          providerResultsJson: [],
+        },
+      });
+      expect(legacy.inputHash).toBeNull();
+      await upload("first-device", [bucket]);
+      expect((await act(legacy, "quarantine")).status).toBe(409);
+      await processModerationJob(await ready());
+      const response = await act(legacy, "quarantine");
+      const archived = await prisma.usageAnomalyReview.findUniqueOrThrow({
+        where: { id: legacy.id },
+      });
+      expect(archived.archivedAt).not.toBeNull();
+      expect((await act(archived, "quarantine")).status).toBe(409);
+      expect({
+        status: response.status,
+        active: await prisma.leaderboardExclusion.count({
+          where: { active: true },
+        }),
+        eligible: (await prisma.leaderboardUserDay.findFirst())?.totalTokens,
+      }).toEqual({
+        status: 409,
+        active: 0,
+        eligible: BigInt(bucket.inputTokens),
+      });
+    });
+
+    it("reviews a new unheld day when an account returns to the board", async () => {
+      const account = await applyLeaderboardExclusionAndRecompute({
+        userId,
+        reason: "account exclusion",
+        createdById: "other-admin",
+      });
+      await upload("first-device", [hard]);
+      await prisma.moderationJob.updateMany({
+        where: { userId },
+        data: { availableAt: new Date(0) },
+      });
+      expect(await claimModerationJob()).toBeNull();
+      expect(await prisma.moderationJob.count({ where: { userId } })).toBe(1);
+      await revokeLeaderboardExclusionAndRecompute(account.id);
+      await processModerationJob(await ready());
+      const board = await getLeaderboardPageData({
+        metric: "total_tokens",
+        period: "all_time",
+        viewerUserId: userId,
+      });
+      expect({
+        held: await prisma.leaderboardExclusion.count({
+          where: { userId, active: true },
+        }),
+        global: board.global.entries.map((e) => e.totalTokens),
+        following: board.following?.entries.map((e) => e.totalTokens),
+      }).toEqual({ held: 1, global: [], following: [] });
+    });
+
+    it("keeps a separate pending decision for risk outside a manual hold", async () => {
+      mocks.settings.mockResolvedValue({
+        moderation: { enabled: true, mode: "enforce", models: [], minVotes: 1 },
+      });
+      const risk = { ...bucket, inputTokens: 52_123_456 };
+      await upload("first-device", [risk]);
+      await processModerationJob(await ready());
+      const first = await prisma.usageAnomalyReview.findFirstOrThrow();
+      expect((await act(first, "quarantine")).status).toBe(200);
+      const newest = {
+        ...bucket,
+        inputTokens: 58_765_432,
+        bucketStart: "2026-04-01T11:00:00.000Z",
+      };
+      await upload("first-device", [newest]);
+      await processModerationJob(await ready());
+      expect(await prisma.leaderboardUserDay.findFirst()).toMatchObject({
+        totalTokens: BigInt(newest.inputTokens),
+      });
+      const pending = await prisma.usageAnomalyReview.findMany({
+        where: { userId, archivedAt: null, status: "pending_review" },
+      });
+      expect(pending).toMatchObject([
+        {
+          windowStart: new Date(newest.bucketStart),
+          windowEnd: new Date(newest.bucketStart),
+          featuresJson: {
+            batchTotalTokens: newest.inputTokens,
+            bucketCount: 1,
+            windowStart: newest.bucketStart,
+          },
+        },
+      ]);
+      expect((await act(pending[0], "quarantine")).status).toBe(200);
+      expect(await prisma.leaderboardUserDay.count()).toBe(0);
+      const current = await prisma.usageAnomalyReview.findUniqueOrThrow({
+        where: { id: pending[0].id },
+      });
+      expect((await act(current)).status).toBe(200);
+      expect(
+        await prisma.leaderboardExclusion.findMany({ where: { active: true } }),
+      ).toMatchObject([{ reviewId: first.id }]);
+      expect(await prisma.leaderboardUserDay.findFirst()).toMatchObject({
+        totalTokens: BigInt(newest.inputTokens),
+      });
+    });
+
+    it("does not attribute a held bucket's risk to ordinary usage outside it", async () => {
+      mocks.settings.mockResolvedValue({
+        moderation: { enabled: true, mode: "enforce", models: [], minVotes: 1 },
+      });
+      await upload("first-device", [{ ...bucket, inputTokens: 52_123_456 }]);
+      await processModerationJob(await ready());
+      const first = await prisma.usageAnomalyReview.findFirstOrThrow();
+      expect((await act(first, "quarantine")).status).toBe(200);
+      await upload("first-device", [
+        { ...bucket, bucketStart: "2026-04-01T11:00:00.000Z" },
+      ]);
+      await processModerationJob(await ready());
+      expect(
+        await prisma.usageAnomalyReview.findMany({
+          where: { archivedAt: null },
+        }),
+      ).toMatchObject([{ id: first.id, status: "quarantined" }]);
+      expect(await prisma.leaderboardUserDay.findFirst()).toMatchObject({
+        totalTokens: BigInt(bucket.inputTokens),
+      });
+    });
+
+    it.each([
+      "provider",
+      "admin",
+    ])("stops retries after %s clears the extra pending alert", async (resolver) => {
+      await upload("first-device", [hard]);
+      await processModerationJob(await ready());
+      const next = {
+        ...bucket,
+        inputTokens: 58_765_432,
+        bucketStart: "2026-04-01T11:00:00.000Z",
+      };
+      await upload("first-device", [next]);
+      mocks.decide.mockRejectedValueOnce(new Error("outage"));
+      await processModerationJob(await ready());
+      const pending = await prisma.usageAnomalyReview.findFirstOrThrow({
+        where: { status: "pending_review", archivedAt: null },
+      });
+      if (resolver === "admin") {
+        expect((await act(pending)).status).toBe(200);
+        mocks.decide.mockRejectedValue(new Error("still down"));
+      }
+      await processModerationJob(await ready());
+      expect(
+        await prisma.usageAnomalyReview.findMany({
+          where: { archivedAt: null },
+        }),
+      ).toMatchObject([{ status: "quarantined" }]);
+      expect(await prisma.moderationJob.count()).toBe(0);
+      expect(mocks.decide).toHaveBeenCalledTimes(resolver === "admin" ? 1 : 2);
+      expect((await act(pending, "quarantine")).status).toBe(409);
+    });
+
+    it("does not republish quarantined usage when a cost snapshot is being rebuilt", async () => {
+      await upload("first-device", [
+        bucket,
+        { ...bucket, bucketStart: "2026-04-01T11:00:00Z" },
+      ]);
+      const input = { metric: "estimated_cost", period: "all_time" } as const;
+      const initial = await getLeaderboardPageData(input);
+      expect(initial.global.entries[0].totalTokens).toEqual(2_000_000);
+      await prisma.leaderboardSnapshot.updateMany({
+        data: { generatedAt: new Date(Date.now() - 3_600_000) },
+      });
+      // 在读取旧费用之后、写回快照之前提交局部隔离。两次查询都读写真实 PostgreSQL。
+      mocks.afterCostRead.mockImplementationOnce(async () => {
+        await applyLeaderboardExclusionAndRecompute({
+          userId,
+          source: bucket.source,
+          windowStart: new Date(bucket.bucketStart),
+          windowEnd: new Date(bucket.bucketStart),
+          reason: "manual",
+        });
+      });
+      await getLeaderboardPageData(input);
+      expect(await prisma.leaderboardUserDay.findFirst()).toMatchObject({
+        totalTokens: BigInt(1_000_000),
+      });
+      const result = await getLeaderboardPageData({
+        ...input,
+        viewerUserId: userId,
+      });
+      const expected = [[1_000_000, 3]];
+      expect(
+        result.following?.entries.map((e) => [
+          e.totalTokens,
+          e.estimatedCostUsd,
+        ]),
+      ).toEqual(expected);
+      expect(
+        result.global.entries.map((e) => [e.totalTokens, e.estimatedCostUsd]),
+      ).toEqual(expected);
+    });
+
+    it("skips caching a cold board when quarantine and restoration interrupt both attempts", async () => {
+      await upload("first-device", [bucket]);
+      let exclusionId = "";
+      mocks.afterCostRead
+        .mockImplementationOnce(async () => {
+          const exclusion = await applyLeaderboardExclusionAndRecompute({
+            userId,
+            source: bucket.source,
+            windowStart: new Date(bucket.bucketStart),
+            windowEnd: new Date(bucket.bucketStart),
+            reason: "first race",
+          });
+          exclusionId = exclusion.id;
+        })
+        .mockImplementationOnce(async () => {
+          await revokeLeaderboardExclusionAndRecompute(exclusionId);
+        });
+      const result = await getLeaderboardPageData({
+        period: "all_time",
+        metric: "estimated_cost",
+      });
+      expect(result.global.entries).toMatchObject([
+        { totalTokens: bucket.inputTokens, estimatedCostUsd: 3 },
+      ]);
+      expect(await prisma.leaderboardSnapshot.count()).toBe(0);
+      expect(mocks.afterCostRead).toHaveBeenCalledTimes(3);
+    });
+
+    it("rechecks a changed session breakdown even if the total stays fixed", async () => {
+      mocks.settings.mockResolvedValue({
+        moderation: { enabled: true, mode: "enforce", models: [], minVotes: 1 },
+      });
+      const timing = session(bucket.bucketStart, "2026-04-01T10:30:00Z");
+      await upload(
+        "first-device",
+        [{ ...bucket, outputTokens: 10_000_000 }],
+        [{ ...timing, inputTokens: 5_000_000, outputTokens: 5_000_000 }],
+      );
+      const partial = await ready();
+      await upload(
+        "first-device",
+        [],
+        [{ ...timing, outputTokens: 10_000_000 }],
+      );
+      await processModerationJob(partial);
+      expect(await prisma.usageAnomalyReview.count()).toBe(0);
+      await processModerationJob(await ready());
+      expect(await prisma.usageAnomalyReview.findFirst()).toMatchObject({
+        status: "quarantined",
+        featuresJson: { sessionGenerationMatches: true },
+      });
+    });
+
+    it.each([
+      false,
+      true,
+    ])("gives the same decision for parallel sessions in one or two batches (reported generation: %s)", async (reportGeneration) => {
+      mocks.settings.mockResolvedValue({
+        moderation: { enabled: true, mode: "enforce", models: [], minVotes: 1 },
+      });
+      const usage = [
+        { ...bucket, inputTokens: 20_000_000, outputTokens: 10_000_000 },
+      ];
+      const sessions = [1, 2].map((i) => ({
+        ...session(bucket.bucketStart, "2026-04-01T10:30:00Z", `agent-${i}`),
+        ...(reportGeneration ? { outputTokens: 5_000_000 } : {}),
+      }));
+      await upload("first-device", usage, sessions);
+      await processModerationJob(await ready());
+      const combined = await prisma.usageAnomalyReview.findFirstOrThrow();
+      expect(combined.status).toBe("pending_review");
+      expect(await prisma.leaderboardExclusion.count()).toBe(0);
+      await prisma.usageAnomalyReview.delete({ where: { id: combined.id } });
+      await deleteUsageDeviceSnapshot({ userId, deviceId: "first-device" });
+      await upload("first-device", usage, [sessions[0]]);
+      await processModerationJob(await ready());
+      expect(await prisma.usageAnomalyReview.findFirst()).toMatchObject({
+        status: "pending_review",
+        featuresJson: { sessionGenerationMatches: false },
+      });
+      await upload("first-device", [], [sessions[1]]);
+      await processModerationJob(await ready());
+      const result = await prisma.usageAnomalyReview.findFirstOrThrow({
+        where: { archivedAt: null },
+      });
+      expect(result.inputHash).toEqual(combined.inputHash);
+      expect(result.featuresJson).toMatchObject({
+        hasConcurrentSessions: true,
+        sessionGenerationMatches: reportGeneration,
+      });
+      expect(result.status).toBe(combined.status);
+      expect(
+        await prisma.leaderboardExclusion.count({ where: { active: true } }),
+      ).toBe(0);
     });
   },
 );

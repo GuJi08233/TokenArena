@@ -480,6 +480,14 @@ model LeaderboardModelDay {
   @@map("leaderboard_model_day")
 }
 
+/// 隔离或恢复时与日统计一起更新，防止在途重建覆盖缓存失效。
+model LeaderboardSnapshotVersion {
+  id       Int    @id
+  revision BigInt @default(0)
+
+  @@map("leaderboard_snapshot_version")
+}
+
 model LeaderboardSnapshot {
   id          String                     @id @default(cuid())
   period      LeaderboardSnapshotPeriod

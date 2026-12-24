@@ -28,6 +28,7 @@ export type ReviewWindow = {
     firstMessageAt: string;
     lastMessageAt: string;
     activeSeconds: number;
+    generationTokens?: number;
   }[];
   duplicates?: {
     crossDeviceExactDupCount: number;
@@ -70,6 +71,7 @@ export async function loadReviewWindow(
     statDate: Date;
   },
   db: Prisma.TransactionClient = prisma,
+  scope: "day" | "unheld" = "day",
 ): Promise<ReviewWindow | null> {
   if (!isLeaderboardEligibleSource(source)) return null;
   const range = {
@@ -88,8 +90,9 @@ export async function loadReviewWindow(
       (e.windowStart && e.windowStart >= range.lt)
     )
       return false;
-    // 审核必须能看到审核隔离的原始用量。独立排除和整账号排除仍生效。
+    // 全天重审需要看到原始用量。单独判断范围外风险时，所有生效的隔离都要扣除。
     if (
+      scope === "day" &&
       e.reviewId &&
       (e.source === null || e.source === source) &&
       e.windowStart &&
@@ -206,6 +209,8 @@ export async function loadReviewWindow(
         firstMessageAt: true,
         lastMessageAt: true,
         activeSeconds: true,
+        outputTokens: true,
+        reasoningTokens: true,
         totalTokens: true,
         messageCount: true,
       },
@@ -268,6 +273,11 @@ export async function loadReviewWindow(
       firstMessageAt: s.firstMessageAt.toISOString(),
       lastMessageAt: s.lastMessageAt.toISOString(),
       activeSeconds: s.activeSeconds,
+      // 跨日会话的总生成量无法可靠分摊到本日。
+      generationTokens:
+        s.firstMessageAt >= range.gte && s.lastMessageAt <= range.lt
+          ? Number(s.outputTokens + s.reasoningTokens)
+          : undefined,
     };
   });
   const hosts = new Map(
