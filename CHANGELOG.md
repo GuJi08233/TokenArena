@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.42.2](https://github.com/GuJi08233/TokenArena/compare/v0.42.1...v0.42.2) (2026-12-24)
+
+
+### Bug Fixes
+
+* **desktop:** prevent UTF-8 boundary panic on non-ASCII model names ([df16a3c](https://github.com/GuJi08233/TokenArena/commit/df16a3ccd4d2df925c1c46136de48df571e58029))
+
 ## [0.42.1](https://github.com/GuJi08233/TokenArena/compare/v0.42.0...v0.42.1) (2026-12-24)
 
 
