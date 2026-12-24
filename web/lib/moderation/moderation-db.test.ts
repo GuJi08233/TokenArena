@@ -435,11 +435,17 @@ describe.skipIf(!process.env.VERIFY_DATABASE_URL)(
       });
     });
 
-    it("archives an obsolete pending review after corrected data falls below all triggers", async () => {
+    it("archives an obsolete pending review even when corrected data is migrated to another device", async () => {
       await upload("first-device", split);
       mocks.decide.mockRejectedValueOnce(new Error("outage"));
       await processModerationJob(await ready());
-      await upload("first-device", [bucket]);
+      const corrected = [
+        bucket,
+        split[1],
+        { ...bucket, bucketStart: "2026-04-01T11:00:00.000Z" },
+      ];
+      await upload("first-device", corrected);
+      await upload("new-device", corrected);
       await processModerationJob(await ready());
       expect(await prisma.moderationJob.count()).toBe(0);
       expect(await prisma.usageAnomalyReview.findMany()).toMatchObject([
@@ -448,7 +454,7 @@ describe.skipIf(!process.env.VERIFY_DATABASE_URL)(
       expect(mocks.decide).toHaveBeenCalledOnce();
     });
 
-    it("retires a pending review when its last device is deleted after review completion", async () => {
+    it("retires a deleted window and surfaces it again when the same data returns", async () => {
       await upload("first-device", split);
       mocks.settings.mockResolvedValue({
         moderation: { enabled: true, mode: "enforce", models: [], minVotes: 1 },
@@ -460,6 +466,13 @@ describe.skipIf(!process.env.VERIFY_DATABASE_URL)(
       expect(await prisma.usageAnomalyReview.findMany()).toMatchObject([
         { status: "pending_review", archivedAt: expect.any(Date) },
       ]);
+      await upload("first-device", split);
+      await processModerationJob(await ready());
+      expect(
+        await prisma.usageAnomalyReview.count({
+          where: { status: "pending_review", archivedAt: null },
+        }),
+      ).toBe(1);
     });
 
     it("preserves manual approval during a provider retry and later identical uploads", async () => {

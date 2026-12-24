@@ -79,8 +79,10 @@ export async function loadReviewWindow({
     { device: string; winner: string; count: number }
   >();
   const signatures = new Set<string>();
+  const all = new Set<string>();
   const buckets = dedupeCrossDeviceBuckets(raw, (signature, device, winner) => {
     signatures.add(signature);
+    all.add(device);
     const key = JSON.stringify([device, winner]);
     copies.set(key, {
       device,
@@ -99,7 +101,15 @@ export async function loadReviewWindow({
     totalTokens: Number(b.totalTokens),
   }));
   // 大多数普通窗口在这里结束，省去会话和设备查询。
-  if (signatures.size < 3 && !shouldTriggerAnomalyTriage({ buckets }).triggered)
+  if (
+    !shouldTriggerAnomalyTriage({
+      buckets,
+      duplicates: {
+        crossDeviceExactDupCount: signatures.size,
+        crossDeviceExactDupDeviceCount: all.size,
+      },
+    }).triggered
+  )
     return null;
   const [rawSessions, devices] = await Promise.all([
     prisma.usageSession.findMany({
@@ -142,14 +152,12 @@ export async function loadReviewWindow({
   const hosts = new Map(
     devices.map((d) => [d.deviceId, d.hostname.trim().toLowerCase()]),
   );
-  const all = new Set<string>(),
-    same = new Set<string>(),
+  const same = new Set<string>(),
     other = new Set<string>();
   let rows = 0,
     sameRows = 0;
   for (const { device, winner, count } of copies.values()) {
     rows += count;
-    all.add(device);
     if (hosts.get(device) && hosts.get(device) === hosts.get(winner)) {
       same.add(device);
       sameRows += count;

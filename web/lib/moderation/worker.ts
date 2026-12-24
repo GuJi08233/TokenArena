@@ -79,7 +79,8 @@ export async function processModerationJob(job: ModerationJob) {
       if (!claimed) return false;
       if (review) await persistAnomalyReview(tx, review);
       if (!window) {
-        // 更正或删除后已不再触发的窗口退出待审列表，保留历史和人工结论。
+        // 更正或删除后归档旧风险并清除复用键。再次出现时重新审核，
+        // 避免已退出待审列表的记录永久遮住新风险。人工结论和手动归档不受影响。
         await tx.usageAnomalyReview.updateMany({
           where: {
             userId: job.userId,
@@ -91,7 +92,7 @@ export async function processModerationJob(job: ModerationJob) {
             archivedAt: null,
             status: { in: ["shadow", "pending_review"] },
           },
-          data: { archivedAt: new Date() },
+          data: { archivedAt: new Date(), inputHash: null },
         });
       }
       if (review?.incomplete && !review.retryProvider)

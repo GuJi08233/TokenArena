@@ -159,9 +159,13 @@ function generationPeaks(buckets: SampleBucketFeature[]) {
   };
 }
 
-export function shouldTriggerAnomalyTriage(
-  payload: Pick<ReviewWindow, "buckets" | "duplicates">,
-): AnomalyTriageTriggerResult {
+export function shouldTriggerAnomalyTriage(payload: {
+  buckets: ReviewWindow["buckets"];
+  duplicates?: Pick<
+    NonNullable<ReviewWindow["duplicates"]>,
+    "crossDeviceExactDupCount" | "crossDeviceExactDupDeviceCount"
+  >;
+}): AnomalyTriageTriggerResult {
   const buckets = payload.buckets;
   if (buckets.length === 0) {
     return { triggered: false, reason: null };
