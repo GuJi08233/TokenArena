@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.42.3](https://github.com/GuJi08233/TokenArena/compare/v0.42.2...v0.42.3) (2026-12-24)
+
+
+### Bug Fixes
+
+* **web:** 统一 Token 榜与费用榜去重，按时间窗口持久化审核任务 ([#123](https://github.com/GuJi08233/TokenArena/issues/123)) ([bc01105](https://github.com/GuJi08233/TokenArena/commit/bc011055cdcd2f175cb5754bc653e74293ba4f07))
+
 ## [0.42.2](https://github.com/GuJi08233/TokenArena/compare/v0.42.1...v0.42.2) (2026-12-24)
 
 
