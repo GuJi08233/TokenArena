@@ -249,7 +249,7 @@ describe("ApiClient transport", () => {
     ]);
   });
 
-  it("retries HTTP 429 (honoring Retry-After) and HTTP 408 on ingest", async () => {
+  it("retries HTTP 429 and 503 (honoring Retry-After) on ingest", async () => {
     let attempts = 0;
     respond = (res) => {
       attempts++;
@@ -262,20 +262,26 @@ describe("ApiClient transport", () => {
         return;
       }
       if (attempts === 2) {
-        res.writeHead(408, { "content-type": "text/plain" });
-        res.end("request timeout");
+        res.writeHead(503, {
+          "content-type": "text/plain",
+          "retry-after": "0",
+        });
+        res.end("overloaded");
         return;
       }
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ bucketCount: 3, sessionCount: 1 }));
     };
 
-    const client = new ApiClient(baseUrl, "ta_secret", { retryDelayMs: 1 });
+    const client = new ApiClient(baseUrl, "ta_secret", { retryDelayMs: 500 });
+    const startedAt = Date.now();
     await expect(client.ingest(device, [])).resolves.toEqual({
       ingested: 3,
       sessions: 1,
     });
     expect(attempts).toBe(3);
+    // Both 429 and 503 honored Retry-After: 0 instead of sleeping 500ms+.
+    expect(Date.now() - startedAt).toBeLessThan(400);
   });
 
   it("retries transient 429 and 503 responses on deleteDeviceData", async () => {

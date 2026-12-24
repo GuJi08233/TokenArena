@@ -79,8 +79,9 @@ function parseIngest(input: {
 
 describe("ingestRequestSchema bounds", () => {
   it("rejects token counts above the per-field ceiling", () => {
-    expect(INGEST_MAX_TOKEN_COUNT).toBe(500_000_000);
-    expect(INGEST_MAX_SESSION_TOKEN_COUNT).toBe(1_000_000_000_000);
+    expect(INGEST_MAX_TOKEN_COUNT).toBe(1_000_000_000_000);
+    expect(INGEST_MAX_SESSION_TOKEN_COUNT).toBe(10_000_000_000_000);
+    expect(Number.isSafeInteger(INGEST_MAX_TOKEN_COUNT * 5)).toBe(true);
     expect(Number.isSafeInteger(INGEST_MAX_SESSION_TOKEN_COUNT * 5)).toBe(true);
     expect(
       parseIngest({
@@ -147,24 +148,24 @@ describe("ingestRequestSchema bounds", () => {
     ).toBe(false);
   });
 
-  it("rejects physically implausible 30-minute bucket fresh input, output+reasoning, and zero-prompt explosion payloads", () => {
-    // Legitimate heavy cached multi-agent bucket still passes.
+  it("allows heavy swarm/continuous-mode buckets while rejecting runaway ceilings and zero-prompt explosions", () => {
+    // Legitimate heavy cached swarm/continuous-mode bucket (>500M, multi-billion) passes.
     expect(
       parseIngest({
         buckets: [
           ingestBucket({
-            inputTokens: 40_000_000,
-            outputTokens: 3_000_000,
-            reasoningTokens: 1_000_000,
-            cachedTokens: 180_000_000,
-            totalTokens: 224_000_000,
+            inputTokens: 600_000_000,
+            outputTokens: 50_000_000,
+            reasoningTokens: 25_000_000,
+            cachedTokens: 2_500_000_000,
+            totalTokens: 3_175_000_000,
           }),
         ],
       }).success,
     ).toBe(true);
 
     // Legitimate heavy cached multi-agent bucket (>200M cachedTokens across
-    // parallel sessions in one 30-minute window) still passes.
+    // parallel sessions in one 30-minute window, PR #119) passes.
     expect(
       parseIngest({
         buckets: [
@@ -179,22 +180,7 @@ describe("ingestRequestSchema bounds", () => {
       }).success,
     ).toBe(true);
 
-    // Legitimate heavy unsplit-cache input bucket still passes.
-    expect(
-      parseIngest({
-        buckets: [
-          ingestBucket({
-            inputTokens: 180_000_000,
-            outputTokens: 500_000,
-            reasoningTokens: 0,
-            cachedTokens: 0,
-            totalTokens: 180_500_000,
-          }),
-        ],
-      }).success,
-    ).toBe(true);
-
-    // Input above 200M/30min fails.
+    // Input above 1e12/bucket fails.
     expect(
       parseIngest({
         buckets: [
@@ -206,7 +192,7 @@ describe("ingestRequestSchema bounds", () => {
       }).success,
     ).toBe(false);
 
-    // Output above 20M/30min fails.
+    // Output above 1e12/bucket fails.
     expect(
       parseIngest({
         buckets: [
@@ -219,47 +205,48 @@ describe("ingestRequestSchema bounds", () => {
       }).success,
     ).toBe(false);
 
-    // Combined output + reasoning above 20M/30min fails even when each is <= 20M.
+    // Combined output + reasoning above 1e12/bucket fails even when each is <= 1e12.
     expect(
       parseIngest({
         buckets: [
           ingestBucket({
             inputTokens: 100_000,
-            outputTokens: 15_000_000,
-            reasoningTokens: INGEST_MAX_BUCKET_GENERATION_TOKENS - 14_999_999,
-            totalTokens: 20_100_001,
+            outputTokens: 600_000_000_000,
+            reasoningTokens:
+              INGEST_MAX_BUCKET_GENERATION_TOKENS - 599_999_999_999,
+            totalTokens: INGEST_MAX_BUCKET_GENERATION_TOKENS + 100_001,
           }),
         ],
       }).success,
     ).toBe(false);
 
-    // Missing-input bucket below 10M output still passes (providers occasionally omit input_tokens).
+    // Missing-input bucket below 100M output still passes (providers occasionally omit input_tokens).
     expect(
       parseIngest({
         buckets: [
           ingestBucket({
             inputTokens: 0,
-            outputTokens: 1_500_000,
+            outputTokens: 15_000_000,
             reasoningTokens: 0,
             cachedTokens: 0,
             cacheCreationTokens: 0,
-            totalTokens: 1_500_000,
+            totalTokens: 15_000_000,
           }),
         ],
       }).success,
     ).toBe(true);
 
-    // Zero/tiny-prompt >10M output explosion fails (e.g. malformed provider overflow).
+    // Zero/tiny-prompt >100M output explosion fails (e.g. malformed provider overflow).
     expect(
       parseIngest({
         buckets: [
           ingestBucket({
             inputTokens: 250,
-            outputTokens: 12_000_000,
+            outputTokens: 124_000_000,
             reasoningTokens: 0,
             cachedTokens: 0,
             cacheCreationTokens: 0,
-            totalTokens: 12_000_250,
+            totalTokens: 124_000_250,
           }),
         ],
       }).success,

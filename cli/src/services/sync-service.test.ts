@@ -26,14 +26,18 @@ import {
 import { type AllParsersResult, runAllParsers } from "./parser-service";
 import {
   buildUploadBatches,
+  computeInterBatchDelayMs,
   filterValidUploadRecords,
   formatBytes,
   MAX_INGEST_PAYLOAD_BYTES,
   renderProgressBar,
   runSync,
   shouldSyncAchievementsForBatch,
+  TARGET_INGEST_BATCH_BYTES,
   toUploadBuckets,
   toUploadSessions,
+  UPLOAD_BUCKET_BATCH_SIZE,
+  UPLOAD_SESSION_BATCH_SIZE,
 } from "./sync-service";
 
 const syncApi = vi.hoisted(() => ({
@@ -178,14 +182,14 @@ describe("sync-service helpers", () => {
       };
     }
 
-    it("splits a count-bounded batch that exceeds the byte limit", () => {
-      const largeLabel = "x".repeat(5 * 1024 * 1024);
+    it("splits multi-record batches down to the soft target byte budget while keeping single large records under 8MB", () => {
+      const mediumLabel = "x".repeat(350 * 1024);
       const batches = buildUploadBatches(
         device,
         [],
         [
-          createSession("session-a", largeLabel),
-          createSession("session-b", largeLabel),
+          createSession("session-a", mediumLabel),
+          createSession("session-b", mediumLabel),
         ],
       );
 
@@ -199,8 +203,37 @@ describe("sync-service helpers", () => {
           getIngestPayloadSize(device, batch.buckets, batch.sessions, {
             syncAchievements: true,
           }),
-        ).toBeLessThanOrEqual(MAX_INGEST_PAYLOAD_BYTES);
+        ).toBeLessThanOrEqual(TARGET_INGEST_BATCH_BYTES);
       }
+
+      // A single record larger than TARGET_INGEST_BATCH_BYTES but within
+      // MAX_INGEST_PAYLOAD_BYTES (8MB) is still allowed in its own batch.
+      const largeSingleLabel = "x".repeat(2 * 1024 * 1024);
+      const singleBatches = buildUploadBatches(
+        device,
+        [],
+        [createSession("single-large", largeSingleLabel)],
+      );
+      expect(singleBatches).toHaveLength(1);
+      expect(
+        getIngestPayloadSize(
+          device,
+          singleBatches[0].buckets,
+          singleBatches[0].sessions,
+          { syncAchievements: true },
+        ),
+      ).toBeLessThanOrEqual(MAX_INGEST_PAYLOAD_BYTES);
+    });
+
+    it("slices large counts using the gentler client bucket and session batch limits", () => {
+      const sessions = Array.from(
+        { length: UPLOAD_SESSION_BATCH_SIZE + 5 },
+        (_, i) => createSession(`session-${i}`, "proj"),
+      );
+      const batches = buildUploadBatches(device, [], sessions);
+      expect(batches).toHaveLength(2);
+      expect(batches[0].sessions).toHaveLength(UPLOAD_SESSION_BATCH_SIZE);
+      expect(batches[1].sessions).toHaveLength(5);
     });
 
     it("rejects a single record that exceeds the byte limit", () => {
@@ -251,6 +284,17 @@ describe("sync-service helpers", () => {
     });
   });
 
+  describe("computeInterBatchDelayMs", () => {
+    it("steps up pacing gradually for multi-batch uploads", () => {
+      expect(computeInterBatchDelayMs(0)).toBe(0);
+      expect(computeInterBatchDelayMs(1)).toBe(150);
+      expect(computeInterBatchDelayMs(5)).toBe(150);
+      expect(computeInterBatchDelayMs(6)).toBe(300);
+      expect(computeInterBatchDelayMs(20)).toBe(300);
+      expect(computeInterBatchDelayMs(21)).toBe(500);
+    });
+  });
+
   describe("filterValidUploadRecords", () => {
     function makeBucket(
       model: string,
@@ -274,34 +318,35 @@ describe("sync-service helpers", () => {
       };
     }
 
-    it("keeps heavy unsplit-cache inputs and moderate missing-input buckets while skipping physical ceiling violations", () => {
+    it("keeps heavy swarm/continuous-mode buckets (>500M) while skipping runaway ceilings and zero-prompt explosions", () => {
       const nowMs = Date.parse("2026-09-26T09:00:00.000Z");
       const result = filterValidUploadRecords(
         [
-          makeBucket("heavy-input-ok", {
-            inputTokens: 180_000_000,
-            outputTokens: 500_000,
-            totalTokens: 180_500_000,
+          makeBucket("swarm-cached-ok", {
+            inputTokens: 600_000_000,
+            outputTokens: 50_000_000,
+            cachedTokens: 2_500_000_000,
+            totalTokens: 3_150_000_000,
           }),
           makeBucket("missing-input-ok", {
             inputTokens: 0,
-            outputTokens: 1_500_000,
-            totalTokens: 1_500_000,
+            outputTokens: 15_000_000,
+            totalTokens: 15_000_000,
           }),
-          makeBucket("input-over-200m", {
-            inputTokens: 200_000_001,
+          makeBucket("input-over-1t", {
+            inputTokens: 1_000_000_000_001,
             outputTokens: 1_000,
-            totalTokens: 200_001_001,
+            totalTokens: 1_000_000_001_001,
           }),
-          makeBucket("output-over-20m", {
+          makeBucket("output-over-1t", {
             inputTokens: 100_000,
-            outputTokens: 20_000_001,
-            totalTokens: 20_100_001,
+            outputTokens: 1_000_000_000_001,
+            totalTokens: 1_000_000_100_001,
           }),
-          makeBucket("zero-prompt-over-10m", {
+          makeBucket("zero-prompt-over-100m", {
             inputTokens: 250,
-            outputTokens: 12_000_000,
-            totalTokens: 12_000_250,
+            outputTokens: 124_000_000,
+            totalTokens: 124_000_250,
           }),
         ],
         [],
@@ -309,14 +354,14 @@ describe("sync-service helpers", () => {
       );
 
       expect(result.buckets.map((bucket) => bucket.model)).toEqual([
-        "heavy-input-ok",
+        "swarm-cached-ok",
         "missing-input-ok",
       ]);
       expect(result.skippedBuckets).toBe(3);
       expect(result.skippedSessions).toBe(0);
     });
 
-    it("keeps heavy multi-agent cached buckets up to 500M while skipping values above the ceiling", () => {
+    it("keeps heavy multi-agent cached buckets (PR #119) and skips values above the 1e12 ceiling", () => {
       const nowMs = Date.parse("2026-11-18T13:00:00.000Z");
       const result = filterValidUploadRecords(
         [
@@ -328,19 +373,19 @@ describe("sync-service helpers", () => {
             cachedTokens: 400_662_400,
             totalTokens: 412_446_443,
           }),
-          makeBucket("cached-over-500m", {
+          makeBucket("cached-over-1t", {
             bucketStart: "2026-11-18T12:00:00.000Z",
             inputTokens: 100_000,
             outputTokens: 10_000,
-            cachedTokens: 500_000_001,
-            totalTokens: 500_110_001,
+            cachedTokens: 1_000_000_000_001,
+            totalTokens: 1_000_000_110_001,
           }),
-          makeBucket("cache-creation-over-500m", {
+          makeBucket("cache-creation-over-1t", {
             bucketStart: "2026-11-18T12:00:00.000Z",
             inputTokens: 100_000,
             outputTokens: 10_000,
-            cacheCreationTokens: 500_000_001,
-            totalTokens: 500_110_001,
+            cacheCreationTokens: 1_000_000_000_001,
+            totalTokens: 1_000_000_110_001,
           }),
         ],
         [],
@@ -354,7 +399,7 @@ describe("sync-service helpers", () => {
       expect(result.skippedSessions).toBe(0);
     });
 
-    it("keeps >2^31 cached-read sessions while skipping sessions exceeding the session token ceiling", () => {
+    it("keeps multi-billion cached-read sessions while skipping sessions exceeding the 1e13 session token ceiling", () => {
       const nowMs = Date.parse("2026-12-09T09:00:00.000Z");
       const baseSession = {
         source: "codex",
@@ -395,8 +440,8 @@ describe("sync-service helpers", () => {
           {
             ...baseSession,
             sessionHash: "field-over-ceiling",
-            cachedTokens: 1_000_000_000_001,
-            totalTokens: 1_000_000_000_001,
+            cachedTokens: 10_000_000_000_001,
+            totalTokens: 10_000_000_000_001,
             modelUsages: [],
           },
           {
@@ -413,9 +458,9 @@ describe("sync-service helpers", () => {
                 inputTokens: 0,
                 outputTokens: 0,
                 reasoningTokens: 0,
-                cachedTokens: 1_000_000_000_000,
+                cachedTokens: 10_000_000_000_000,
                 cacheCreationTokens: 0,
-                totalTokens: 1_000_000_000_000,
+                totalTokens: 10_000_000_000_000,
               },
               {
                 model: "claude-opus-4-6",
@@ -431,7 +476,7 @@ describe("sync-service helpers", () => {
           {
             ...baseSession,
             sessionHash: "total-over-5x-ceiling",
-            totalTokens: 5_000_000_000_001,
+            totalTokens: 50_000_000_000_001,
             modelUsages: [],
           },
         ],
@@ -1057,20 +1102,26 @@ describe("runSync rebuild safeguards", () => {
   });
 
   it("checkpoints completed batches incrementally so a retry resumes instead of restarting from batch 1", async () => {
-    snapshot.sessions = Array.from({ length: 501 }, (_, index) =>
-      session(index),
+    snapshot.sessions = Array.from(
+      { length: UPLOAD_SESSION_BATCH_SIZE + 1 },
+      (_, index) => session(index),
     );
     rememberSnapshot();
     syncApi.ingest
-      .mockResolvedValueOnce({ ingested: 1, sessions: 500 })
+      .mockResolvedValueOnce({
+        ingested: 1,
+        sessions: UPLOAD_SESSION_BATCH_SIZE,
+      })
       .mockRejectedValueOnce(new Error("upload failed"));
     await expect(
-      runSync(config, { ...options, rebuild: true }),
+      runSync(config, { ...options, rebuild: true, batchDelayMs: 0 }),
     ).rejects.toThrow("upload failed");
-    // Batch 0 (1 bucket + 500 sessions) was checkpointed and pendingResetDeviceId cleared.
+    // Batch 0 (1 bucket + UPLOAD_SESSION_BATCH_SIZE sessions) was checkpointed and pendingResetDeviceId cleared.
     expect(manifest?.pendingResetDeviceId).toBeUndefined();
     expect(Object.keys(manifest?.buckets ?? {})).toHaveLength(1);
-    expect(Object.keys(manifest?.sessions ?? {})).toHaveLength(500);
+    expect(Object.keys(manifest?.sessions ?? {})).toHaveLength(
+      UPLOAD_SESSION_BATCH_SIZE,
+    );
     expect(markSyncSucceeded).not.toHaveBeenCalled();
     expect(markSyncFailed).toHaveBeenCalledWith(
       "manual",
@@ -1081,7 +1132,7 @@ describe("runSync rebuild safeguards", () => {
     // Retry with normal sync uploads ONLY the remaining 1 session without deleting again!
     syncApi.ingest.mockClear();
     syncApi.deleteDeviceData.mockClear();
-    expect(await runSync(config, options)).toEqual({
+    expect(await runSync(config, { ...options, batchDelayMs: 0 })).toEqual({
       buckets: 0,
       sessions: 1,
     });
@@ -1089,7 +1140,9 @@ describe("runSync rebuild safeguards", () => {
     expect(syncApi.ingest.mock.calls.map((call) => call[2].length)).toEqual([
       1,
     ]);
-    expect(Object.keys(manifest?.sessions ?? {})).toHaveLength(501);
+    expect(Object.keys(manifest?.sessions ?? {})).toHaveLength(
+      UPLOAD_SESSION_BATCH_SIZE + 1,
+    );
     expect(markSyncSucceeded).toHaveBeenCalledOnce();
   });
 
@@ -1177,35 +1230,41 @@ describe("runSync rebuild safeguards", () => {
     }
   });
 
-  it("uploads intermediate batches concurrently before syncing achievements on the final batch", async () => {
-    snapshot.buckets = Array.from({ length: 350 }, (_, index) => bucket(index));
+  it("uploads slices sequentially with pacing and syncs achievements only on the final batch", async () => {
+    snapshot.buckets = Array.from(
+      { length: UPLOAD_BUCKET_BATCH_SIZE * 3 + 10 },
+      (_, index) => bucket(index),
+    );
     snapshot.sessions = [];
 
     let inFlight = 0;
     let peakInFlight = 0;
-    const finalBatchStartedWhileInFlight: number[] = [];
+    const syncFlags: Array<boolean | undefined> = [];
+    const batchStarts: number[] = [];
 
     syncApi.ingest.mockImplementation(
       async (_device, batch, _sessions, _onProgress, ingestOpts) => {
-        if (ingestOpts?.syncAchievements) {
-          finalBatchStartedWhileInFlight.push(inFlight);
-        }
+        batchStarts.push(Date.now());
+        syncFlags.push(ingestOpts?.syncAchievements);
         inFlight += 1;
         peakInFlight = Math.max(peakInFlight, inFlight);
-        await new Promise((resolve) => setTimeout(resolve, 15));
+        await new Promise((resolve) => setTimeout(resolve, 5));
         inFlight -= 1;
         return { ingested: batch.length, sessions: 0 };
       },
     );
 
-    const result = await runSync(config, options);
+    const result = await runSync(config, { ...options, batchDelayMs: 15 });
 
-    expect(result).toEqual({ buckets: 350, sessions: 0 });
+    expect(result).toEqual({
+      buckets: UPLOAD_BUCKET_BATCH_SIZE * 3 + 10,
+      sessions: 0,
+    });
     expect(syncApi.ingest).toHaveBeenCalledTimes(4);
-    expect(peakInFlight).toBeGreaterThan(1);
-    // The final batch (syncAchievements: true) must start only after all
-    // intermediate batches have settled.
-    expect(finalBatchStartedWhileInFlight).toEqual([0]);
+    expect(peakInFlight).toBe(1);
+    expect(syncFlags).toEqual([false, false, false, true]);
+    // At least 3 inter-batch pacing gaps elapsed across 4 sequential batches.
+    expect(batchStarts[3] - batchStarts[0]).toBeGreaterThanOrEqual(30);
   });
 
   it("overlaps fetchSettings with runAllParsers on normal syncs", async () => {
@@ -1248,21 +1307,20 @@ describe("runSync rebuild safeguards", () => {
     expect(observedSignal?.aborted).toBe(true);
   });
 
-  it("prioritizes UNAUTHORIZED over transient errors across concurrent batches and preserves Error.cause", async () => {
-    snapshot.buckets = Array.from({ length: 350 }, (_, index) => bucket(index));
+  it("stops subsequent slices on UNAUTHORIZED and preserves Error.cause", async () => {
+    snapshot.buckets = Array.from(
+      { length: UPLOAD_BUCKET_BATCH_SIZE * 3 + 10 },
+      (_, index) => bucket(index),
+    );
     snapshot.sessions = [];
 
-    let callCount = 0;
-    syncApi.ingest.mockImplementation(async () => {
-      const current = ++callCount;
-      if (current === 1) {
-        throw new Error("socket hang up");
-      }
-      await new Promise((resolve) => setTimeout(resolve, 10));
-      throw new Error("UNAUTHORIZED");
-    });
+    syncApi.ingest.mockRejectedValueOnce(new Error("UNAUTHORIZED"));
 
-    const thrown = await runSync(config, options).catch((err: Error) => err);
+    const thrown = await runSync(config, {
+      ...options,
+      batchDelayMs: 0,
+    }).catch((err: Error) => err);
+    expect(syncApi.ingest).toHaveBeenCalledOnce();
     expect(thrown).toBeInstanceOf(Error);
     expect((thrown as Error).message).toContain("Invalid API key");
     expect((thrown as Error & { cause?: Error }).cause?.message).toBe(

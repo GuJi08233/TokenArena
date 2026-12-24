@@ -42,27 +42,47 @@ import {
 import { logger } from "../utils/logger";
 import { type AllParsersResult, runAllParsers } from "./parser-service";
 
-const BATCH_SIZE = 100;
-const SESSION_BATCH_SIZE = 500;
+// Smaller client-side slices (well below the server's 100 buckets / 500
+// sessions / 8 MB hard caps) keep per-request memory, JSON parsing, and DB
+// transaction times gentle on modest VPS instances.
+export const UPLOAD_BUCKET_BATCH_SIZE = 50;
+export const UPLOAD_SESSION_BATCH_SIZE = 100;
+export const TARGET_INGEST_BATCH_BYTES = 512 * 1024;
 // Keep these in sync with web/lib/usage/contracts.ts. The server rejects
 // oversized payloads or out-of-range records before ingesting the batch.
 export const MAX_INGEST_PAYLOAD_BYTES = 8 * 1024 * 1024;
 const INGEST_MIN_TIMESTAMP_MS = Date.UTC(2020, 0, 1);
 const INGEST_FUTURE_TOLERANCE_MS = 15 * 60 * 60 * 1000;
 const INGEST_MAX_SESSION_MODEL_USAGES = 100;
-const INGEST_MAX_SESSION_TOKEN_COUNT = 1_000_000_000_000;
+const INGEST_MAX_SESSION_TOKEN_COUNT = 10_000_000_000_000;
 const INGEST_MAX_SESSION_TOTAL_TOKEN_COUNT = INGEST_MAX_SESSION_TOKEN_COUNT * 5;
-const INGEST_MAX_TOKEN_COUNT = 500_000_000;
-const INGEST_MAX_BUCKET_INPUT_TOKENS = 200_000_000;
-const INGEST_MAX_BUCKET_OUTPUT_TOKENS = 20_000_000;
-const INGEST_MAX_BUCKET_REASONING_TOKENS = 20_000_000;
-const INGEST_MAX_BUCKET_GENERATION_TOKENS = 20_000_000;
-const INGEST_MEGA_GENERATION_THRESHOLD = 10_000_000;
+const INGEST_MAX_TOKEN_COUNT = 1_000_000_000_000;
+const INGEST_MAX_BUCKET_INPUT_TOKENS = 1_000_000_000_000;
+const INGEST_MAX_BUCKET_OUTPUT_TOKENS = 1_000_000_000_000;
+const INGEST_MAX_BUCKET_REASONING_TOKENS = 1_000_000_000_000;
+const INGEST_MAX_BUCKET_GENERATION_TOKENS = 1_000_000_000_000;
+const INGEST_MEGA_GENERATION_THRESHOLD = 100_000_000;
 const INGEST_MIN_PROMPT_FOR_MEGA_GENERATION = 1_000;
-/** Bounded parallelism for intermediate (non-achievement) upload batches. */
-const UPLOAD_CONCURRENCY = 3;
 const PROGRESS_THROTTLE_MS = 50;
 const PROGRESS_BAR_WIDTH = 28;
+
+/**
+ * Progressive delay between consecutive upload slices in a multi-batch sync.
+ * Single-batch incremental syncs never wait; longer backfills gently step up
+ * pacing so the server has breathing room for GC, Postgres checkpoints, and
+ * background tasks.
+ */
+export function computeInterBatchDelayMs(completedBatches: number): number {
+  if (completedBatches <= 0) return 0;
+  if (completedBatches <= 5) return 150;
+  if (completedBatches <= 20) return 300;
+  return 500;
+}
+
+function sleepMs(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes}B`;
@@ -166,6 +186,8 @@ export interface SyncOptions {
   quiet?: boolean;
   rebuild?: boolean;
   captureEntries?: boolean;
+  /** Override progressive inter-batch pacing delay (ms) between upload slices. */
+  batchDelayMs?: number;
   onParsed?: (parsed: AllParsersResult) => void;
   onEvent?: (event: SyncProgressEvent) => void;
 }
@@ -568,15 +590,18 @@ function splitOversizedUploadBatch(
     syncAchievements: false,
   });
 
-  if (payloadSize <= MAX_INGEST_PAYLOAD_BYTES) {
-    return [{ buckets, sessions, sizeBytes: payloadSize }];
-  }
-
   if (buckets.length + sessions.length <= 1) {
+    if (payloadSize <= MAX_INGEST_PAYLOAD_BYTES) {
+      return [{ buckets, sessions, sizeBytes: payloadSize }];
+    }
     throw new SyncFailure(
       `A single usage record exceeds the ${formatBytes(MAX_INGEST_PAYLOAD_BYTES)} ingest payload limit. Reduce the record size before syncing.`,
       "error",
     );
+  }
+
+  if (payloadSize <= TARGET_INGEST_BATCH_BYTES) {
+    return [{ buckets, sessions, sizeBytes: payloadSize }];
   }
 
   // Split the larger dimension first. This keeps bucket-only and
@@ -621,10 +646,13 @@ function planUploadBatches(
   let sessionOffset = 0;
 
   while (bucketOffset < buckets.length || sessionOffset < sessions.length) {
-    const batchBuckets = buckets.slice(bucketOffset, bucketOffset + BATCH_SIZE);
+    const batchBuckets = buckets.slice(
+      bucketOffset,
+      bucketOffset + UPLOAD_BUCKET_BATCH_SIZE,
+    );
     const batchSessions = sessions.slice(
       sessionOffset,
-      sessionOffset + SESSION_BATCH_SIZE,
+      sessionOffset + UPLOAD_SESSION_BATCH_SIZE,
     );
 
     batches.push(
@@ -660,6 +688,7 @@ export async function runSync(
     throws = false,
     rebuild = false,
     captureEntries = false,
+    batchDelayMs,
     onParsed,
     onEvent,
   } = opts;
@@ -855,7 +884,7 @@ export async function runSync(
         skippedParts.push(`${validated.skippedSessions} sessions`);
       }
       logger.warn(
-        `Skipped ${skippedParts.join(" + ")} with invalid or out-of-range timestamps before uploading.`,
+        `Skipped ${skippedParts.join(" + ")} with invalid or out-of-range fields before uploading.`,
       );
     }
     const uploadBuckets = validated.buckets;
@@ -1166,42 +1195,18 @@ export async function runSync(
       }
     };
 
-    // Upload intermediate batches (syncAchievements: false) with bounded
-    // concurrency, then upload the final batch after they all succeed so
-    // achievement synchronization sees the complete snapshot.
-    const intermediateCount = Math.max(0, totalBatches - 1);
-    if (intermediateCount > 0) {
-      let nextIdx = 0;
-      let firstError: unknown = null;
-      let failed = false;
-
-      const worker = async () => {
-        while (!failed) {
-          const batchIdx = nextIdx++;
-          if (batchIdx >= intermediateCount) break;
-          try {
-            await uploadSingleBatch(batchIdx);
-          } catch (error) {
-            const isAuthError =
-              error instanceof Error && error.message === "UNAUTHORIZED";
-            if (!failed || isAuthError) {
-              failed = true;
-              firstError = error;
-            }
-            break;
-          }
-        }
-      };
-
-      const workerCount = Math.min(UPLOAD_CONCURRENCY, intermediateCount);
-      await Promise.all(Array.from({ length: workerCount }, () => worker()));
-      if (failed) {
-        throw firstError;
+    // Upload slices sequentially with gradual inter-batch pacing so large
+    // backfills or swarm bursts do not pile up concurrent payloads or DB locks
+    // on the server. Only the final batch triggers achievement sync.
+    for (let batchIdx = 0; batchIdx < totalBatches; batchIdx++) {
+      await uploadSingleBatch(batchIdx);
+      if (batchIdx < totalBatches - 1) {
+        const delayMs =
+          batchDelayMs !== undefined
+            ? Math.max(0, batchDelayMs)
+            : computeInterBatchDelayMs(batchIdx + 1);
+        await sleepMs(delayMs);
       }
-    }
-
-    if (totalBatches > 0) {
-      await uploadSingleBatch(totalBatches - 1);
     }
 
     if (

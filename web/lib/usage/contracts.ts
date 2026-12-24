@@ -25,56 +25,56 @@ export const INGEST_MAX_PAYLOAD_BYTES = 8 * 1024 * 1024;
 
 /**
  * Ceiling for one reported cached/cache-creation token count in a single
- * 30-minute model bucket. Heavy concurrent multi-agent workflows (e.g. 20+
- * parallel sessions sharing a project) can legitimately accumulate >200M
- * `cachedTokens` in 30 minutes while keeping generation well below 20M;
- * bucket token columns are Postgres `bigint`.
+ * 30-minute model bucket. Continuous/swarm modes with large context windows
+ * and heavy prompt caching can legitimately exceed hundreds of millions of
+ * tokens in a single bucket. Capping at 1e12 keeps `INGEST_MAX_TOKEN_COUNT * 5`
+ * and 100-bucket batch sums strictly inside JS safe integers (`2^53 - 1`)
+ * while still rejecting corrupted/runaway values.
  */
-export const INGEST_MAX_TOKEN_COUNT = 500_000_000;
+export const INGEST_MAX_TOKEN_COUNT = 1_000_000_000_000;
 
 /**
- * Physical ceilings for input and generated tokens in a single 30-minute model
- * bucket on one device. Unsplit-cache proxies and heavy multi-agent sessions
- * can legitimately report up to 200M prompt tokens in `inputTokens`, while
- * even dozens of concurrent agents cannot sustain >20M output+reasoning tokens
- * (>11,100 tok/s) in 30 minutes.
+ * Ceilings for input and generated tokens in a single 30-minute model bucket
+ * on one device. Aligned with `INGEST_MAX_TOKEN_COUNT` (1e12) so multi-agent
+ * swarms, unsplit-cache proxies, and date-only daily-bucket parsers are never
+ * blocked at ingest time; anomalous patterns are evaluated asynchronously by
+ * moderation triage rather than hard-failing uploads.
  */
-export const INGEST_MAX_BUCKET_INPUT_TOKENS = 200_000_000;
-export const INGEST_MAX_BUCKET_OUTPUT_TOKENS = 20_000_000;
-export const INGEST_MAX_BUCKET_REASONING_TOKENS = 20_000_000;
-export const INGEST_MAX_BUCKET_GENERATION_TOKENS = 20_000_000;
+export const INGEST_MAX_BUCKET_INPUT_TOKENS = 1_000_000_000_000;
+export const INGEST_MAX_BUCKET_OUTPUT_TOKENS = 1_000_000_000_000;
+export const INGEST_MAX_BUCKET_REASONING_TOKENS = 1_000_000_000_000;
+export const INGEST_MAX_BUCKET_GENERATION_TOKENS = 1_000_000_000_000;
 
 /**
  * Guard against malformed provider/proxy overflow rows (e.g. input=3,
- * output=124M): providers occasionally omit `input_tokens` on ~1-2M output
- * buckets, whereas generating >10M tokens in a 30-minute bucket requires at
- * least 1,000 total prompt/context tokens.
+ * output=124M): providers occasionally omit `input_tokens` on output-only
+ * buckets, whereas generating >100M tokens in a single bucket with almost zero
+ * prompt/context tokens (<1,000) indicates a broken provider payload.
  */
-export const INGEST_MEGA_GENERATION_THRESHOLD = 10_000_000;
+export const INGEST_MEGA_GENERATION_THRESHOLD = 100_000_000;
 export const INGEST_MIN_PROMPT_FOR_MEGA_GENERATION = 1_000;
 
 /**
  * Ceiling for one reported token count on a session record, which can span
- * multiple hours or days across resumed conversations. Cache-read tokens are
- * re-accumulated every turn, so a long cached session can legitimately exceed
- * the 32-bit range (e.g. >2e9 `cachedTokens`). Capping each component at 1e12
- * leaves wide headroom while keeping `INGEST_MAX_SESSION_TOKEN_COUNT * 5` and
- * 100-entry `modelUsages` sums strictly inside JS safe integers (`2^53 - 1`)
- * and rejecting corrupted/runaway values.
+ * multiple hours or days across continuous/swarm runs and resumed
+ * conversations. Capping each component at 1e13 leaves wide headroom while
+ * keeping `INGEST_MAX_SESSION_TOKEN_COUNT * 5` and 100-entry `modelUsages`
+ * sums strictly inside JS safe integers (`2^53 - 1`) and rejecting
+ * corrupted/runaway values.
  */
-export const INGEST_MAX_SESSION_TOKEN_COUNT = 1_000_000_000_000;
+export const INGEST_MAX_SESSION_TOKEN_COUNT = 10_000_000_000_000;
 
 /** Maximum number of per-model breakdown rows allowed inside one session. */
 export const INGEST_MAX_SESSION_MODEL_USAGES = 100;
 
-/** Maximum reported active generation time for a single session (7 days). */
-export const INGEST_MAX_SESSION_ACTIVE_SECONDS = 7 * 24 * 60 * 60;
+/** Maximum reported active generation time for a single session (30 days). */
+export const INGEST_MAX_SESSION_ACTIVE_SECONDS = 30 * 24 * 60 * 60;
 
 /** Maximum reported wall-clock span for a single session (365 days). */
 export const INGEST_MAX_SESSION_DURATION_SECONDS = 365 * 24 * 60 * 60;
 
 /** Maximum normalized message count stored for a single session. */
-export const INGEST_MAX_SESSION_MESSAGE_COUNT = 100_000;
+export const INGEST_MAX_SESSION_MESSAGE_COUNT = 1_000_000;
 
 /** Baseline message allowance for 0-second/date-only sessions before duration scaling. */
 export const INGEST_BASE_SESSION_MESSAGE_ALLOWANCE = 1_000;

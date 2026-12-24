@@ -53,6 +53,11 @@ import {
 } from "@/lib/rate-limit";
 import { INGEST_MAX_PAYLOAD_BYTES } from "@/lib/usage/contracts";
 import { UsageDeviceLimitError } from "@/lib/usage/ingest";
+import {
+  INGEST_OVERLOADED_RETRY_AFTER_SECONDS,
+  ingestConcurrencyGate,
+  resetIngestConcurrencyGate,
+} from "@/lib/usage/ingest-concurrency";
 
 function ingestRequest(body: Record<string, unknown>) {
   return new Request("https://example.com/api/usage/ingest", {
@@ -94,6 +99,7 @@ describe("usage ingest route", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     resetRateLimiters();
+    resetIngestConcurrencyGate();
     mocks.findUsageApiKeyByRaw.mockResolvedValue({
       id: "key-1",
       userId: "user-1",
@@ -352,5 +358,27 @@ describe("usage ingest route", () => {
     await expect(blocked.json()).resolves.toMatchObject({
       error: "RATE_LIMITED",
     });
+  });
+
+  it("returns 503 with Retry-After when the ingest concurrency gate is overloaded", async () => {
+    const acquireSpy = vi
+      .spyOn(ingestConcurrencyGate, "acquire")
+      .mockResolvedValueOnce({ acquired: false, reason: "overloaded" });
+
+    try {
+      const response = await POST(ingestRequest({ syncAchievements: false }));
+
+      expect(response.status).toBe(503);
+      expect(response.headers.get("retry-after")).toBe(
+        String(INGEST_OVERLOADED_RETRY_AFTER_SECONDS),
+      );
+      await expect(response.json()).resolves.toEqual({
+        error: "INGEST_OVERLOADED",
+        retryAfterSeconds: INGEST_OVERLOADED_RETRY_AFTER_SECONDS,
+      });
+      expect(mocks.ingestUsagePayload).not.toHaveBeenCalled();
+    } finally {
+      acquireSpy.mockRestore();
+    }
   });
 });

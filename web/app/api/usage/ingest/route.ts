@@ -20,6 +20,10 @@ import {
   ingestUsagePayload,
   UsageDeviceLimitError,
 } from "@/lib/usage/ingest";
+import {
+  INGEST_OVERLOADED_RETRY_AFTER_SECONDS,
+  ingestConcurrencyGate,
+} from "@/lib/usage/ingest-concurrency";
 
 async function getAuthenticatedApiKey(request: Request) {
   const rawKey = extractBearerToken(request);
@@ -43,66 +47,99 @@ export async function POST(request: Request) {
     return createRateLimitResponse(rateLimit);
   }
 
-  const body = await readJsonBody(request, INGEST_MAX_PAYLOAD_BYTES);
-  if (body.tooLarge) {
-    return NextResponse.json(
-      {
-        error: "PAYLOAD_TOO_LARGE",
-        maxBytes: INGEST_MAX_PAYLOAD_BYTES,
-      },
-      { status: 413 },
-    );
-  }
-
-  const parsed = ingestRequestSchema.safeParse(body.value);
-
-  if (!parsed.success) {
-    return NextResponse.json(
-      {
-        error: "INVALID_PAYLOAD",
-        issues: parsed.error.flatten(),
-      },
-      { status: 400 },
-    );
-  }
-
-  let result: Awaited<ReturnType<typeof ingestUsagePayload>>;
-  try {
-    result = await ingestUsagePayload({
-      userId: apiKey.userId,
-      apiKeyId: apiKey.id,
-      payload: parsed.data,
-    });
-  } catch (error) {
-    if (error instanceof UsageDeviceLimitError) {
+  const slot = await ingestConcurrencyGate.acquire(
+    apiKey.userId,
+    request.signal,
+  );
+  if (!slot.acquired) {
+    if (slot.reason === "aborted") {
       return NextResponse.json(
-        {
-          error: "DEVICE_LIMIT_REACHED",
-          maxDevices: error.limit,
-        },
-        { status: 409 },
+        { error: "REQUEST_ABORTED" },
+        { status: 499, headers: { "Cache-Control": "no-store" } },
       );
     }
 
-    throw error;
+    return NextResponse.json(
+      {
+        error: "INGEST_OVERLOADED",
+        retryAfterSeconds: INGEST_OVERLOADED_RETRY_AFTER_SECONDS,
+      },
+      {
+        status: 503,
+        headers: {
+          "Retry-After": String(INGEST_OVERLOADED_RETRY_AFTER_SECONDS),
+          "Cache-Control": "no-store",
+        },
+      },
+    );
+  }
+
+  let parsedData: ReturnType<typeof ingestRequestSchema.parse>;
+  let result: Awaited<ReturnType<typeof ingestUsagePayload>>;
+  try {
+    const body = await readJsonBody(request, INGEST_MAX_PAYLOAD_BYTES);
+    if (body.tooLarge) {
+      return NextResponse.json(
+        {
+          error: "PAYLOAD_TOO_LARGE",
+          maxBytes: INGEST_MAX_PAYLOAD_BYTES,
+        },
+        { status: 413 },
+      );
+    }
+
+    const parsed = ingestRequestSchema.safeParse(body.value);
+
+    if (!parsed.success) {
+      return NextResponse.json(
+        {
+          error: "INVALID_PAYLOAD",
+          issues: parsed.error.flatten(),
+        },
+        { status: 400 },
+      );
+    }
+
+    parsedData = parsed.data;
+    try {
+      result = await ingestUsagePayload({
+        userId: apiKey.userId,
+        apiKeyId: apiKey.id,
+        payload: parsedData,
+      });
+    } catch (error) {
+      if (error instanceof UsageDeviceLimitError) {
+        return NextResponse.json(
+          {
+            error: "DEVICE_LIMIT_REACHED",
+            maxDevices: error.limit,
+          },
+          { status: 409 },
+        );
+      }
+
+      throw error;
+    }
+  } finally {
+    slot.release();
   }
 
   const { affectedDates, ...responseBody } = result;
 
   // The upload has committed; the award pass behind it runs after the
   // response, so its failure cannot make the CLI re-send the batch.
-  if (parsed.data.syncAchievements && affectedDates.length > 0) {
+  if (parsedData.syncAchievements && affectedDates.length > 0) {
     after(() => synchronizeAchievementsInBackground(apiKey.userId, "ingest"));
   }
 
-  if (parsed.data.buckets.length > 0 || parsed.data.sessions.length > 0) {
+  if (parsedData.buckets.length > 0 || parsedData.sessions.length > 0) {
     after(async () => {
       const tasks: Promise<unknown>[] = [
-        resolveIngestModelsInBackground(parsed.data),
+        resolveIngestModelsInBackground(parsedData),
       ];
-      if (parsed.data.buckets.length > 0) {
+      if (parsedData.buckets.length > 0) {
         tasks.push(
-          evaluateIngestAnomalyInBackground(apiKey.userId, parsed.data),
+          evaluateIngestAnomalyInBackground(apiKey.userId, parsedData),
         );
       }
       await Promise.allSettled(tasks);

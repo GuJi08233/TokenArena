@@ -167,7 +167,7 @@ function httpError(
     `HTTP ${statusCode}: ${sanitizeServerText(data)}`,
   ) as HttpStatusError;
   err.statusCode = statusCode;
-  if (statusCode === 429) {
+  if (statusCode === 429 || statusCode === 503) {
     err.retryAfterMs = parseRetryAfterMs(retryAfterHeader);
   }
   return err;
@@ -203,7 +203,10 @@ function computeRetryDelayMs(
   baseDelayMs: number,
 ): number {
   const httpErr = err as HttpStatusError;
-  if (httpErr.statusCode === 429 && httpErr.retryAfterMs !== undefined) {
+  if (
+    (httpErr.statusCode === 429 || httpErr.statusCode === 503) &&
+    httpErr.retryAfterMs !== undefined
+  ) {
     const base = Math.min(MAX_RETRY_AFTER_MS, httpErr.retryAfterMs);
     const jitter =
       base > 0
