@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.42.1](https://github.com/GuJi08233/TokenArena/compare/v0.42.0...v0.42.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* **web:** patch container Alpine and transitive npm vulnerabilities ([3e8acb8](https://github.com/GuJi08233/TokenArena/commit/3e8acb8ce963258bcd6bc00810859fa031f87822))
+
 ## [0.42.0](https://github.com/GuJi08233/TokenArena/compare/v0.41.1...v0.42.0) (2026-12-24)
 
 
