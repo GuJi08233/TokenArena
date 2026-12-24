@@ -25,9 +25,12 @@ export const INGEST_MAX_PAYLOAD_BYTES = 8 * 1024 * 1024;
 
 /**
  * Ceiling for one reported cached/cache-creation token count in a single
- * 30-minute model bucket.
+ * 30-minute model bucket. Heavy concurrent multi-agent workflows (e.g. 20+
+ * parallel sessions sharing a project) can legitimately accumulate >200M
+ * `cachedTokens` in 30 minutes while keeping generation well below 20M;
+ * bucket token columns are Postgres `bigint`.
  */
-export const INGEST_MAX_TOKEN_COUNT = 200_000_000;
+export const INGEST_MAX_TOKEN_COUNT = 500_000_000;
 
 /**
  * Physical ceilings for input and generated tokens in a single 30-minute model

@@ -316,6 +316,44 @@ describe("sync-service helpers", () => {
       expect(result.skippedSessions).toBe(0);
     });
 
+    it("keeps heavy multi-agent cached buckets up to 500M while skipping values above the ceiling", () => {
+      const nowMs = Date.parse("2026-11-18T13:00:00.000Z");
+      const result = filterValidUploadRecords(
+        [
+          makeBucket("multi-agent-cached-ok", {
+            bucketStart: "2026-11-18T12:00:00.000Z",
+            inputTokens: 11_177_740,
+            outputTokens: 295_486,
+            reasoningTokens: 310_817,
+            cachedTokens: 400_662_400,
+            totalTokens: 412_446_443,
+          }),
+          makeBucket("cached-over-500m", {
+            bucketStart: "2026-11-18T12:00:00.000Z",
+            inputTokens: 100_000,
+            outputTokens: 10_000,
+            cachedTokens: 500_000_001,
+            totalTokens: 500_110_001,
+          }),
+          makeBucket("cache-creation-over-500m", {
+            bucketStart: "2026-11-18T12:00:00.000Z",
+            inputTokens: 100_000,
+            outputTokens: 10_000,
+            cacheCreationTokens: 500_000_001,
+            totalTokens: 500_110_001,
+          }),
+        ],
+        [],
+        nowMs,
+      );
+
+      expect(result.buckets.map((bucket) => bucket.model)).toEqual([
+        "multi-agent-cached-ok",
+      ]);
+      expect(result.skippedBuckets).toBe(2);
+      expect(result.skippedSessions).toBe(0);
+    });
+
     it("keeps >2^31 cached-read sessions while skipping sessions exceeding the session token ceiling", () => {
       const nowMs = Date.parse("2026-12-09T09:00:00.000Z");
       const baseSession = {
