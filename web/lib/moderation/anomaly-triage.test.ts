@@ -21,7 +21,8 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("@/lib/system-settings", () => ({
-  getRuntimeSettings: mocks.getRuntimeSettings,
+  readModerationSettings: async () =>
+    (await mocks.getRuntimeSettings()).moderation,
 }));
 
 vi.mock("./decision-client", () => ({
@@ -44,15 +45,35 @@ vi.mock("@/lib/prisma", () => ({
   prisma: mocks.prisma,
 }));
 
+import type { ingestRequestSchema } from "@/lib/usage/contracts";
+import type { Prisma } from "../../generated/prisma/client";
 import {
   detectHardAutoQuarantineReason,
-  evaluateIngestAnomalyInBackground,
   extractUserTelemetryFeatures,
-  type IngestAnomalyPayload,
+  persistAnomalyReview,
+  prepareAnomalyReview,
   resolveReviewStatus,
   shouldAutoArchiveNewReview,
   shouldTriggerAnomalyTriage,
 } from "./anomaly-triage";
+
+type IngestAnomalyPayload = ReturnType<typeof ingestRequestSchema.parse>;
+
+async function evaluateWindow(
+  userId: string,
+  payload: IngestAnomalyPayload,
+  heldReviewIds: string[] = [],
+) {
+  const review = await prepareAnomalyReview(userId, {
+    ...payload,
+    holds: heldReviewIds.map((reviewId) => ({ reviewId, createdById: null })),
+  });
+  if (review)
+    await persistAnomalyReview(
+      mocks.prisma as unknown as Prisma.TransactionClient,
+      review,
+    );
+}
 
 function makeBucket(
   overrides: Partial<IngestAnomalyPayload["buckets"][number]> = {},
@@ -91,12 +112,16 @@ function makePayload(
 
 describe("anomaly-triage", () => {
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
     mocks.prisma.$queryRaw
       .mockResolvedValueOnce([{ accountAgeDays: 45, existingDeviceCount: 2 }])
-      .mockResolvedValueOnce([{ dailyTotal: BigInt(1_000_000) }])
-      .mockResolvedValueOnce([{ cnt: BigInt(12) }])
-      .mockResolvedValueOnce([{ cnt: BigInt(0) }]);
+      .mockResolvedValueOnce([
+        {
+          statDate: new Date("2026-03-30T16:00:00.000Z"),
+          dailyTotal: BigInt(1_000_000),
+        },
+      ])
+      .mockResolvedValueOnce([{ cnt: BigInt(12) }]);
     mocks.prisma.leaderboardExclusion.findFirst.mockResolvedValue(null);
     mocks.prisma.usageAnomalyReview.count.mockResolvedValue(0);
     mocks.prisma.usageAnomalyReview.findFirst.mockResolvedValue(null);
@@ -177,6 +202,18 @@ describe("anomaly-triage", () => {
       expect(result.reason).toContain("zero_input_high_output_ge_3");
     });
 
+    it("combines parallel projects in rolling half-hour and hour windows", () => {
+      const buckets = [0, 15, 30, 45].map((offset) =>
+        makeBucket({
+          outputTokens: 2_500_000,
+          bucketStart: new Date(Date.UTC(2026, 3, 1, 10, offset)).toISOString(),
+        }),
+      );
+      expect(shouldTriggerAnomalyTriage({ buckets }).reason).toBe(
+        "slot_generation_tokens_ge_5m,hour_generation_tokens_ge_10m",
+      );
+    });
+
     it("triggers when bucketCount >= 30", () => {
       const buckets = Array.from({ length: 30 }, (_, idx) =>
         makeBucket({
@@ -241,9 +278,11 @@ describe("anomaly-triage", () => {
           { accountAgeDays: 1.2, existingDeviceCount: 1 },
         ])
         .mockResolvedValueOnce(
-          Array.from({ length: 15 }, () => ({ dailyTotal: BigInt(500_000) })),
+          Array.from({ length: 15 }, () => ({
+            statDate: new Date("2026-03-30T16:00:00.000Z"),
+            dailyTotal: BigInt(500_000),
+          })),
         )
-        .mockResolvedValueOnce([{ cnt: BigInt(0) }])
         .mockResolvedValueOnce([{ cnt: BigInt(0) }]);
 
       const payload = makePayload({
@@ -278,9 +317,13 @@ describe("anomaly-triage", () => {
       mocks.prisma.$queryRaw.mockReset();
       mocks.prisma.$queryRaw
         .mockResolvedValueOnce([{ accountAgeDays: 30, existingDeviceCount: 1 }])
-        .mockResolvedValueOnce([{ dailyTotal: BigInt(5_000_000) }])
-        .mockResolvedValueOnce([{ cnt: BigInt(20) }])
-        .mockResolvedValueOnce([{ cnt: BigInt(0) }]);
+        .mockResolvedValueOnce([
+          {
+            statDate: new Date("2026-03-30T16:00:00.000Z"),
+            dailyTotal: BigInt(5_000_000),
+          },
+        ])
+        .mockResolvedValueOnce([{ cnt: BigInt(20) }]);
 
       const payload = makePayload({
         buckets: [
@@ -323,9 +366,13 @@ describe("anomaly-triage", () => {
         .mockResolvedValueOnce([
           { accountAgeDays: 173, existingDeviceCount: 3 },
         ])
-        .mockResolvedValueOnce([{ dailyTotal: BigInt(319_722_108) }])
-        .mockResolvedValueOnce([{ cnt: BigInt(262) }])
-        .mockResolvedValueOnce([{ cnt: BigInt(0) }]);
+        .mockResolvedValueOnce([
+          {
+            statDate: new Date("2026-03-30T16:00:00.000Z"),
+            dailyTotal: BigInt(319_722_108),
+          },
+        ])
+        .mockResolvedValueOnce([{ cnt: BigInt(262) }]);
 
       const payload = makePayload({
         buckets: [
@@ -357,94 +404,40 @@ describe("anomaly-triage", () => {
       expect(features.identicalBucketValueRatio).toBe(0);
     });
 
-    it("scopes prior-history exclusion to current device/source and captures rich cross-device dup metadata", async () => {
-      mocks.prisma.$queryRaw.mockReset();
+    it("compares the reviewed day with the preceding 7, 14 and 30 eligible days without sending device identifiers", async () => {
       mocks.prisma.$queryRaw
-        .mockResolvedValueOnce([
-          { accountAgeDays: 5.98, existingDeviceCount: 12 },
-        ])
-        .mockResolvedValueOnce([
-          { dailyTotal: BigInt(300_000_000) },
-          { dailyTotal: BigInt(280_000_000) },
-          { dailyTotal: BigInt(310_000_000) },
-          { dailyTotal: BigInt(295_000_000) },
-          { dailyTotal: BigInt(305_000_000) },
-        ])
-        .mockResolvedValueOnce([{ cnt: BigInt(1154) }])
-        .mockResolvedValueOnce([
-          {
-            cnt: BigInt(46),
-            distinctBucketCount: BigInt(46),
-            distinctDeviceCount: BigInt(1),
-            sameHostnameRowCount: BigInt(46),
-            sameHostnameDeviceCount: BigInt(1),
-            otherHostnameDeviceCount: BigInt(0),
-          },
-        ]);
-
-      const payload = makePayload({
-        device: {
-          deviceId: "c82d56c5-88b6-4908-ab92-a4fd6e622e62",
-          hostname: "localhost",
-        },
-        buckets: [
-          makeBucket({
-            source: "dsh",
-            model: "gpt-6-luna",
-            bucketStart: "2026-11-14T17:30:00.000Z",
-            inputTokens: 396,
-            outputTokens: 12_932,
-            cachedTokens: 80_223_194,
-            cacheCreationTokens: 60_879,
-            totalTokens: 80_297_401,
-          }),
-          makeBucket({
-            source: "dsh",
-            model: "gpt-6-luna",
-            bucketStart: "2026-12-10T15:00:00.000Z",
-            inputTokens: 321,
-            outputTokens: 16_409,
-            cachedTokens: 72_874_568,
-            cacheCreationTokens: 101_875,
-            totalTokens: 72_993_173,
-          }),
-        ],
-      });
-
+        .mockReset()
+        .mockResolvedValueOnce([{ accountAgeDays: 45, existingDeviceCount: 3 }])
+        .mockResolvedValueOnce(
+          [1, 10, 21].map((day) => ({
+            statDate: new Date(
+              Date.parse("2026-03-31T16:00:00Z") - day * 86_400_000,
+            ),
+            dailyTotal: BigInt(day * 100),
+          })),
+        )
+        .mockResolvedValueOnce([{ cnt: BigInt(20) }]);
       const features = await extractUserTelemetryFeatures(
-        "user-rina",
-        payload,
-        new Date("2026-12-11T08:20:16.000Z"),
+        "user",
+        makePayload(),
+        new Date("2026-12-10T00:00:00Z"),
       );
-
-      // History queries must scope window exclusion to the current device + source
-      // so wide backfills do not wipe out prior normal activity on other tools/devices.
-      const dailyQuery = mocks.prisma.$queryRaw.mock.calls[1]?.[0] as {
-        sql: string;
-      };
-      const normalQuery = mocks.prisma.$queryRaw.mock.calls[2]?.[0] as {
-        sql: string;
-      };
-      expect(dailyQuery.sql).toContain('b."deviceId" =');
-      expect(dailyQuery.sql).toContain('b."source" IN');
-      expect(normalQuery.sql).toContain('b."deviceId" =');
-      expect(normalQuery.sql).toContain('b."source" IN');
-
-      expect(features.deviceId).toBe("c82d56c5-88b6-4908-ab92-a4fd6e622e62");
-      expect(features.deviceHostname).toBe("localhost");
-      expect(features.prev14dActiveDays).toBe(5);
-      expect(features.otherRecentNormalBucketCount).toBe(1154);
-      expect(features.crossDeviceExactDupCount).toBe(46);
-      expect(features.crossDeviceExactDupRowCount).toBe(46);
-      expect(features.crossDeviceExactDupDeviceCount).toBe(1);
-      expect(features.crossDeviceExactDupSameHostnameCount).toBe(46);
-      expect(features.crossDeviceExactDupSameHostnameDeviceCount).toBe(1);
-      expect(features.crossDeviceExactDupOtherHostnameDeviceCount).toBe(0);
+      expect(features).toMatchObject({
+        prev7dTotalTokens: 100,
+        prev14dDailyMedianTokens: 550,
+        prev30dDailyMedianTokens: 1000,
+        prev30dActiveDays: 3,
+      });
+      expect(features).not.toHaveProperty("deviceId");
+      expect(features).not.toHaveProperty("deviceHostname");
+      expect(mocks.prisma.$queryRaw.mock.calls[1][0].values).toContain(
+        "2026-03-31T16:00:00.000Z",
+      );
     });
   });
 
-  describe("evaluateIngestAnomalyInBackground", () => {
-    it("does nothing when moderation is disabled", async () => {
+  describe("evaluateWindow", () => {
+    it("does not escalate volume alone when moderation is disabled", async () => {
       mocks.getRuntimeSettings.mockResolvedValue({
         moderation: {
           enabled: false,
@@ -457,7 +450,7 @@ describe("anomaly-triage", () => {
         },
       });
 
-      await evaluateIngestAnomalyInBackground(
+      await evaluateWindow(
         "user-1",
         makePayload({
           buckets: [makeBucket({ totalTokens: 80_000_000 })],
@@ -488,7 +481,7 @@ describe("anomaly-triage", () => {
         results: [],
       });
 
-      await evaluateIngestAnomalyInBackground(
+      await evaluateWindow(
         "user-1",
         makePayload({
           buckets: [makeBucket({ totalTokens: 60_000_000 })],
@@ -531,7 +524,7 @@ describe("anomaly-triage", () => {
         results: [],
       });
 
-      await evaluateIngestAnomalyInBackground(
+      await evaluateWindow(
         "user-1",
         makePayload({
           buckets: [
@@ -557,32 +550,84 @@ describe("anomaly-triage", () => {
           }),
         }),
       );
-      expect(mocks.applyLeaderboardExclusionAndRecompute).toHaveBeenCalledWith({
-        userId: "user-1",
-        source: "codex",
-        windowStart: new Date("2026-04-01T10:00:00.000Z"),
-        windowEnd: new Date("2026-04-01T10:30:00.000Z"),
-        reason: expect.stringContaining("Auto-quarantined"),
-        reviewId: "review-1",
-        createdById: null,
-      });
+      expect(mocks.applyLeaderboardExclusionAndRecompute).toHaveBeenCalledWith(
+        {
+          userId: "user-1",
+          source: "codex",
+          windowStart: new Date("2026-04-01T10:00:00.000Z"),
+          windowEnd: new Date("2026-04-01T10:30:00.000Z"),
+          reason: expect.stringContaining("Auto-quarantined"),
+          reviewId: "review-1",
+          createdById: null,
+        },
+        mocks.prisma,
+      );
     });
 
-    it("swallows errors so ingest background execution never throws", async () => {
-      const errorSpy = vi
-        .spyOn(console, "error")
-        .mockImplementation(() => undefined);
+    it("propagates infrastructure failures to the durable worker", async () => {
       mocks.getRuntimeSettings.mockRejectedValue(new Error("DB down"));
-
       await expect(
-        evaluateIngestAnomalyInBackground(
-          "user-1",
+        evaluateWindow(
+          "user",
           makePayload({ buckets: [makeBucket({ totalTokens: 60_000_000 })] }),
         ),
-      ).resolves.toBeUndefined();
+      ).rejects.toThrow("DB down");
+    });
 
-      expect(errorSpy).toHaveBeenCalled();
-      errorSpy.mockRestore();
+    it.each([
+      [false, "enforce", "shadow"],
+      [true, "shadow", "shadow"],
+      [true, "enforce", "quarantined"],
+    ])("runs local rules without credentials (enabled %s, mode %s)", async (enabled, mode, status) => {
+      mocks.getRuntimeSettings.mockResolvedValue({
+        moderation: {
+          enabled,
+          mode,
+          apiBaseUrl: "",
+          apiKey: "",
+          models: [],
+          minVotes: 1,
+        },
+      });
+      await evaluateWindow(
+        "user",
+        makePayload({
+          buckets: [
+            makeBucket({
+              inputTokens: 0,
+              outputTokens: 0,
+              cachedTokens: 500_000_000,
+              totalTokens: 500_000_000,
+            }),
+          ],
+        }),
+      );
+      expect(mocks.evaluateWithDecisionModels).not.toHaveBeenCalled();
+      expect(mocks.prisma.usageAnomalyReview.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({
+          status,
+          triggeredReason: expect.stringContaining("massive_zero_output_cache"),
+          modelCount: 0,
+        }),
+      });
+      expect(mocks.applyLeaderboardExclusionAndRecompute).toHaveBeenCalledTimes(
+        status === "quarantined" ? 1 : 0,
+      );
+    });
+
+    it("leaves uncertain local findings for people when credentials are absent", async () => {
+      mocks.getRuntimeSettings.mockResolvedValue({
+        moderation: { enabled: true, mode: "enforce", models: [], minVotes: 1 },
+      });
+      const review = await prepareAnomalyReview(
+        "user",
+        makePayload({ buckets: [makeBucket({ outputTokens: 5_000_000 })] }),
+      );
+      expect(review).toMatchObject({
+        shouldExclude: false,
+        incomplete: false,
+        data: { status: "pending_review", consensusVerdict: "uncertain" },
+      });
     });
 
     it("auto-archives clearly benign approved and low-risk shadow reviews on creation", () => {
@@ -635,6 +680,21 @@ describe("anomaly-triage", () => {
           succeededModels: 0,
         }),
       ).toBe(false);
+    });
+
+    it("does not use parallel throughput alone for deterministic quarantine", () => {
+      expect(
+        detectHardAutoQuarantineReason({
+          batchCachedTokens: 0,
+          batchInputTokens: 20_000_000,
+          batchOutputTokens: 10_000_000,
+          batchReasoningTokens: 0,
+          crossDeviceExactDupCount: 0,
+          bucketSlotOutputTokensPerSec: 5556,
+          sessionCount: 8,
+          rawVsMergedActiveSecondsRatio: 8,
+        }),
+      ).toBeNull();
     });
 
     it("routes failed, insufficient-quorum, and uncertain evaluations to pending_review instead of approving", () => {
@@ -713,7 +773,7 @@ describe("anomaly-triage", () => {
         results: [],
       });
 
-      await evaluateIngestAnomalyInBackground(
+      await evaluateWindow(
         "user-1",
         makePayload({
           buckets: [
@@ -724,6 +784,7 @@ describe("anomaly-triage", () => {
             }),
           ],
         }),
+        ["review-existing"],
       );
 
       expect(mocks.prisma.usageAnomalyReview.update).toHaveBeenCalledWith(
@@ -741,7 +802,7 @@ describe("anomaly-triage", () => {
       ).not.toHaveBeenCalled();
     });
 
-    it("merges substantially overlapping expanding backfill windows into one review and widens its exclusion", async () => {
+    it("widens only the linked automatic exclusion when its reviewed window expands", async () => {
       mocks.getRuntimeSettings.mockResolvedValue({
         moderation: {
           enabled: true,
@@ -771,7 +832,7 @@ describe("anomaly-triage", () => {
         results: [],
       });
 
-      await evaluateIngestAnomalyInBackground(
+      await evaluateWindow(
         "user-1",
         makePayload({
           buckets: [
@@ -789,6 +850,7 @@ describe("anomaly-triage", () => {
             }),
           ],
         }),
+        ["review-backfill-1"],
       );
 
       expect(mocks.prisma.usageAnomalyReview.create).not.toHaveBeenCalled();
@@ -804,11 +866,17 @@ describe("anomaly-triage", () => {
       );
       expect(
         mocks.extendReviewExclusionWindowAndRecompute,
-      ).toHaveBeenCalledWith({
-        reviewId: "review-existing",
-        windowStart: new Date("2026-11-14T17:30:00.000Z"),
-        windowEnd: new Date("2026-12-10T15:00:00.000Z"),
-      });
+      ).toHaveBeenCalledWith(
+        {
+          userId: "user-1",
+          source: "dsh",
+          reviewId: "review-backfill-1",
+          reason: expect.stringContaining("suspected_fraud"),
+          windowStart: new Date("2026-11-14T17:30:00.000Z"),
+          windowEnd: new Date("2026-12-10T15:00:00.000Z"),
+        },
+        mocks.prisma,
+      );
       expect(
         mocks.applyLeaderboardExclusionAndRecompute,
       ).not.toHaveBeenCalled();
@@ -909,6 +977,8 @@ describe("anomaly-triage", () => {
           batchReasoningTokens: 0,
           crossDeviceExactDupCount: 0,
           bucketSlotOutputTokensPerSec: 6_000,
+          sessionCount: 1,
+          sessionGenerationMatches: true,
         }),
       ).toBe("extreme_sustained_generation");
     });
@@ -1060,7 +1130,7 @@ describe("anomaly-triage", () => {
         id: "excl-whole-1",
       });
 
-      await evaluateIngestAnomalyInBackground(
+      await evaluateWindow(
         "user-1",
         makePayload({ buckets: [makeBucket({ totalTokens: 80_000_000 })] }),
       );
@@ -1094,7 +1164,7 @@ describe("anomaly-triage", () => {
         results: [],
       });
 
-      await evaluateIngestAnomalyInBackground(
+      await evaluateWindow(
         "user-1",
         makePayload({
           buckets: [
@@ -1107,15 +1177,18 @@ describe("anomaly-triage", () => {
         }),
       );
 
-      expect(mocks.applyLeaderboardExclusionAndRecompute).toHaveBeenCalledWith({
-        userId: "user-1",
-        source: "codex",
-        windowStart: new Date("2026-04-01T10:00:00.000Z"),
-        windowEnd: new Date("2026-04-01T10:00:00.000Z"),
-        reason: expect.stringContaining("Auto-quarantined"),
-        reviewId: "review-1",
-        createdById: null,
-      });
+      expect(mocks.applyLeaderboardExclusionAndRecompute).toHaveBeenCalledWith(
+        {
+          userId: "user-1",
+          source: "codex",
+          windowStart: new Date("2026-04-01T10:00:00.000Z"),
+          windowEnd: new Date("2026-04-01T10:00:00.000Z"),
+          reason: expect.stringContaining("Auto-quarantined"),
+          reviewId: "review-1",
+          createdById: null,
+        },
+        mocks.prisma,
+      );
     });
   });
 });

@@ -2,6 +2,11 @@ import "server-only";
 
 import { ADVISORY_LOCK_NAMESPACE, lockAdvisoryKeys } from "@/lib/advisory-lock";
 import { BoundedMap } from "@/lib/bounded-map";
+import {
+  getActiveLeaderboardExclusions,
+  isBucketExcludedFromLeaderboard,
+  isSessionExcludedFromLeaderboard,
+} from "@/lib/leaderboard/exclusions";
 import { settlePendingLeaderboardPeriods } from "@/lib/leaderboard/finalize";
 import { getUserGlobalLeaderboardRanksByTotalTokens } from "@/lib/leaderboard/rank";
 import type { PricingCatalog } from "@/lib/pricing/catalog";
@@ -518,64 +523,72 @@ function normalizeStoredAchievementRecord(row: {
 }
 
 async function loadAchievementMetrics(userId: string) {
-  const [preference, buckets, sessions, following, followers, catalog] =
-    await Promise.all([
-      getUsagePreference(userId),
-      prisma.usageBucket.findMany({
-        where: {
-          userId,
-          source: getLeaderboardEligibleSourceFilter(),
-        },
-        select: {
-          bucketStart: true,
-          totalTokens: true,
-          inputTokens: true,
-          outputTokens: true,
-          reasoningTokens: true,
-          cachedTokens: true,
-          cacheCreationTokens: true,
-          model: true,
-          source: true,
-          projectKey: true,
-          deviceId: true,
-        },
-        orderBy: { bucketStart: "asc" },
-      }),
-      prisma.usageSession.findMany({
-        where: {
-          userId,
-          source: getLeaderboardEligibleSourceFilter(),
-        },
-        select: {
-          source: true,
-          sessionHash: true,
-          firstMessageAt: true,
-          lastMessageAt: true,
-          activeSeconds: true,
-          totalTokens: true,
-          messageCount: true,
-          deviceId: true,
-        },
-        orderBy: { firstMessageAt: "asc" },
-      }),
-      prisma.follow.findMany({
-        where: { followerId: userId },
-        select: {
-          followingId: true,
-          createdAt: true,
-        },
-        orderBy: { createdAt: "asc" },
-      }),
-      prisma.follow.findMany({
-        where: { followingId: userId },
-        select: {
-          followerId: true,
-          createdAt: true,
-        },
-        orderBy: { createdAt: "asc" },
-      }),
-      getPricingCatalog(),
-    ]);
+  const [
+    preference,
+    buckets,
+    sessions,
+    following,
+    followers,
+    catalog,
+    exclusions,
+  ] = await Promise.all([
+    getUsagePreference(userId),
+    prisma.usageBucket.findMany({
+      where: {
+        userId,
+        source: getLeaderboardEligibleSourceFilter(),
+      },
+      select: {
+        bucketStart: true,
+        totalTokens: true,
+        inputTokens: true,
+        outputTokens: true,
+        reasoningTokens: true,
+        cachedTokens: true,
+        cacheCreationTokens: true,
+        model: true,
+        source: true,
+        projectKey: true,
+        deviceId: true,
+      },
+      orderBy: { bucketStart: "asc" },
+    }),
+    prisma.usageSession.findMany({
+      where: {
+        userId,
+        source: getLeaderboardEligibleSourceFilter(),
+      },
+      select: {
+        source: true,
+        sessionHash: true,
+        firstMessageAt: true,
+        lastMessageAt: true,
+        activeSeconds: true,
+        totalTokens: true,
+        messageCount: true,
+        deviceId: true,
+      },
+      orderBy: { firstMessageAt: "asc" },
+    }),
+    prisma.follow.findMany({
+      where: { followerId: userId },
+      select: {
+        followingId: true,
+        createdAt: true,
+      },
+      orderBy: { createdAt: "asc" },
+    }),
+    prisma.follow.findMany({
+      where: { followingId: userId },
+      select: {
+        followerId: true,
+        createdAt: true,
+      },
+      orderBy: { createdAt: "asc" },
+    }),
+    getPricingCatalog(),
+    getActiveLeaderboardExclusions(prisma, [userId]),
+  ]);
   const publicProfileEnabled = preference.publicProfileEnabled ?? false;
   // Private profiles are excluded from global leaderboards, so skip the 4x
   // full-table rank scans completely when the profile is not public.
@@ -590,8 +603,20 @@ async function loadAchievementMetrics(userId: string) {
 
   return buildAllTimeMetrics({
     timezone: preference.timezone,
-    buckets,
-    sessions,
+    buckets: buckets.filter(
+      (b) =>
+        !isBucketExcludedFromLeaderboard(
+          { userId, source: b.source, bucketStart: b.bucketStart },
+          exclusions,
+        ),
+    ),
+    sessions: sessions.filter(
+      (s) =>
+        !isSessionExcludedFromLeaderboard(
+          { userId, source: s.source, firstMessageAt: s.firstMessageAt },
+          exclusions,
+        ),
+    ),
     following,
     followers,
     publicProfileEnabled,

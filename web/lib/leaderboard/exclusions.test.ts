@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   prisma: {
+    moderationJob: { updateMany: vi.fn() },
     leaderboardExclusion: {
       findMany: vi.fn(),
       findUnique: vi.fn(),
@@ -19,6 +20,7 @@ const mocks = vi.hoisted(() => ({
       findMany: vi.fn(),
     },
     $executeRaw: vi.fn(),
+    $transaction: vi.fn(),
   },
   recomputeLeaderboardUserDays: vi.fn(),
   ageAllLeaderboardSnapshots: vi.fn(),
@@ -50,6 +52,7 @@ import {
 describe("leaderboard exclusions", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.prisma.$transaction.mockImplementation((fn) => fn(mocks.prisma));
     mocks.recomputeLeaderboardUserDays.mockResolvedValue(undefined);
     mocks.ageAllLeaderboardSnapshots.mockResolvedValue(undefined);
     mocks.prisma.leaderboardUserDay.deleteMany.mockResolvedValue({ count: 1 });
@@ -330,11 +333,16 @@ describe("leaderboard exclusions", () => {
       active: true,
     });
 
-    const updated = await extendReviewExclusionWindowAndRecompute({
-      reviewId: "rev-1",
-      windowStart: existingStart,
-      windowEnd: expandedEnd,
-    });
+    const updated = await extendReviewExclusionWindowAndRecompute(
+      {
+        userId: "u1",
+        source: "dsh",
+        reviewId: "rev-1",
+        windowStart: existingStart,
+        windowEnd: expandedEnd,
+      },
+      mocks.prisma as unknown as import("../../generated/prisma/client").Prisma.TransactionClient,
+    );
 
     expect(updated).toHaveLength(1);
     expect(mocks.prisma.leaderboardExclusion.update).toHaveBeenCalledWith({

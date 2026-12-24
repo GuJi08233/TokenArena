@@ -9,7 +9,7 @@ const mocks = vi.hoisted(() => ({
     leaderboardSnapshotEntry: { findMany: vi.fn(), findUnique: vi.fn() },
     leaderboardUserDay: { groupBy: vi.fn() },
     usagePreference: { findUnique: vi.fn() },
-    usageBucket: { groupBy: vi.fn() },
+    leaderboardModelDay: { groupBy: vi.fn() },
     user: { findMany: vi.fn() },
     follow: { findMany: vi.fn() },
     leaderboardExclusion: { findMany: vi.fn() },
@@ -21,6 +21,9 @@ vi.mock("@/lib/pricing/catalog", async (importOriginal) => ({
   getPricingCatalog: mocks.getPricingCatalog,
 }));
 vi.mock("@/lib/prisma", () => ({ prisma: mocks.prisma }));
+vi.mock("./snapshot-version", () => ({
+  readSnapshotVersion: async () => BigInt(0),
+}));
 
 import { getLeaderboardEligibleSourceFilter } from "@/lib/usage/sources";
 import { getLeaderboardPageData } from "./queries";
@@ -58,7 +61,7 @@ describe("cost leaderboard viewer rank", () => {
     mocks.prisma.usagePreference.findUnique.mockResolvedValue({
       publicProfileEnabled: true,
     });
-    mocks.prisma.usageBucket.groupBy.mockResolvedValue([]);
+    mocks.prisma.leaderboardModelDay.groupBy.mockResolvedValue([]);
     mocks.prisma.leaderboardUserDay.groupBy.mockResolvedValue([]);
     mocks.prisma.follow.findMany.mockResolvedValue([]);
     mocks.prisma.leaderboardExclusion.findMany.mockResolvedValue([]);
@@ -505,7 +508,7 @@ describe("cost leaderboard viewer rank", () => {
         ],
       ]),
     );
-    mocks.prisma.usageBucket.groupBy.mockResolvedValue([
+    mocks.prisma.leaderboardModelDay.groupBy.mockResolvedValue([
       {
         userId: "leader",
         model: "gpt-5",
@@ -551,17 +554,17 @@ describe("cost leaderboard viewer rank", () => {
     });
     expect(first.global.entries[0]?.estimatedCostUsd).toBe(10);
     expect(storedEntries[0]?.estimatedCostUsd).toBe(10);
-    expect(mocks.prisma.usageBucket.groupBy).toHaveBeenCalledTimes(1);
+    expect(mocks.prisma.leaderboardModelDay.groupBy).toHaveBeenCalledTimes(1);
 
-    // Subsequent cached read serves stored estimatedCostUsd without calling usageBucket.groupBy!
-    mocks.prisma.usageBucket.groupBy.mockClear();
+    // Subsequent cached read serves stored estimatedCostUsd without calling leaderboardModelDay.groupBy!
+    mocks.prisma.leaderboardModelDay.groupBy.mockClear();
     const second = await getLeaderboardPageData({
       period: "all_time",
       metric: "total_tokens",
       now: new Date(now.getTime() + 30_000),
     });
     expect(second.global.entries[0]?.estimatedCostUsd).toBe(10);
-    expect(mocks.prisma.usageBucket.groupBy).not.toHaveBeenCalled();
+    expect(mocks.prisma.leaderboardModelDay.groupBy).not.toHaveBeenCalled();
   });
 
   it("ranks and slices cost aggregates BEFORE calling getLeaderboardDayStatsMap", async () => {
@@ -606,7 +609,7 @@ describe("cost leaderboard viewer rank", () => {
         totalTokens: BigInt((index + 1) * 1_000_000),
       },
     }));
-    mocks.prisma.usageBucket.groupBy.mockResolvedValue(manyBucketRows);
+    mocks.prisma.leaderboardModelDay.groupBy.mockResolvedValue(manyBucketRows);
     mocks.prisma.$transaction.mockImplementation(
       async (fn: (tx: unknown) => unknown) =>
         fn({
@@ -707,7 +710,7 @@ describe("cost leaderboard viewer rank", () => {
     // Live Est. Cost hydration on total_tokens boards filters by leaderboard-eligible sources (excluding muse).
     const eligibleFilter = getLeaderboardEligibleSourceFilter();
     expect(eligibleFilter.in).not.toContain("muse");
-    expect(mocks.prisma.usageBucket.groupBy).toHaveBeenCalledWith(
+    expect(mocks.prisma.leaderboardModelDay.groupBy).toHaveBeenCalledWith(
       expect.objectContaining({
         where: expect.objectContaining({
           source: eligibleFilter,
@@ -752,8 +755,8 @@ describe("cost leaderboard viewer rank", () => {
 
     const eligibleFilter = getLeaderboardEligibleSourceFilter();
     expect(eligibleFilter.in).not.toContain("muse");
-    expect(mocks.prisma.usageBucket.groupBy).toHaveBeenCalledTimes(2);
-    for (const [query] of mocks.prisma.usageBucket.groupBy.mock.calls) {
+    expect(mocks.prisma.leaderboardModelDay.groupBy).toHaveBeenCalledTimes(2);
+    for (const [query] of mocks.prisma.leaderboardModelDay.groupBy.mock.calls) {
       expect(query.where).toMatchObject({
         source: eligibleFilter,
       });
@@ -797,7 +800,7 @@ describe("cost leaderboard viewer rank", () => {
     mocks.prisma.leaderboardSnapshot.findUnique
       .mockResolvedValueOnce(null)
       .mockResolvedValue(snapshot);
-    mocks.prisma.usageBucket.groupBy.mockResolvedValue([
+    mocks.prisma.leaderboardModelDay.groupBy.mockResolvedValue([
       // Mixed user: 1 priced model (1M input = $3) + 1 unpriced custom model (90M input = $0)
       {
         userId: "mixed",

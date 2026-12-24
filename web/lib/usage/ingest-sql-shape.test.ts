@@ -59,6 +59,7 @@ async function captureStatements() {
       upsert: vi.fn().mockResolvedValue({}),
     },
     usageApiKey: { updateMany: vi.fn().mockResolvedValue({ count: 1 }) },
+    usageBucket: { findMany: vi.fn().mockResolvedValue([]) },
   };
   mocks.prisma.$transaction.mockImplementation(async (callback) =>
     callback(tx),

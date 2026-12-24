@@ -162,6 +162,7 @@ jobs:
           pnpm --filter ./web exec vitest run --no-file-parallelism
           lib/usage/ingest-db.test.ts
           lib/leaderboard/leaderboard-db.test.ts
+          lib/moderation/moderation-db.test.ts
           lib/achievements/achievements-db.test.ts
           lib/achievements/social-db.test.ts
 

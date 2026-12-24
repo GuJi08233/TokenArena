@@ -203,39 +203,44 @@ async function seedLeaderboardDaysAndBuckets(
       const totalTokens = perDayTotals[d] ?? 0;
       const { inputTokens, outputTokens } = distributeTokens(totalTokens);
       const sessions = 4 + (userIndex % 5) + (d % 3);
-      const activeSeconds = 900 * sessions;
+      const tokens = {
+        inputTokens: BigInt(inputTokens),
+        outputTokens: BigInt(outputTokens),
+        reasoningTokens: BigInt(0),
+        cachedTokens: BigInt(0),
+        cacheCreationTokens: BigInt(0),
+        totalTokens: BigInt(totalTokens),
+      };
+      const day = {
+        ...tokens,
+        activeSeconds: 900 * sessions,
+        sessions,
+        messages: 20 + d * 5,
+        userMessages: 10 + d * 3,
+      };
+      const model = { source: SEED_SOURCE, model: SEED_MODEL };
+      const modelDay = { ...model, ...tokens, normalBucketCount: 1 };
 
       tasks.push(() =>
         prisma.leaderboardUserDay.upsert({
-          where: {
-            userId_statDate: {
-              userId,
-              statDate,
-            },
-          },
+          where: { userId_statDate: { userId, statDate } },
           create: {
             userId,
             statDate,
-            inputTokens: BigInt(inputTokens),
-            outputTokens: BigInt(outputTokens),
-            reasoningTokens: BigInt(0),
-            cachedTokens: BigInt(0),
-            totalTokens: BigInt(totalTokens),
-            activeSeconds,
-            sessions,
-            messages: 20 + d * 5,
-            userMessages: 10 + d * 3,
+            ...day,
+            modelDays: { create: modelDay },
           },
           update: {
-            inputTokens: BigInt(inputTokens),
-            outputTokens: BigInt(outputTokens),
-            reasoningTokens: BigInt(0),
-            cachedTokens: BigInt(0),
-            totalTokens: BigInt(totalTokens),
-            activeSeconds,
-            sessions,
-            messages: 20 + d * 5,
-            userMessages: 10 + d * 3,
+            ...day,
+            modelDays: {
+              upsert: {
+                where: {
+                  userId_statDate_source_model: { userId, statDate, ...model },
+                },
+                create: modelDay,
+                update: modelDay,
+              },
+            },
           },
         }),
       );
@@ -260,18 +265,10 @@ async function seedLeaderboardDaysAndBuckets(
             projectKey: SEED_PROJECT_KEY,
             projectLabel: SEED_PROJECT_LABEL,
             bucketStart: statDate,
-            inputTokens: BigInt(inputTokens),
-            outputTokens: BigInt(outputTokens),
-            reasoningTokens: BigInt(0),
-            cachedTokens: BigInt(0),
-            totalTokens: BigInt(totalTokens),
+            ...tokens,
           },
           update: {
-            inputTokens: BigInt(inputTokens),
-            outputTokens: BigInt(outputTokens),
-            reasoningTokens: BigInt(0),
-            cachedTokens: BigInt(0),
-            totalTokens: BigInt(totalTokens),
+            ...tokens,
             projectLabel: SEED_PROJECT_LABEL,
           },
         }),

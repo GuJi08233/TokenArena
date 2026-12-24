@@ -18,10 +18,12 @@ const mocks = vi.hoisted(() => ({
 vi.mock("./prisma", () => ({ prisma: mocks.prisma }));
 
 import { encryptSecretValue, isEncryptedSecretValue } from "./crypto-secrets";
+import { prisma } from "./prisma";
 import {
   getAdminSettingsView,
   getRuntimeSettings,
   invalidateSystemSettingsCache,
+  readModerationSettings,
   saveSystemSettings,
 } from "./system-settings";
 
@@ -53,6 +55,28 @@ describe("system-settings", () => {
     expect(runtime.moderation.models).toEqual(["drex-latest"]);
     expect(runtime.moderation.quarantineThreshold).toBe(0.85);
     expect(runtime.moderation.minVotes).toBe(1);
+  });
+
+  it("reads current moderation policy without the runtime cache and propagates queue read failures", async () => {
+    expect((await getRuntimeSettings()).moderation.enabled).toBe(false);
+    const encrypted = encryptSecretValue("test-provider-key");
+    mocks.prisma.systemSetting.findMany.mockResolvedValueOnce([
+      { key: "moderation.enabled", value: "true", isSecret: false },
+      { key: "moderation.mode", value: "enforce", isSecret: false },
+      { key: "moderation.apiKey", value: encrypted, isSecret: true },
+      { key: "moderation.models", value: "m1,m2,m1", isSecret: false },
+    ]);
+    await expect(readModerationSettings(prisma)).resolves.toMatchObject({
+      enabled: true,
+      mode: "enforce",
+      apiKey: "test-provider-key",
+      models: ["m1", "m2"],
+      minVotes: 2,
+    });
+    mocks.prisma.systemSetting.findMany.mockRejectedValueOnce(
+      new Error("offline"),
+    );
+    await expect(readModerationSettings(prisma)).rejects.toThrow("offline");
   });
 
   it("prefers decrypted DB settings over env vars and masks secrets in admin view", async () => {

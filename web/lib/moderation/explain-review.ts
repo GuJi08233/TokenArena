@@ -6,6 +6,10 @@ import {
 export type KnownTriggerReasonCode =
   | "batch_total_tokens_ge_50m"
   | "bucket_generation_tokens_ge_5m"
+  | "slot_generation_tokens_ge_5m"
+  | "hour_generation_tokens_ge_10m"
+  | "multiple_device_copies"
+  | "retained_quarantine"
   | "zero_input_high_output_ge_3"
   | "batch_bucket_count_ge_30"
   | "cross_device_exact_dup"
@@ -81,6 +85,10 @@ export type ReviewExplanation = {
 const KNOWN_TRIGGER_REASON_SET = new Set<string>([
   "batch_total_tokens_ge_50m",
   "bucket_generation_tokens_ge_5m",
+  "slot_generation_tokens_ge_5m",
+  "hour_generation_tokens_ge_10m",
+  "multiple_device_copies",
+  "retained_quarantine",
   "zero_input_high_output_ge_3",
   "batch_bucket_count_ge_30",
   "cross_device_exact_dup",
@@ -338,7 +346,7 @@ export function extractReviewExplanation(input: {
         params: {
           count,
           devices: dupDevices,
-          hostname: deviceHostname ?? "localhost",
+          hostname: deviceHostname ?? "—",
         },
       });
     } else if (isLikelySingleMigration) {

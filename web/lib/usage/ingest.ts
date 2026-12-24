@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { ADVISORY_LOCK_NAMESPACE, lockAdvisoryKeys } from "@/lib/advisory-lock";
 import {
   collectAffectedLeaderboardDates,
   findExistingSessionStartDates,
   invalidateLeaderboardSnapshots,
   recomputeLeaderboardUserDays,
 } from "@/lib/leaderboard/aggregates";
+import { enqueueModerationJobs } from "@/lib/moderation/enqueue";
 import { getPricingCatalog } from "@/lib/pricing/catalog";
 import {
   estimateCostUsd,
@@ -14,7 +14,6 @@ import {
 import { prisma } from "@/lib/prisma";
 import { toUtcTimestampLiteral } from "@/lib/sql-timestamp";
 import { tokenCountToBigInt } from "@/lib/token-counts";
-import { getTransactionTimeoutMs } from "@/lib/transaction-timeout";
 import { Prisma } from "../../generated/prisma/client";
 import {
   INGEST_BASE_SESSION_MESSAGE_ALLOWANCE,
@@ -26,6 +25,7 @@ import {
   type ingestRequestSchema,
 } from "./contracts";
 import { isLeaderboardEligibleSource, isTokenOnlyUsageSource } from "./sources";
+import { withUsageWrite } from "./write-transaction";
 
 export const MAX_DEVICES_PER_USER = 50;
 export const USAGE_API_KEY_LAST_USED_THROTTLE_MS = 5 * 60 * 1000;
@@ -383,7 +383,7 @@ async function upsertDevice(db: UsageWriteClient, input: UpsertDeviceInput) {
         deviceId: input.device.deviceId,
       },
     },
-    select: { id: true },
+    select: { hostname: true },
   });
 
   if (!existing) {
@@ -395,7 +395,7 @@ async function upsertDevice(db: UsageWriteClient, input: UpsertDeviceInput) {
     }
   }
 
-  return db.device.upsert({
+  await db.device.upsert({
     where: {
       userId_deviceId: {
         userId: input.userId,
@@ -415,6 +415,25 @@ async function upsertDevice(db: UsageWriteClient, input: UpsertDeviceInput) {
       lastApiKeyId: input.apiKeyId ?? undefined,
     },
   });
+  return (
+    existing !== null &&
+    existing.hostname.trim().toLowerCase() !==
+      input.device.hostname.trim().toLowerCase()
+  );
+}
+
+function bucketKey(bucket: {
+  source: string;
+  model: string;
+  projectKey: string;
+  bucketStart: Date | string;
+}) {
+  return JSON.stringify([
+    bucket.source,
+    bucket.model,
+    bucket.projectKey,
+    new Date(bucket.bucketStart).getTime(),
+  ]);
 }
 
 /**
@@ -428,19 +447,54 @@ async function upsertBuckets(
   db: UsageWriteClient,
   input: IngestUsagePayloadInput,
 ) {
-  const buckets = dedupeByConflictKey(input.payload.buckets, (bucket) =>
-    JSON.stringify([
-      bucket.source,
-      bucket.model,
-      bucket.projectKey,
-      new Date(bucket.bucketStart).toISOString(),
-    ]),
-  );
+  const buckets = dedupeByConflictKey(input.payload.buckets, bucketKey);
 
   if (buckets.length === 0) {
-    return;
+    return [];
   }
 
+  // 在用户锁内按最终冲突键批读旧值。上报总量、标签和同步时间不属于审核证据。
+  const eligible = buckets.filter((b) => isLeaderboardEligibleSource(b.source));
+  const previous = eligible.length
+    ? await db.usageBucket.findMany({
+        where: {
+          userId: input.userId,
+          deviceId: input.payload.device.deviceId,
+          OR: eligible.map(({ source, model, projectKey, bucketStart }) => ({
+            source,
+            model,
+            projectKey,
+            bucketStart: new Date(bucketStart),
+          })),
+        },
+        select: {
+          source: true,
+          model: true,
+          projectKey: true,
+          bucketStart: true,
+          inputTokens: true,
+          outputTokens: true,
+          reasoningTokens: true,
+          cachedTokens: true,
+          cacheCreationTokens: true,
+          totalTokens: true,
+        },
+      })
+    : [];
+  const prior = new Map(previous.map((row) => [bucketKey(row), row]));
+  const evidence = eligible.map((bucket) => {
+    const old = prior.get(bucketKey(bucket));
+    const next = buildUsageBucketWriteInput(bucket);
+    const changed = old
+      ? old.totalTokens !== next.totalTokens ||
+        old.inputTokens !== next.inputTokens ||
+        old.outputTokens !== next.outputTokens ||
+        old.reasoningTokens !== next.reasoningTokens ||
+        old.cachedTokens !== next.cachedTokens ||
+        old.cacheCreationTokens !== next.cacheCreationTokens
+      : next.totalTokens > 0;
+    return { source: bucket.source, bucketStart: bucket.bucketStart, changed };
+  });
   const nowLiteral = toUtcTimestampLiteral(new Date());
   const apiKeyId = input.apiKeyId ?? null;
   const rows = buckets.map((bucket) => {
@@ -497,6 +551,7 @@ async function upsertBuckets(
       "totalTokens" = EXCLUDED."totalTokens",
       "updatedAt" = EXCLUDED."updatedAt"
   `);
+  return evidence;
 }
 
 const EMPTY_SESSION_USAGE = {
@@ -620,6 +675,7 @@ async function upsertSessions(
   input: IngestUsagePayloadInput,
   inputSessions: IngestPayload["sessions"],
   catalog: Awaited<ReturnType<typeof getPricingCatalog>>,
+  existing: Awaited<ReturnType<typeof findExistingSessionStartDates>>,
 ) {
   const byKey = new Map<
     string,
@@ -658,19 +714,28 @@ async function upsertSessions(
     sessions.filter((row) => row.usage === null),
     false,
   );
-}
-
-/**
- * Serialize one user's usage writes until the transaction ends.
- *
- * Leaderboard days are recomputed from the rows a transaction can see and
- * then written as absolute totals. Two uploads from different devices that
- * touch the same day each missed the other's uncommitted rows, and the later
- * commit overwrote the day without the earlier device's usage. Later uploads
- * only resend changed buckets, so the day stayed short.
- */
-async function lockUserUsage(db: UsageWriteClient, userId: string) {
-  await lockAdvisoryKeys(db, ADVISORY_LOCK_NAMESPACE.usageWrite, [userId]);
+  const prior = new Map(
+    existing.map((s) => [JSON.stringify([s.source, s.sessionHash]), s]),
+  );
+  const windows = [];
+  for (const [key, { session, usage }] of byKey) {
+    if (!isLeaderboardEligibleSource(session.source)) continue;
+    const old = prior.get(key);
+    const timing = normalizeSessionTiming(session);
+    const changed =
+      !old ||
+      old.firstMessageAt.getTime() !== Date.parse(session.firstMessageAt) ||
+      old.lastMessageAt.getTime() !== Date.parse(session.lastMessageAt) ||
+      old.activeSeconds !== timing.activeSeconds ||
+      old.messageCount !== timing.messageCount ||
+      (usage !== null &&
+        (old.totalTokens !== usage.totalTokens ||
+          old.outputTokens + old.reasoningTokens !==
+            usage.outputTokens + usage.reasoningTokens));
+    if (changed && old) windows.push(old);
+    windows.push({ ...session, changed });
+  }
+  return windows;
 }
 
 /**
@@ -687,67 +752,70 @@ async function lockUserUsage(db: UsageWriteClient, userId: string) {
 export async function deleteUsageDeviceSnapshot(
   input: DeleteUsageDeviceSnapshotInput,
 ) {
-  const result = await prisma.$transaction(
-    async (tx) => {
-      await lockUserUsage(tx, input.userId);
-      const [existingBuckets, existingSessions] = await Promise.all([
-        tx.usageBucket.findMany({
-          where: {
-            userId: input.userId,
-            deviceId: input.deviceId,
-          },
-          select: {
-            bucketStart: true,
-          },
-        }),
-        tx.usageSession.findMany({
-          where: {
-            userId: input.userId,
-            deviceId: input.deviceId,
-          },
-          select: {
-            firstMessageAt: true,
-          },
-        }),
-      ]);
-
-      const affectedDates = collectAffectedLeaderboardDates({
-        bucketStarts: existingBuckets.map((bucket) => bucket.bucketStart),
-        sessionStarts: existingSessions.map(
-          (session) => session.firstMessageAt,
-        ),
-      });
-
-      const [deletedBuckets, deletedSessions] = await Promise.all([
-        tx.usageBucket.deleteMany({
-          where: {
-            userId: input.userId,
-            deviceId: input.deviceId,
-          },
-        }),
-        tx.usageSession.deleteMany({
-          where: {
-            userId: input.userId,
-            deviceId: input.deviceId,
-          },
-        }),
-      ]);
-
-      if (affectedDates.length > 0) {
-        await recomputeLeaderboardUserDays(tx, {
+  const result = await withUsageWrite(input.userId, async (tx) => {
+    const [existingBuckets, existingSessions] = await Promise.all([
+      tx.usageBucket.findMany({
+        where: {
           userId: input.userId,
-          dates: affectedDates,
-        });
-      }
+          deviceId: input.deviceId,
+        },
+        select: {
+          source: true,
+          bucketStart: true,
+        },
+      }),
+      tx.usageSession.findMany({
+        where: {
+          userId: input.userId,
+          deviceId: input.deviceId,
+        },
+        select: {
+          source: true,
+          firstMessageAt: true,
+          lastMessageAt: true,
+        },
+      }),
+    ]);
 
-      return {
-        deletedBuckets: deletedBuckets.count,
-        deletedSessions: deletedSessions.count,
-        affectedDates,
-      };
-    },
-    { timeout: getTransactionTimeoutMs() },
-  );
+    const affectedDates = collectAffectedLeaderboardDates({
+      bucketStarts: existingBuckets.map((bucket) => bucket.bucketStart),
+      sessionStarts: existingSessions.map((session) => session.firstMessageAt),
+    });
+
+    const [deletedBuckets, deletedSessions] = await Promise.all([
+      tx.usageBucket.deleteMany({
+        where: {
+          userId: input.userId,
+          deviceId: input.deviceId,
+        },
+      }),
+      tx.usageSession.deleteMany({
+        where: {
+          userId: input.userId,
+          deviceId: input.deviceId,
+        },
+      }),
+    ]);
+
+    if (affectedDates.length > 0) {
+      await recomputeLeaderboardUserDays(tx, {
+        userId: input.userId,
+        dates: affectedDates,
+      });
+      await enqueueModerationJobs(
+        tx,
+        input.userId,
+        existingBuckets,
+        existingSessions,
+      );
+    }
+
+    return {
+      deletedBuckets: deletedBuckets.count,
+      deletedSessions: deletedSessions.count,
+      affectedDates,
+    };
+  });
 
   if (result.affectedDates.length > 0) {
     await invalidateLeaderboardSnapshots(prisma, {
@@ -773,73 +841,89 @@ export async function ingestUsagePayload(input: IngestUsagePayloadInput) {
   );
   const catalog = sessions.length > 0 ? await getPricingCatalog() : null;
 
-  const result = await prisma.$transaction(
-    async (tx) => {
-      await lockUserUsage(tx, input.userId);
-      await upsertDevice(tx, {
-        userId: input.userId,
-        apiKeyId: input.apiKeyId,
-        device: input.payload.device,
-        seenAt,
-      });
+  const result = await withUsageWrite(input.userId, async (tx) => {
+    const hostnameChanged = await upsertDevice(tx, {
+      userId: input.userId,
+      apiKeyId: input.apiKeyId,
+      device: input.payload.device,
+      seenAt,
+    });
 
-      if (input.apiKeyId) {
-        const staleBefore = new Date(
-          seenAt.getTime() - USAGE_API_KEY_LAST_USED_THROTTLE_MS,
-        );
-        await tx.usageApiKey.updateMany({
-          where: {
-            id: input.apiKeyId,
-            OR: [{ lastUsedAt: null }, { lastUsedAt: { lt: staleBefore } }],
-          },
-          data: { lastUsedAt: seenAt },
-        });
-      }
-
-      const eligibleBuckets = input.payload.buckets.filter((bucket) =>
-        isLeaderboardEligibleSource(bucket.source),
+    if (input.apiKeyId) {
+      const staleBefore = new Date(
+        seenAt.getTime() - USAGE_API_KEY_LAST_USED_THROTTLE_MS,
       );
-      const eligibleSessions = sessions.filter((session) =>
-        isLeaderboardEligibleSource(session.source),
+      await tx.usageApiKey.updateMany({
+        where: {
+          id: input.apiKeyId,
+          OR: [{ lastUsedAt: null }, { lastUsedAt: { lt: staleBefore } }],
+        },
+        data: { lastUsedAt: seenAt },
+      });
+    }
+
+    const eligibleBuckets = input.payload.buckets.filter((bucket) =>
+      isLeaderboardEligibleSource(bucket.source),
+    );
+    const eligibleSessions = sessions.filter((session) =>
+      isLeaderboardEligibleSource(session.source),
+    );
+
+    const existingSessionStarts = await findExistingSessionStartDates(tx, {
+      userId: input.userId,
+      deviceId: input.payload.device.deviceId,
+      sessions: eligibleSessions.map((session) => ({
+        source: session.source,
+        sessionHash: session.sessionHash,
+      })),
+    });
+
+    const bucketEvidence = await upsertBuckets(tx, input);
+    const sessionEvidence = await upsertSessions(
+      tx,
+      input,
+      sessions,
+      catalog,
+      existingSessionStarts,
+    );
+
+    const affectedDates = collectAffectedLeaderboardDates({
+      bucketStarts: eligibleBuckets.map((bucket) => bucket.bucketStart),
+      sessionStarts: eligibleSessions.map((session) => session.firstMessageAt),
+      existingSessionStarts: existingSessionStarts.map((s) => s.firstMessageAt),
+    });
+
+    if (affectedDates.length > 0) {
+      await recomputeLeaderboardUserDays(tx, {
+        userId: input.userId,
+        dates: affectedDates,
+      });
+    }
+    // 主机名参与跨设备判定，即使这次只上传设备元数据，也要重审该设备的历史窗口。
+    const renamed = hostnameChanged
+      ? await tx.$queryRaw<{ source: string; bucketStart: Date }[]>`
+          SELECT DISTINCT source,
+            date_trunc('day', "bucketStart" + interval '8 hours') - interval '8 hours' AS "bucketStart"
+          FROM "UsageBucket"
+          WHERE "userId" = ${input.userId} AND "deviceId" = ${input.payload.device.deviceId}
+            AND "totalTokens" > 0`
+      : [];
+    if (affectedDates.length || renamed.length)
+      await enqueueModerationJobs(
+        tx,
+        input.userId,
+        [...bucketEvidence, ...renamed],
+        sessionEvidence,
       );
 
-      const existingSessionStarts = await findExistingSessionStartDates(tx, {
-        userId: input.userId,
-        deviceId: input.payload.device.deviceId,
-        sessions: eligibleSessions.map((session) => ({
-          source: session.source,
-          sessionHash: session.sessionHash,
-        })),
-      });
-
-      await upsertBuckets(tx, input);
-      await upsertSessions(tx, input, sessions, catalog);
-
-      const affectedDates = collectAffectedLeaderboardDates({
-        bucketStarts: eligibleBuckets.map((bucket) => bucket.bucketStart),
-        sessionStarts: eligibleSessions.map(
-          (session) => session.firstMessageAt,
-        ),
-        existingSessionStarts,
-      });
-
-      if (affectedDates.length > 0) {
-        await recomputeLeaderboardUserDays(tx, {
-          userId: input.userId,
-          dates: affectedDates,
-        });
-      }
-
-      return {
-        ok: true as const,
-        bucketCount: input.payload.buckets.length,
-        sessionCount: sessions.length,
-        deviceId: input.payload.device.deviceId,
-        affectedDates,
-      };
-    },
-    { timeout: getTransactionTimeoutMs() },
-  );
+    return {
+      ok: true as const,
+      bucketCount: input.payload.buckets.length,
+      sessionCount: sessions.length,
+      deviceId: input.payload.device.deviceId,
+      affectedDates,
+    };
+  });
 
   if (result.affectedDates.length > 0) {
     await invalidateLeaderboardSnapshots(prisma, {

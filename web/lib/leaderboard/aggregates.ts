@@ -9,7 +9,10 @@ import {
   MAX_DAILY_ACTIVE_SECONDS,
 } from "@/lib/usage/session-metrics";
 import { getLeaderboardEligibleSourceFilter } from "@/lib/usage/sources";
-import { Prisma } from "../../generated/prisma/client";
+import {
+  type LeaderboardModelDay,
+  Prisma,
+} from "../../generated/prisma/client";
 import { getShanghaiDateKey, startOfShanghaiDay } from "./date";
 import {
   getActiveLeaderboardExclusions,
@@ -25,6 +28,10 @@ type LeaderboardAggregateWriteClient = {
   $executeRaw: typeof prisma.$executeRaw;
   usageBucket: Pick<typeof prisma.usageBucket, "findMany">;
   usageSession: Pick<typeof prisma.usageSession, "findMany">;
+  leaderboardModelDay: Pick<
+    typeof prisma.leaderboardModelDay,
+    "deleteMany" | "createMany"
+  >;
   leaderboardUserDay: Pick<typeof prisma.leaderboardUserDay, "deleteMany">;
   leaderboardExclusion?: {
     findMany?: typeof prisma.leaderboardExclusion.findMany;
@@ -115,7 +122,7 @@ export async function findExistingSessionStartDates(
     return [];
   }
 
-  const existing = await db.usageSession.findMany({
+  return db.usageSession.findMany({
     where: {
       userId: input.userId,
       deviceId: input.deviceId,
@@ -125,11 +132,17 @@ export async function findExistingSessionStartDates(
       })),
     },
     select: {
+      source: true,
+      sessionHash: true,
       firstMessageAt: true,
+      lastMessageAt: true,
+      activeSeconds: true,
+      messageCount: true,
+      outputTokens: true,
+      reasoningTokens: true,
+      totalTokens: true,
     },
   });
-
-  return existing.map((row) => row.firstMessageAt);
 }
 
 /**
@@ -145,9 +158,18 @@ export async function findExistingSessionStartDates(
 export async function ageAllLeaderboardSnapshots(
   db: Pick<LeaderboardAggregateWriteClient, "$executeRaw"> = prisma,
   now = new Date(),
+  immediate = false,
 ) {
+  // 先取得版本行写锁，再让快照失效。即便尚无快照或它已过期，
+  // 在途重建也必须发现这次隔离变更。常规上传和资料更新不参与。
+  if (immediate) {
+    await db.$executeRaw`
+      INSERT INTO "leaderboard_snapshot_version" ("id", "revision") VALUES (1, 1)
+      ON CONFLICT ("id") DO UPDATE SET "revision" = "leaderboard_snapshot_version"."revision" + 1
+    `;
+  }
   const staleLiteral = toUtcTimestampLiteral(
-    resolveStaleSnapshotGeneratedAt(now),
+    immediate ? new Date(0) : resolveStaleSnapshotGeneratedAt(now),
   );
   const nowLiteral = toUtcTimestampLiteral(now);
 
@@ -331,14 +353,46 @@ export async function recomputeLeaderboardUserDays(
   const rows = new Map<string, LeaderboardAccumulator>();
   const sessionsByDay = new Map<string, typeof dedupedSessions>();
 
+  const models = new Map<string, LeaderboardModelDay>();
   for (const bucket of dedupedBuckets) {
     const row = ensureAccumulator(rows, bucket.bucketStart);
-    row.inputTokens += tokenCountToBigInt(bucket.inputTokens);
-    row.outputTokens += tokenCountToBigInt(bucket.outputTokens);
-    row.reasoningTokens += tokenCountToBigInt(bucket.reasoningTokens);
-    row.cachedTokens += tokenCountToBigInt(bucket.cachedTokens);
-    row.cacheCreationTokens += tokenCountToBigInt(bucket.cacheCreationTokens);
-    row.totalTokens += tokenCountToBigInt(bucket.totalTokens);
+    const key = JSON.stringify([row.statDate, bucket.source, bucket.model]);
+    let model = models.get(key);
+    if (!model) {
+      model = {
+        userId: input.userId,
+        statDate: row.statDate,
+        source: bucket.source,
+        model: bucket.model,
+        inputTokens: BigInt(0),
+        outputTokens: BigInt(0),
+        reasoningTokens: BigInt(0),
+        cachedTokens: BigInt(0),
+        cacheCreationTokens: BigInt(0),
+        totalTokens: BigInt(0),
+        normalBucketCount: 0,
+      };
+      models.set(key, model);
+    }
+    for (const field of [
+      "inputTokens",
+      "outputTokens",
+      "reasoningTokens",
+      "cachedTokens",
+      "cacheCreationTokens",
+      "totalTokens",
+    ] as const) {
+      const value = tokenCountToBigInt(bucket[field]);
+      row[field] += value;
+      model[field] += value;
+    }
+    if (
+      bucket.totalTokens > 0 &&
+      bucket.totalTokens < 20_000_000 &&
+      bucket.outputTokens + bucket.reasoningTokens < 2_000_000
+    ) {
+      model.normalBucketCount++;
+    }
   }
 
   for (const session of dedupedSessions) {
@@ -463,6 +517,17 @@ export async function recomputeLeaderboardUserDays(
           "userMessages" = EXCLUDED."userMessages",
           "updatedAt" = EXCLUDED."updatedAt"
       `);
+    }
+
+    // 整日替换，避免同一天部分模型被隔离或设备删除后残留旧费用。空日由外键级联清理。
+    await db.leaderboardModelDay.deleteMany({
+      where: {
+        userId: input.userId,
+        statDate: { in: rowsToUpsert.map((row) => row.statDate) },
+      },
+    });
+    if (models.size > 0) {
+      await db.leaderboardModelDay.createMany({ data: [...models.values()] });
     }
   }
 }

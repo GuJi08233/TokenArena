@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   requireAdminApiSession: vi.fn(),
   findManyReviews: vi.fn(),
+  jobStats: vi.fn(),
   autoArchiveStaleAnomalyReviews: vi.fn(),
   getModerationReviewCounts: vi.fn(),
 }));
@@ -19,6 +20,7 @@ vi.mock("@/lib/moderation/review-archive", () => ({
 
 vi.mock("@/lib/prisma", () => ({
   prisma: {
+    $queryRaw: mocks.jobStats,
     usageAnomalyReview: {
       findMany: mocks.findManyReviews,
     },
@@ -30,6 +32,9 @@ import { GET } from "./route";
 describe("admin moderation reviews route", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.jobStats.mockResolvedValue([
+      { total: 4, running: 1, retrying: 2, oldestQueuedAt: null },
+    ]);
     mocks.requireAdminApiSession.mockResolvedValue({
       ok: true,
       session: {
@@ -89,6 +94,7 @@ describe("admin moderation reviews route", () => {
     );
 
     expect(response.status).toBe(403);
+    expect(mocks.jobStats).not.toHaveBeenCalled();
     expect(response.headers.get("cache-control")).toBe("no-store");
     expect(mocks.findManyReviews).not.toHaveBeenCalled();
   });
@@ -116,7 +122,7 @@ describe("admin moderation reviews route", () => {
     expect(response.headers.get("cache-control")).toBe("no-store");
     expect(mocks.findManyReviews).toHaveBeenCalledWith({
       where: { status: "pending_review", archivedAt: null },
-      orderBy: { createdAt: "desc" },
+      orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
       take: 100,
       include: {
         user: {
@@ -134,6 +140,7 @@ describe("admin moderation reviews route", () => {
     expect(body.reviews).toHaveLength(1);
     expect(body.reviews[0].user.username).toBe("alice");
     expect(body.counts.archived).toBe(3);
+    expect(body.jobs).toMatchObject({ total: 4, running: 1, retrying: 2 });
     expect(body.autoArchiveDays).toBe(7);
   });
 

@@ -114,6 +114,7 @@ model User {
   following                  Follow[]                   @relation("FollowFollower")
   avatar                     UserAvatar?
   anomalyReviews             UsageAnomalyReview[]
+  moderationJobs             ModerationJob[]
   leaderboardExclusions      LeaderboardExclusion[]
 
   @@unique([email])
@@ -167,12 +168,31 @@ model ModelPricingCache {
   @@map("model_pricing_cache")
 }
 
+model ModerationJob {
+  userId      String
+  source      String
+  statDate    DateTime
+  revision    Int      @default(1)
+  attempts    Int      @default(0)
+  availableAt DateTime
+  leaseId     String?
+  leaseUntil  DateTime?
+  lastError   String?
+  queuedAt    DateTime @default(now())
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, source, statDate])
+  @@index([availableAt])
+  @@map("moderation_job")
+}
+
 model UsageAnomalyReview {
   id                  String                   @id @default(cuid())
   userId              String
   source              String?
   windowStart         DateTime?
   windowEnd           DateTime?
+  inputHash           String?
   triggeredReason     String
   status              UsageAnomalyReviewStatus @default(shadow)
   consensusVerdict    String
@@ -192,6 +212,7 @@ model UsageAnomalyReview {
   @@index([status, createdAt(sort: Desc)])
   @@index([archivedAt, status, createdAt(sort: Desc)])
   @@index([userId, createdAt(sort: Desc)])
+  @@index([userId, inputHash])
   @@map("usage_anomaly_review")
 }
 
@@ -433,9 +454,38 @@ model LeaderboardUserDay {
   updatedAt           DateTime @updatedAt
   user                User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 
+  modelDays           LeaderboardModelDay[]
+
   @@unique([userId, statDate])
   @@index([statDate, userId])
   @@map("leaderboard_user_day")
+}
+
+model LeaderboardModelDay {
+  userId              String
+  statDate            DateTime
+  source              String
+  model               String
+  inputTokens         BigInt
+  outputTokens        BigInt
+  reasoningTokens     BigInt
+  cachedTokens        BigInt
+  cacheCreationTokens BigInt
+  totalTokens         BigInt
+  normalBucketCount   Int
+  day                 LeaderboardUserDay @relation(fields: [userId, statDate], references: [userId, statDate], onDelete: Cascade)
+
+  @@id([userId, statDate, source, model])
+  @@index([statDate, userId])
+  @@map("leaderboard_model_day")
+}
+
+/// 隔离或恢复时与日统计一起更新，防止在途重建覆盖缓存失效。
+model LeaderboardSnapshotVersion {
+  id       Int    @id
+  revision BigInt @default(0)
+
+  @@map("leaderboard_snapshot_version")
 }
 
 model LeaderboardSnapshot {
