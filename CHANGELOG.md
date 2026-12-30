@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.43.0](https://github.com/GuJi08233/TokenArena/compare/v0.42.3...v0.43.0) (2026-12-30)
+
+
+### Features
+
+* **web:** add annual summary showcase cards and sharing ([5c4082f](https://github.com/GuJi08233/TokenArena/commit/5c4082f9fc57ded1bbe90d625fa798ea5cd92eb6))
+
 ## [0.42.3](https://github.com/GuJi08233/TokenArena/compare/v0.42.2...v0.42.3) (2026-12-24)
 
 
