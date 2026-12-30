@@ -11,8 +11,21 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("next-intl", () => ({
-  useTranslations: (namespace: string) => (key: string) =>
-    `${namespace}.${key}`,
+  useTranslations:
+    (namespace: string) => (key: string, values?: Record<string, unknown>) =>
+      values
+        ? `${namespace}.${key}:${JSON.stringify(values)}`
+        : `${namespace}.${key}`,
+}));
+
+vi.mock("@/i18n/navigation", () => ({
+  Link: ({ href, children }: { href: string; children?: React.ReactNode }) => (
+    <a href={href}>{children}</a>
+  ),
+}));
+
+vi.mock("@/lib/annual", () => ({
+  getDefaultAnnualSummaryYear: () => 2026,
 }));
 
 vi.mock("next/dynamic", () => ({
@@ -166,5 +179,8 @@ describe("UsageShareMenu", () => {
     expect(
       buttonContaining("social.profile.copyHeatmapMarkdown"),
     ).toBeUndefined();
+    const annualLink = document.querySelector('a[href="/annual/2026"]');
+    expect(annualLink).not.toBeNull();
+    expect(annualLink?.textContent).toContain("usage.share.annualSummary");
   });
 });

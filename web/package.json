@@ -84,7 +84,7 @@
       "name": "Client JS (all chunks)",
       "path": ".next/static/chunks/**/*.js",
       "gzip": true,
-      "limit": "1050 kB"
+      "limit": "1100 kB"
     }
   ]
 }

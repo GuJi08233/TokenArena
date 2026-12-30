@@ -25,6 +25,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("lucide-react", () => ({
   LayoutDashboard: () => null,
+  Sparkles: () => null,
   Users: () => null,
 }));
 vi.mock("next/image", () => ({ default: () => null }));
@@ -73,6 +74,9 @@ vi.mock("@/components/ui/card", () => ({
 }));
 vi.mock("@/lib/admin-auth", () => ({
   isUserIdAdmin: mocks.isUserIdAdmin,
+}));
+vi.mock("@/lib/annual", () => ({
+  getDefaultAnnualSummaryYear: () => 2026,
 }));
 vi.mock("@/lib/session", () => ({
   getOptionalSession: mocks.getOptionalSession,
@@ -230,5 +234,7 @@ describe("PublicProfilePage achievement fallback", () => {
 
     expect(markup).not.toContain("/admin/users/user-1/usage");
     expect(markup).not.toContain("adminViewDashboard");
+    expect(markup).toContain('href="/u/active_user/annual/2026"');
+    expect(markup).toContain("annualSummary");
   });
 });

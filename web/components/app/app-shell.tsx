@@ -56,11 +56,13 @@ export async function AppShell({
   const navItems = viewer
     ? [
         { href: "/usage", label: t("dashboard"), match: "prefix" as const },
+        { href: "/annual", label: t("annual"), match: "prefix" as const },
         { href: "/achievements", label: t("achievements") },
         { href: "/leaderboard", label: t("leaderboard") },
         { href: "/people", label: t("people") },
       ]
     : [
+        { href: "/annual", label: t("annual"), match: "prefix" as const },
         { href: "/leaderboard", label: t("leaderboard") },
         { href: "/people", label: t("people") },
       ];

@@ -1,6 +1,13 @@
 "use client";
 
-import { Award, Check, Copy, ReceiptText, Share2 } from "lucide-react";
+import {
+  Award,
+  Check,
+  Copy,
+  ReceiptText,
+  Share2,
+  Sparkles,
+} from "lucide-react";
 import dynamic from "next/dynamic";
 import { useTranslations } from "next-intl";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -12,6 +19,8 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
+import { Link } from "@/i18n/navigation";
+import { getDefaultAnnualSummaryYear } from "@/lib/annual";
 import type { UsageShareCardData } from "@/lib/usage/share-card";
 
 const UsageShareDialog = dynamic(
@@ -45,6 +54,7 @@ export function UsageShareMenu({
   const tShare = useTranslations("usage.share");
   const tBadges = useTranslations("usage.badges");
   const tProfile = useTranslations("social.profile");
+  const defaultAnnualYear = getDefaultAnnualSummaryYear();
 
   const [menuOpen, setMenuOpen] = useState(false);
   const [receiptOpen, setReceiptOpen] = useState(false);
@@ -96,6 +106,23 @@ export function UsageShareMenu({
         </PopoverTrigger>
         <PopoverContent align="end" className="w-56 p-1.5">
           <div className="flex flex-col gap-0.5">
+            <Button
+              asChild
+              variant="ghost"
+              size="sm"
+              className="h-8 w-full justify-start gap-2 font-normal"
+              onClick={() => {
+                setMenuOpen(false);
+              }}
+            >
+              <Link href={`/annual/${defaultAnnualYear}`}>
+                <Sparkles className="size-4 text-muted-foreground" />
+                <span>
+                  {tShare("annualSummary", { year: defaultAnnualYear })}
+                </span>
+              </Link>
+            </Button>
+
             {usageReportShareData ? (
               <Button
                 type="button"

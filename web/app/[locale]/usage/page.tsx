@@ -4,6 +4,7 @@ import { getTranslations } from "next-intl/server";
 import { Suspense } from "react";
 
 import { AdminUserSwitcher } from "@/components/admin/admin-user-switcher";
+import { AnnualNewYearBanner } from "@/components/annual/annual-new-year-banner";
 import { AppShell } from "@/components/app/app-shell";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -22,6 +23,7 @@ import { UsageVisualizationCard } from "@/components/usage/usage-visualization-c
 import { Link } from "@/i18n/navigation";
 import { redirectIfUsernameSetupNeeded } from "@/lib/account-setup";
 import { isUserIdAdmin } from "@/lib/admin-auth";
+import { getDefaultAnnualSummaryYear } from "@/lib/annual";
 import { getRequestOrigin } from "@/lib/request-origin";
 import { getSessionOrRedirect } from "@/lib/session";
 import { getAppOrigin } from "@/lib/site-url";
@@ -192,6 +194,8 @@ export default async function UsagePage({
     >
       <UsagePageShell>
         <div className="space-y-4">
+          <AnnualNewYearBanner year={getDefaultAnnualSummaryYear()} />
+
           <Suspense fallback={null}>
             <FiltersBar
               preset={dashboard.range.preset}

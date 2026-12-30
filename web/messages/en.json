@@ -647,6 +647,7 @@
     "share": {
       "button": "Receipt",
       "title": "AI usage receipt",
+      "annualSummary": "{year} Annual Summary",
       "copyImageUnsupported": "Copying images is not supported in this browser.",
       "actions": {
         "copyImage": "Copy image",
@@ -783,9 +784,11 @@
       "leaderboard": "Leaderboard",
       "openSourceGitHub": "View source on GitHub",
       "achievements": "Achievements",
+      "annual": "Annual",
       "admin": "Admin"
     },
     "profile": {
+      "annualSummary": "{year} Annual Summary",
       "activityTitle": "AI Coding Activity",
       "arenaScore": "Arena Score",
       "arenaLevel": "Level",
@@ -1679,6 +1682,358 @@
       "backToAdminAction": "Admin",
       "emptyTitle": "No usage in this range",
       "emptyDescription": "@{username} has no synced usage records in the selected time range. Try switching to a wider range such as 30 days or a custom window."
+    }
+  },
+  "annual": {
+    "meta": {
+      "landingTitle": "{year} Annual Summary | Token Arena",
+      "landingDescription": "Relive your {year} AI coding journey on Token Arena — tokens, streaks, favorite models, global rank, and collectible New Year share cards.",
+      "personalTitle": "My {year} Annual Summary | Token Arena",
+      "personalDescription": "Your personal {year} AI coding recap and collectible New Year share studio on Token Arena.",
+      "publicTitle": "@{username} · {year} TokenArena Annual Summary",
+      "publicDescription": "@{username} burned {tokens} tokens across {days} active days in {year} — {persona}.",
+      "publicDescriptionEmpty": "View @{username}'s {year} AI coding annual summary on Token Arena.",
+      "ogImageAlt": "@{username}'s {year} TokenArena Annual Summary"
+    },
+    "guest": {
+      "badge": "NEW YEAR EDITION · {year}",
+      "title": "Your {year} AI Coding Year in Review",
+      "subtitle": "Every prompt, late-night sprint, cache hit, and breakthrough — distilled into an interactive recap and collectible New Year share cards.",
+      "ctaSignIn": "Sign in to unlock your {year} recap",
+      "ctaLeaderboard": "Explore leaderboard",
+      "gateTitle": "Sign in to open your {year} Annual Summary",
+      "gateDescription": "Your personal annual studio is tied to your Token Arena account. Sign in to generate your {year} recap and export New Year cards.",
+      "previewLabel": "WHAT'S INCLUDED",
+      "previewCaption": "Built automatically from your synced CLI & Desktop AI coding usage.",
+      "features": {
+        "story": {
+          "title": "Interactive Year Recap",
+          "description": "Six cinematic chapters covering total tokens, longest streaks, peak days, and your 24-hour coding rhythm."
+        },
+        "cards": {
+          "title": "4 Collectible Share Cards",
+          "description": "Export high-DPI vertical posters, spotlight cards, signature thermal receipts, and archetype collector cards."
+        },
+        "archetype": {
+          "title": "Global Ranking & AI Archetype",
+          "description": "Discover your annual AI coding persona, percentile rank, Arena level, and top tools & models."
+        }
+      }
+    },
+    "banner": {
+      "eyebrow": "NEW YEAR RECAP",
+      "title": "Your {year} AI Coding Annual Summary is ready",
+      "description": "Relive your tokens, streaks, favorite models, and export collectible New Year share cards.",
+      "cta": "Open {year} Recap",
+      "dismiss": "Dismiss New Year banner"
+    },
+    "header": {
+      "eyebrow": "{year} ANNUAL SUMMARY",
+      "ownerTitle": "Your {year} Year in Code",
+      "visitorTitle": "@{username}'s {year} Year in Code",
+      "yearInProgress": "In progress · Day {elapsed} of {total}",
+      "fullYear": "Full year recap · {year}",
+      "yearLabel": "Year",
+      "selectYear": "Select year",
+      "themeLabel": "Theme",
+      "regenerate": "Refresh & Replay",
+      "regenerating": "Refreshing...",
+      "regeneratedToast": "Updated with your latest synced data.",
+      "regenerateError": "Could not refresh right now. Showing latest snapshot.",
+      "viewProfile": "View profile",
+      "tabs": {
+        "story": "Story Recap",
+        "cards": "Showcase Cards",
+        "share": "Share Poster"
+      }
+    },
+    "themes": {
+      "newyear": "New Year Gold",
+      "obsidian": "Obsidian",
+      "aurora": "Aurora",
+      "indigo": "Deep Indigo",
+      "paper": "Archival Paper"
+    },
+    "templates": {
+      "poster": "Vertical Poster",
+      "spotlight": "Spotlight Card",
+      "receipt": "Thermal Receipt",
+      "persona": "Archetype Card"
+    },
+    "templateHints": {
+      "poster": "9:16 Mobile",
+      "spotlight": "4:3 Showcase",
+      "receipt": "Thermal Slip",
+      "persona": "4:3 Collector"
+    },
+    "personas": {
+      "deep_thinker": {
+        "title": "Deep Thinker",
+        "tagline": "You let models reason deep before writing a single line.",
+        "badge": "REASONING FIRST"
+      },
+      "cache_alchemist": {
+        "title": "Cache Alchemist",
+        "tagline": "You turn warm context into pure compounding speed.",
+        "badge": "CONTEXT MASTER"
+      },
+      "night_voyager": {
+        "title": "Night Voyager",
+        "tagline": "While the world sleeps, your prompts light up the terminal.",
+        "badge": "MIDNIGHT PILOT"
+      },
+      "polyglot_conductor": {
+        "title": "Polyglot Conductor",
+        "tagline": "You orchestrate tools and models like a seasoned maestro.",
+        "badge": "MULTI-MODEL"
+      },
+      "marathon_builder": {
+        "title": "Marathon Builder",
+        "tagline": "Day after day, streak after streak, you ship relentlessly.",
+        "badge": "ENDURANCE"
+      },
+      "token_pioneer": {
+        "title": "Token Pioneer",
+        "tagline": "Every token burned was a bold step toward shipping faster.",
+        "badge": "FRONTIER BUILDER"
+      }
+    },
+    "chronotypes": {
+      "early_bird": {
+        "label": "Early Bird",
+        "tagline": "Sharpest before noon, shipping while coffee is still hot."
+      },
+      "day_architect": {
+        "label": "Day Architect",
+        "tagline": "Steady daytime momentum built for deep engineering flow."
+      },
+      "evening_sprinter": {
+        "label": "Evening Sprinter",
+        "tagline": "Golden-hour velocity when the day winds down and ideas spark."
+      },
+      "night_owl": {
+        "label": "Night Owl",
+        "tagline": "Quiet hours, zero distractions, maximum terminal focus."
+      }
+    },
+    "months": {
+      "1": "Jan",
+      "2": "Feb",
+      "3": "Mar",
+      "4": "Apr",
+      "5": "May",
+      "6": "Jun",
+      "7": "Jul",
+      "8": "Aug",
+      "9": "Sep",
+      "10": "Oct",
+      "11": "Nov",
+      "12": "Dec"
+    },
+    "story": {
+      "previous": "Previous",
+      "next": "Next",
+      "replay": "Replay",
+      "viewAllCards": "View all cards",
+      "openShareStudio": "Share poster",
+      "slideCounter": "{current} / {total}",
+      "keyboardHint": "Use ← → keys to navigate",
+      "goToSlide": "Go to chapter {index}",
+      "cover": {
+        "eyebrow": "CHAPTER 01 · OPENING",
+        "headline": "A year built in tokens",
+        "subheadline": "Here is what you shipped alongside AI in {year}.",
+        "totalTokensLabel": "Total tokens burned",
+        "topPercentileBadge": "Top {value}% worldwide",
+        "globalRankBadge": "Global Rank #{rank}",
+        "unrankedBadge": "Private edition",
+        "activeDaysPill": "{days} active days"
+      },
+      "scale": {
+        "eyebrow": "CHAPTER 02 · SCALE",
+        "title": "The anatomy of your fuel",
+        "subtitle": "How your prompts, generations, reasoning, and cache hits added up.",
+        "inputLabel": "Input",
+        "outputLabel": "Output",
+        "reasoningLabel": "Reasoning",
+        "cachedLabel": "Cache read",
+        "cacheWriteLabel": "Cache write",
+        "estimatedCostLabel": "Est. compute value",
+        "novelsFact": "≈ {count} full-length novels",
+        "codeLinesFact": "≈ {count} lines of code",
+        "cacheSavedFact": "{tokens} tokens saved via cache"
+      },
+      "time": {
+        "eyebrow": "CHAPTER 03 · MOMENTUM",
+        "title": "Consistency compounds",
+        "subtitle": "Every streak, peak sprint, and standout month across {year}.",
+        "activeDaysLabel": "Active days",
+        "activeRatioValue": "{value} of elapsed year",
+        "longestStreakLabel": "Longest streak",
+        "longestStreakValue": "{days} days",
+        "streakRange": "{start} → {end}",
+        "activeTimeLabel": "Active coding time",
+        "peakDayLabel": "Biggest single day",
+        "peakDayMeta": "{tokens} tokens · {sessions} sessions",
+        "peakMonthLabel": "Peak month",
+        "peakMonthMeta": "{tokens} tokens · {days} active days",
+        "firstActiveLabel": "First sync",
+        "lastActiveLabel": "Latest sync"
+      },
+      "arsenal": {
+        "eyebrow": "CHAPTER 04 · ARSENAL",
+        "title": "Your trusted AI stack",
+        "subtitle": "The coding agents and models that powered your sharpest work.",
+        "topToolLabel": "Signature tool",
+        "topModelLabel": "Signature model",
+        "distinctTools": "{count} tools used",
+        "distinctModels": "{count} models used",
+        "cacheHitRateLabel": "Cache hit rate",
+        "reasoningShareLabel": "Reasoning share",
+        "shareOfYear": "{value} of your year"
+      },
+      "rhythm": {
+        "eyebrow": "CHAPTER 05 · RHYTHM & ARENA",
+        "title": "When inspiration struck",
+        "subtitle": "Your 24-hour coding clock and milestones unlocked along the way.",
+        "chronotypeLabel": "Coding chronotype",
+        "peakHourLabel": "Peak hour",
+        "peakHourValue": "{hour}:00 – {nextHour}:00",
+        "weekendShareLabel": "Weekend cadence",
+        "weekendShareValue": "{value} on weekends",
+        "arenaLevelLabel": "Arena Lv.{level}",
+        "arenaScoreLabel": "{score} pts",
+        "achievementsCount": "{count} achievements unlocked in {year}",
+        "noAchievementsYear": "Ready to unlock your first {year} achievement"
+      },
+      "finale": {
+        "eyebrow": "CHAPTER 06 · ARCHETYPE",
+        "title": "Your {year} AI Persona",
+        "subtitle": "Distilled from a full year of sessions, models, and habits.",
+        "yourArchetype": "ANNUAL ARCHETYPE",
+        "newYearWish": "Here's to even bolder builds in {nextYear}.",
+        "exportCardCta": "Export Share Card",
+        "exploreBentoCta": "Explore Full Dossier"
+      }
+    },
+    "bento": {
+      "heroTitle": "Year at a Glance",
+      "totalTokens": "Total Tokens",
+      "estimatedCost": "Est. Value",
+      "activeTime": "Active Time",
+      "activeDays": "Active Days",
+      "sessions": "Sessions",
+      "messages": "Messages",
+      "userMessages": "{count} prompts",
+      "longestStreak": "Longest Streak",
+      "currentStreak": "Current Streak",
+      "daysUnit": "{count}d",
+      "tokenAnatomyTitle": "Token Anatomy",
+      "cacheHitRate": "Cache Hit Rate",
+      "reasoningShare": "Reasoning Share",
+      "outputShare": "Output Share",
+      "monthlyTitle": "12-Month Pulse",
+      "monthlyPeak": "Peak: {month}",
+      "heatmapTitle": "{year} Activity Matrix",
+      "heatmapSubtitle": "{days} active days across {year}",
+      "less": "Less",
+      "more": "More",
+      "topToolsTitle": "Top Tools",
+      "topModelsTitle": "Top Models",
+      "noTools": "No tool records this year.",
+      "noModels": "No model records this year.",
+      "rhythmTitle": "24-Hour Coding Rhythm",
+      "peakHour": "Peak hour: {hour}:00",
+      "weekendRatio": "Weekend share: {value}",
+      "peakDayTitle": "Biggest Day",
+      "peakDayMeta": "{tokens} tokens · {sessions} sessions",
+      "arenaTitle": "Arena & Milestones",
+      "globalRank": "Global Rank",
+      "topPercentile": "Top {value}%",
+      "rankedOutOf": "of {total} public builders",
+      "notRanked": "Unranked",
+      "achievementsUnlocked": "{count} unlocked in {year}",
+      "comparisonsTitle": "Put into Perspective",
+      "novelsTitle": "Novels Written",
+      "novelsUnit": "books",
+      "codeLinesTitle": "Est. Code Lines",
+      "codeLinesUnit": "lines",
+      "cacheSavedTitle": "Cache Saved",
+      "cacheSavedUnit": "tokens",
+      "personaCardTitle": "AI Coding Archetype"
+    },
+    "card": {
+      "brandHeader": "TOKEN ARENA · {year} EDITION",
+      "annualWrapped": "{year} ANNUAL SUMMARY",
+      "anonymousBuilder": "Anonymous Builder",
+      "totalTokens": "TOTAL TOKENS",
+      "activeDays": "ACTIVE DAYS",
+      "longestStreak": "BEST STREAK",
+      "activeTime": "ACTIVE TIME",
+      "sessions": "SESSIONS",
+      "estCost": "EST. COST",
+      "topTool": "TOP TOOL",
+      "topModel": "TOP MODEL",
+      "globalRank": "GLOBAL RANK",
+      "topPercent": "TOP {value}%",
+      "cacheHit": "CACHE HIT",
+      "reasoning": "REASONING",
+      "peakDay": "PEAK DAY",
+      "chronotype": "RHYTHM",
+      "arenaLevel": "ARENA LV.{level}",
+      "receiptHeader": "YEAR-END TOKEN RECEIPT",
+      "receiptOrderNo": "EDITION #{year}",
+      "receiptItemTotals": "YEAR TOTALS",
+      "receiptItemModels": "TOP MODELS",
+      "receiptItemPersona": "ARCHETYPE",
+      "receiptFooterNote": "THANK YOU FOR BUILDING WITH AI",
+      "scanToVerify": "SCAN FOR LIVE RECAP",
+      "hiddenValue": "PRIVATE",
+      "notAvailable": "—",
+      "footerBrand": "tokenarena · {year} wrapped"
+    },
+    "share": {
+      "title": "Collectible Share Studio",
+      "subtitle": "Choose a card format, switch palettes, and export high-res PNGs or shareable public links.",
+      "templateLabel": "Card Format",
+      "themeLabel": "Color Palette",
+      "privacyLabel": "Privacy Controls",
+      "hideCost": "Hide estimated cost",
+      "hideUsername": "Hide @username",
+      "downloadPng": "Download PNG",
+      "downloading": "Rendering PNG...",
+      "copyPng": "Copy Image",
+      "copying": "Copying...",
+      "copyLink": "Copy Share Link",
+      "shareOnX": "Share on X",
+      "copyMarkdown": "Copy README Embed",
+      "privateProfileNotice": "Your public profile is currently off. Enable it in Settings so others can open your share link and SVG card.",
+      "openSettings": "Open Settings",
+      "xShareText": "My {year} TokenArena Annual Summary: {tokens} tokens across {days} active days — Archetype: {persona}!",
+      "markdownAlt": "@{username}'s {year} TokenArena Annual Summary",
+      "status": {
+        "downloaded": "PNG card downloaded.",
+        "copiedImage": "Image copied to clipboard.",
+        "copyImageUnsupported": "Copying images is not supported in this browser.",
+        "copiedLink": "Public annual summary link copied.",
+        "copiedMarkdown": "README Markdown embed copied.",
+        "failed": "Could not complete export. Please try again."
+      }
+    },
+    "empty": {
+      "ownerTitle": "No {year} usage recorded yet",
+      "ownerDescription": "Sync your AI coding sessions with the TokenArena CLI or Desktop app to unlock your {year} Annual Summary.",
+      "visitorTitle": "@{username} has no {year} data yet",
+      "visitorDescription": "Switch to another year or explore the global leaderboard.",
+      "goToDashboard": "Go to Dashboard",
+      "exploreLeaderboard": "Explore Leaderboard",
+      "switchYearHint": "Or pick another year above."
+    },
+    "visitorCta": {
+      "eyebrow": "YOUR TURN · {year}",
+      "title": "Generate your own {year} Annual Summary",
+      "description": "Connect your AI coding tools in minutes and collect your personalized New Year share cards.",
+      "cta": "Create My Recap"
     }
   }
 }

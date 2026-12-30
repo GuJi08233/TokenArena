@@ -87,6 +87,18 @@ vi.mock("@/components/admin/admin-user-switcher", () => ({
   AdminUserSwitcher: mocks.AdminUserSwitcher,
 }));
 
+vi.mock("@/components/annual/annual-new-year-banner", () => ({
+  AnnualNewYearBanner: ({ year }: { year: number }) =>
+    React.createElement("div", {
+      "data-slot": "annual-new-year-banner",
+      "data-year": year,
+    }),
+}));
+
+vi.mock("@/lib/annual", () => ({
+  getDefaultAnnualSummaryYear: () => 2026,
+}));
+
 vi.mock("@/components/app/app-shell", () => ({
   AppShell: mocks.AppShell,
 }));

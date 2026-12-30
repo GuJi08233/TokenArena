@@ -1,4 +1,4 @@
-import { LayoutDashboard, Users } from "lucide-react";
+import { LayoutDashboard, Sparkles, Users } from "lucide-react";
 import type { Metadata } from "next";
 import Image from "next/image";
 import { notFound } from "next/navigation";
@@ -20,6 +20,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { buildAdminUserUsageHref } from "@/components/usage/filter-query";
 import { Link } from "@/i18n/navigation";
 import { isUserIdAdmin } from "@/lib/admin-auth";
+import { getDefaultAnnualSummaryYear } from "@/lib/annual";
 import { createFormatterCache } from "@/lib/bounded-map";
 import { getOptionalSession } from "@/lib/session";
 import { buildAbsoluteUrl, getAppOrigin } from "@/lib/site-url";
@@ -163,6 +164,7 @@ export default async function PublicProfilePage({
   const heatmapMarkdown = compactSvgUrl
     ? `![TokenArena Activity](${compactSvgUrl})`
     : null;
+  const defaultAnnualYear = getDefaultAnnualSummaryYear();
 
   return (
     <SocialShell
@@ -270,6 +272,15 @@ export default async function PublicProfilePage({
                   canFollow={profile.publicProfileEnabled}
                 />
               ) : null}
+
+              <Button asChild className="w-full gap-2" variant="outline">
+                <Link
+                  href={`/u/${encodeURIComponent(profile.username)}/annual/${defaultAnnualYear}`}
+                >
+                  <Sparkles className="size-4" aria-hidden="true" />
+                  {t("annualSummary", { year: defaultAnnualYear })}
+                </Link>
+              </Button>
 
               {viewerIsAdmin && !profile.isSelf ? (
                 <Button asChild className="w-full gap-2" variant="outline">

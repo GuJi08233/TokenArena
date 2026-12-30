@@ -647,6 +647,7 @@
     "share": {
       "button": "小票",
       "title": "AI 使用小票",
+      "annualSummary": "{year} 年度总结",
       "copyImageUnsupported": "当前浏览器暂不支持复制图片。",
       "actions": {
         "copyImage": "复制图片",
@@ -783,9 +784,11 @@
       "leaderboard": "排行榜",
       "openSourceGitHub": "在 GitHub 上查看开源仓库",
       "achievements": "成就",
+      "annual": "年度总结",
       "admin": "管理后台"
     },
     "profile": {
+      "annualSummary": "{year} 年度总结",
       "activityTitle": "AI 编程活跃度",
       "arenaScore": "Arena Score",
       "arenaLevel": "等级",
@@ -1679,6 +1682,358 @@
       "backToAdminAction": "返回后台",
       "emptyTitle": "该时段暂无用量数据",
       "emptyDescription": "@{username} 在所选时间范围内还没有已同步的用量记录，可以尝试切换到 30 天或自定义时间范围。"
+    }
+  },
+  "annual": {
+    "meta": {
+      "landingTitle": "{year} 年度总结 | Token Arena",
+      "landingDescription": "在 Token Arena 重温你的 {year} AI 编程年度旅程：总 Token、最长连击、主力模型、全球排名与新年典藏分享卡片。",
+      "personalTitle": "我的 {year} 年度总结 | Token Arena",
+      "personalDescription": "你的专属 {year} AI 编程年度回顾与新年卡片工坊。",
+      "publicTitle": "@{username} · {year} TokenArena 年度总结",
+      "publicDescription": "@{username} 在 {year} 年活跃 {days} 天，共消耗 {tokens} Tokens —— 年度人格「{persona}」。",
+      "publicDescriptionEmpty": "查看 @{username} 在 Token Arena 的 {year} AI 编程年度总结。",
+      "ogImageAlt": "@{username} 的 {year} TokenArena 年度总结"
+    },
+    "guest": {
+      "badge": "新年特辑 · {year}",
+      "title": "你的 {year} AI 编程年度总结",
+      "subtitle": "把这一年的每一次提问、深夜冲刺、缓存命中与高光突破，浓缩成沉浸式年度回顾与新年典藏卡片。",
+      "ctaSignIn": "登录解锁你的 {year} 年度总结",
+      "ctaLeaderboard": "先逛逛排行榜",
+      "gateTitle": "登录以开启你的 {year} 年度总结",
+      "gateDescription": "个人年度总结工坊仅对账号本人开放。登录后即可生成你的 {year} 年度回顾并导出新年卡片。",
+      "previewLabel": "年度特辑亮点",
+      "previewCaption": "基于你通过 CLI 与桌面端同步的 AI 编程用量自动生成。",
+      "features": {
+        "story": {
+          "title": "沉浸式年度回顾",
+          "description": "六大章节逐幕揭晓总 Token、最长连击、巅峰单日与 24 小时编码节律。"
+        },
+        "cards": {
+          "title": "4 款典藏分享卡片",
+          "description": "一键导出高清竖版海报、年度概览展卡、经典热敏小票与人格藏卡。"
+        },
+        "archetype": {
+          "title": "全球排名与 AI 编程人格",
+          "description": "解锁专属年度 AI 编程人格、全球百分位排名、竞技等级与主力工具模型。"
+        }
+      }
+    },
+    "banner": {
+      "eyebrow": "新年年度总结",
+      "title": "你的 {year} AI 编程年度总结已就绪",
+      "description": "重温这一年的 Token 消耗、最长连击、主力模型，并导出新年典藏分享卡片。",
+      "cta": "查看 {year} 年度总结",
+      "dismiss": "关闭新年横幅"
+    },
+    "header": {
+      "eyebrow": "{year} 年度总结",
+      "ownerTitle": "你的 {year} AI 编程年鉴",
+      "visitorTitle": "@{username} 的 {year} AI 编程年鉴",
+      "yearInProgress": "年度进行中 · 第 {elapsed}/{total} 天",
+      "fullYear": "{year} 全年总结",
+      "yearLabel": "年份",
+      "selectYear": "选择年份",
+      "themeLabel": "主题",
+      "regenerate": "重新生成并重播",
+      "regenerating": "正在刷新...",
+      "regeneratedToast": "已用最新同步数据刷新年度总结。",
+      "regenerateError": "暂时无法刷新，当前展示最新快照。",
+      "viewProfile": "查看主页",
+      "tabs": {
+        "story": "故事回顾",
+        "cards": "全景展板",
+        "share": "分享海报"
+      }
+    },
+    "themes": {
+      "newyear": "新年红金",
+      "obsidian": "曜石黑金",
+      "aurora": "极光终端",
+      "indigo": "星际靛蓝",
+      "paper": "典藏米纸"
+    },
+    "templates": {
+      "poster": "竖版海报",
+      "spotlight": "年度概览",
+      "receipt": "年终小票",
+      "persona": "人格藏卡"
+    },
+    "templateHints": {
+      "poster": "9:16 竖屏",
+      "spotlight": "4:3 展卡",
+      "receipt": "热敏凭条",
+      "persona": "4:3 典藏"
+    },
+    "personas": {
+      "deep_thinker": {
+        "title": "深度思考者",
+        "tagline": "先让模型把逻辑想透，再落下每一行关键代码。",
+        "badge": "深度推理派"
+      },
+      "cache_alchemist": {
+        "title": "缓存炼金术师",
+        "tagline": "把高频上下文炼成极致命中率，效率成倍复利。",
+        "badge": "上下文大师"
+      },
+      "night_voyager": {
+        "title": "深夜航行者",
+        "tagline": "万籁俱寂之时，你的终端依然亮着灵感微光。",
+        "badge": "午夜领航员"
+      },
+      "polyglot_conductor": {
+        "title": "多模型指挥家",
+        "tagline": "游刃有余地调度多款工具与模型，各展所长。",
+        "badge": "多模协同"
+      },
+      "marathon_builder": {
+        "title": "长跑建造者",
+        "tagline": "日复一日的稳定连击，让每次迭代汇聚成复利。",
+        "badge": "持久耐力"
+      },
+      "token_pioneer": {
+        "title": "Token 先锋",
+        "tagline": "每一次 Token 燃烧，都是驶向未来的加速燃料。",
+        "badge": "前沿探索者"
+      }
+    },
+    "chronotypes": {
+      "early_bird": {
+        "label": "晨光早鸟",
+        "tagline": "清晨思绪最清明，趁着第一杯咖啡就把代码写完。"
+      },
+      "day_architect": {
+        "label": "白昼架构师",
+        "tagline": "白天火力全开，在稳定心流里搭起整座系统。"
+      },
+      "evening_sprinter": {
+        "label": "黄昏冲刺手",
+        "tagline": "暮色降临灵感上线，傍晚时段效率全线拉满。"
+      },
+      "night_owl": {
+        "label": "深夜猫头鹰",
+        "tagline": "夜深人静零打扰，在终端里独享高密度专注时光。"
+      }
+    },
+    "months": {
+      "1": "1月",
+      "2": "2月",
+      "3": "3月",
+      "4": "4月",
+      "5": "5月",
+      "6": "6月",
+      "7": "7月",
+      "8": "8月",
+      "9": "9月",
+      "10": "10月",
+      "11": "11月",
+      "12": "12月"
+    },
+    "story": {
+      "previous": "上一章",
+      "next": "下一章",
+      "replay": "重播",
+      "viewAllCards": "查看全景展板",
+      "openShareStudio": "生成分享海报",
+      "slideCounter": "{current} / {total}",
+      "keyboardHint": "支持 ← → 方向键切换",
+      "goToSlide": "跳转到第 {index} 章",
+      "cover": {
+        "eyebrow": "第一章 · 序幕",
+        "headline": "以 Token 写就的一年",
+        "subheadline": "回看你在 {year} 年与 AI 并肩打造的每一次突破。",
+        "totalTokensLabel": "年度累计消耗 Tokens",
+        "topPercentileBadge": "全球前 {value}%",
+        "globalRankBadge": "全球第 #{rank} 名",
+        "unrankedBadge": "个人私藏版",
+        "activeDaysPill": "活跃 {days} 天"
+      },
+      "scale": {
+        "eyebrow": "第二章 · 规模",
+        "title": "你的算力燃料配比",
+        "subtitle": "输入、输出、深度推理与缓存命中，共同汇聚成这一年的产出。",
+        "inputLabel": "输入",
+        "outputLabel": "输出",
+        "reasoningLabel": "推理",
+        "cachedLabel": "缓存读取",
+        "cacheWriteLabel": "缓存写入",
+        "estimatedCostLabel": "预估算力价值",
+        "novelsFact": "约等于 {count} 本长篇小说",
+        "codeLinesFact": "约等于 {count} 行代码",
+        "cacheSavedFact": "缓存为你省下 {tokens} Tokens"
+      },
+      "time": {
+        "eyebrow": "第三章 · 势能",
+        "title": "坚持自带复利",
+        "subtitle": "细数 {year} 年的最长连击、巅峰单日与高光月份。",
+        "activeDaysLabel": "全年活跃天数",
+        "activeRatioValue": "占已过天数 {value}",
+        "longestStreakLabel": "最长连续活跃",
+        "longestStreakValue": "{days} 天",
+        "streakRange": "{start} → {end}",
+        "activeTimeLabel": "活跃编码时长",
+        "peakDayLabel": "年度巅峰单日",
+        "peakDayMeta": "{tokens} Tokens · {sessions} 次会话",
+        "peakMonthLabel": "年度巅峰月份",
+        "peakMonthMeta": "{tokens} Tokens · 活跃 {days} 天",
+        "firstActiveLabel": "年内首次同步",
+        "lastActiveLabel": "最近一次同步"
+      },
+      "arsenal": {
+        "eyebrow": "第四章 · 军火库",
+        "title": "你的主力 AI 拍档",
+        "subtitle": "这一年陪你攻坚克难的编程工具与王牌模型。",
+        "topToolLabel": "主力工具",
+        "topModelLabel": "主力模型",
+        "distinctTools": "使用过 {count} 款工具",
+        "distinctModels": "使用过 {count} 个模型",
+        "cacheHitRateLabel": "缓存命中率",
+        "reasoningShareLabel": "推理占比",
+        "shareOfYear": "占全年 {value}"
+      },
+      "rhythm": {
+        "eyebrow": "第五章 · 节律与勋章",
+        "title": "灵感迸发的时刻",
+        "subtitle": "你的 24 小时编码生物钟，与今年点亮的里程碑勋章。",
+        "chronotypeLabel": "编码作息类型",
+        "peakHourLabel": "最高产时段",
+        "peakHourValue": "{hour}:00 – {nextHour}:00",
+        "weekendShareLabel": "周末投入度",
+        "weekendShareValue": "周末占比 {value}",
+        "arenaLevelLabel": "竞技 Lv.{level}",
+        "arenaScoreLabel": "{score} 分",
+        "achievementsCount": "{year} 年共解锁 {count} 项成就",
+        "noAchievementsYear": "准备好解锁你的第一枚 {year} 成就徽章"
+      },
+      "finale": {
+        "eyebrow": "第六章 · 人格终章",
+        "title": "你的 {year} AI 编程人格",
+        "subtitle": "凝练自一整年的会话习惯、模型偏好与编码节奏。",
+        "yourArchetype": "年度编程人格",
+        "newYearWish": "祝你在 {nextYear} 写下更惊艳的作品。",
+        "exportCardCta": "导出分享卡片",
+        "exploreBentoCta": "查看全景展板"
+      }
+    },
+    "bento": {
+      "heroTitle": "年度总览",
+      "totalTokens": "年度总 Tokens",
+      "estimatedCost": "预估价值",
+      "activeTime": "活跃时长",
+      "activeDays": "活跃天数",
+      "sessions": "总会话数",
+      "messages": "消息总数",
+      "userMessages": "{count} 条提问",
+      "longestStreak": "最长连击",
+      "currentStreak": "当前连击",
+      "daysUnit": "{count} 天",
+      "tokenAnatomyTitle": "Token 构成",
+      "cacheHitRate": "缓存命中率",
+      "reasoningShare": "推理占比",
+      "outputShare": "输出占比",
+      "monthlyTitle": "12 个月脉动",
+      "monthlyPeak": "峰值：{month}",
+      "heatmapTitle": "{year} 年度活跃矩阵",
+      "heatmapSubtitle": "{year} 年累计活跃 {days} 天",
+      "less": "少",
+      "more": "多",
+      "topToolsTitle": "主力工具",
+      "topModelsTitle": "主力模型",
+      "noTools": "今年暂无工具记录。",
+      "noModels": "今年暂无模型记录。",
+      "rhythmTitle": "24 小时编码节律",
+      "peakHour": "巅峰时段：{hour}:00",
+      "weekendRatio": "周末活跃占比：{value}",
+      "peakDayTitle": "年度巅峰日",
+      "peakDayMeta": "{tokens} Tokens · {sessions} 次会话",
+      "arenaTitle": "竞技等级与里程碑",
+      "globalRank": "全球排名",
+      "topPercentile": "全球前 {value}%",
+      "rankedOutOf": "共 {total} 位公开开发者",
+      "notRanked": "未入榜",
+      "achievementsUnlocked": "{year} 年解锁 {count} 项",
+      "comparisonsTitle": "趣味换算",
+      "novelsTitle": "等效长篇小说",
+      "novelsUnit": "本",
+      "codeLinesTitle": "估算代码量",
+      "codeLinesUnit": "行",
+      "cacheSavedTitle": "缓存节省",
+      "cacheSavedUnit": "Tokens",
+      "personaCardTitle": "AI 编程人格"
+    },
+    "card": {
+      "brandHeader": "TOKEN ARENA · {year} 年度特辑",
+      "annualWrapped": "{year} 年度总结",
+      "anonymousBuilder": "匿名开发者",
+      "totalTokens": "年度总 Tokens",
+      "activeDays": "活跃天数",
+      "longestStreak": "最长连击",
+      "activeTime": "活跃时长",
+      "sessions": "总会话",
+      "estCost": "预估费用",
+      "topTool": "主力工具",
+      "topModel": "主力模型",
+      "globalRank": "全球排名",
+      "topPercent": "全球前 {value}%",
+      "cacheHit": "缓存命中",
+      "reasoning": "深度推理",
+      "peakDay": "巅峰单日",
+      "chronotype": "编码节律",
+      "arenaLevel": "竞技 LV.{level}",
+      "receiptHeader": "年终 AI 算力小票",
+      "receiptOrderNo": "典藏编号 #{year}",
+      "receiptItemTotals": "年度汇总",
+      "receiptItemModels": "主力模型",
+      "receiptItemPersona": "年度人格",
+      "receiptFooterNote": "感谢你与 AI 并肩编码的每一天",
+      "scanToVerify": "扫码查看在线年报",
+      "hiddenValue": "已隐藏",
+      "notAvailable": "—",
+      "footerBrand": "tokenarena · {year} 年度总结"
+    },
+    "share": {
+      "title": "年度海报与卡片工坊",
+      "subtitle": "自由切换卡片版式与主题配色，一键导出高清 PNG 或生成公开分享链接。",
+      "templateLabel": "卡片版式",
+      "themeLabel": "配色主题",
+      "privacyLabel": "隐私选项",
+      "hideCost": "隐藏预估费用",
+      "hideUsername": "隐藏 @用户名",
+      "downloadPng": "下载高清 PNG",
+      "downloading": "正在导出 PNG...",
+      "copyPng": "复制图片",
+      "copying": "正在复制...",
+      "copyLink": "复制公开链接",
+      "shareOnX": "分享到 X",
+      "copyMarkdown": "复制 README 嵌入码",
+      "privateProfileNotice": "你的公开主页当前处于关闭状态。请先在设置中开启公开主页，以便他人访问你的分享链接与 SVG 卡片。",
+      "openSettings": "前往设置",
+      "xShareText": "我的 {year} TokenArena 年度总结：{days} 个活跃日共消耗 {tokens} Tokens，年度人格「{persona}」！",
+      "markdownAlt": "@{username} 的 {year} TokenArena 年度总结",
+      "status": {
+        "downloaded": "PNG 卡片已下载。",
+        "copiedImage": "图片已复制到剪贴板。",
+        "copyImageUnsupported": "当前浏览器暂不支持复制图片。",
+        "copiedLink": "年度总结公开链接已复制。",
+        "copiedMarkdown": "README Markdown 嵌入代码已复制。",
+        "failed": "导出操作未能完成，请重试。"
+      }
+    },
+    "empty": {
+      "ownerTitle": "你在 {year} 年还没有同步记录",
+      "ownerDescription": "通过 TokenArena CLI 或桌面端同步你的 AI 编程记录，即可解锁专属 {year} 年度总结。",
+      "visitorTitle": "@{username} 在 {year} 年暂无数据",
+      "visitorDescription": "可以切换其他年份查看，或逛逛全球排行榜。",
+      "goToDashboard": "前往仪表盘同步",
+      "exploreLeaderboard": "浏览排行榜",
+      "switchYearHint": "也可以在上方切换其他年份查看。"
+    },
+    "visitorCta": {
+      "eyebrow": "轮到你了 · {year}",
+      "title": "生成你的专属 {year} 年度总结",
+      "description": "几分钟接入你的 AI 编程工具，解锁年度数据回顾与新年典藏分享卡片。",
+      "cta": "生成我的年度总结"
     }
   }
 }
